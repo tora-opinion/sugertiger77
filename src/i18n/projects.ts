@@ -178,6 +178,7 @@ export const projects: Record<Locale, Project[]> = {
       id: "zerosec-pay",
       name: "BoothPay",
       japaneseName: "0秒決済",
+      url: "https://boothpay.jp/",
       description:
         "A cashless payment platform for doujinshi conventions. Buyers finish paying while still waiting in line, saving time for both buyers and circles.",
       tech: ["Next.js", "TypeScript", "Drizzle ORM", "Neon", "Stripe", "Cloudflare R2"],
@@ -365,6 +366,7 @@ export const projects: Record<Locale, Project[]> = {
       id: "zerosec-pay",
       name: "BoothPay",
       japaneseName: "0秒決済",
+      url: "https://boothpay.jp/",
       description:
         "同人誌即売会向けのキャッシュレス決済プラットフォーム。待機列の中で決済を済ませ、購入者とサークルの時間を短縮します。",
       tech: ["Next.js", "TypeScript", "Drizzle ORM", "Neon", "Stripe", "Cloudflare R2"],
