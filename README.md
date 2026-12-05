@@ -4,12 +4,14 @@ Personal portfolio site built with [Astro](https://astro.build/) and deployed on
 
 ## Tech Stack
 
-- **Framework:** Astro 6
+- **Framework:** Astro 7
 - **Styling:** Tailwind CSS v4
 - **Deployment:** Cloudflare Pages
 - **CI/CD:** GitHub Actions
 
 ## Development
+
+Requires Node.js 22.23.4 or later (Astro 7).
 
 ```bash
 npm install
