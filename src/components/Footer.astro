@@ -1,12 +1,21 @@
 ---
+import { photos } from "../data/photos";
 import { getLang, t } from "../i18n/utils";
 const lang = getLang(Astro.currentLocale);
 const year = new Date().getFullYear().toString();
+const credits = Object.values(photos).flatMap((slot) => [slot.light, slot.dark]);
 ---
-<footer class="border-t border-gray-200 dark:border-gray-800 py-8">
-  <div class="max-w-5xl mx-auto px-6 text-center">
-    <p class="text-sm text-gray-500 dark:text-gray-500">
-      {t("footer.rights", lang, { year })}
+<footer class="site-footer">
+  <p>{t("footer.rights", lang, { year })}</p>
+  <details class="credit">
+    <summary>{t("footer.photos", lang)} <span class="credit-n">{credits.length}</span></summary>
+    <p class="credit-note">
+      {t("footer.photosNote", lang).split("Unsplash License")[0]}<a href="https://unsplash.com/license" target="_blank" rel="noopener noreferrer">Unsplash License</a>{t("footer.photosNote", lang).split("Unsplash License")[1]}
     </p>
-  </div>
+    <ul class="credit-list">
+      {credits.map((photo) => (
+        <li><a href={`https://unsplash.com/photos/${photo.id}`} target="_blank" rel="noopener noreferrer">{photo.author}</a></li>
+      ))}
+    </ul>
+  </details>
 </footer>

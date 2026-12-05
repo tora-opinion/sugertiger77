@@ -12,7 +12,11 @@ export const translations = {
   "nav.about": { en: "About", ja: "About" },
   "nav.projects": { en: "Projects", ja: "Projects" },
   "nav.contact": { en: "Contact", ja: "Contact" },
+  "nav.openMenu": { en: "Open menu", ja: "メニューを開く" },
+  "nav.closeMenu": { en: "Close menu", ja: "メニューを閉じる" },
   "theme.toggle": { en: "Toggle dark mode", ja: "ダークモード切替" },
+  "theme.useDark": { en: "Use dark mode", ja: "ダークモードにする" },
+  "theme.useLight": { en: "Use light mode", ja: "ライトモードにする" },
   "lang.switch": { en: "日本語", ja: "English" },
   "hero.subtitle": {
     en: "Full-stack developer crafting AI-powered products",
@@ -23,11 +27,26 @@ export const translations = {
     ja: "Cloudflare · Vercel · Supabase · AWS",
   },
   "hero.github": { en: "GitHub", ja: "GitHub" },
+  "hero.githubLabel": {
+    en: "View sugertiger77 on GitHub (opens in a new tab)",
+    ja: "sugertiger77のGitHubを見る（新しいタブで開きます）",
+  },
+  "hero.scroll": { en: "Scroll", ja: "スクロール" },
+  "a11y.skipToContent": { en: "Skip to main content", ja: "本文へ移動" },
   "hero.viewProjects": { en: "View Projects ↓", ja: "プロジェクトを見る ↓" },
   "about.title": { en: "About", ja: "About" },
   "about.description": {
     en: "I build AI-powered web and mobile applications — from behavioral economics tools to multi-AI platforms. Currently developing 10 products across education, fintech, cloud infrastructure, and creative tooling.",
     ja: "行動経済学ツールからマルチAIプラットフォームまで、AIを活用したWebアプリ・モバイルアプリを開発しています。教育・フィンテック・クラウドインフラ・クリエイティブツールの10プロダクトを開発中。",
+  },
+  "about.stackLabel": { en: "Tech stack", ja: "使用技術" },
+  "projects.listLabel": { en: "Project list", ja: "プロジェクト一覧" },
+  "projects.stack": { en: "Stack", ja: "技術" },
+  "projects.features": { en: "Features", ja: "主な機能" },
+  "footer.photos": { en: "Photo credits", ja: "写真クレジット" },
+  "footer.photosNote": {
+    en: "All photos are from Unsplash under the Unsplash License.",
+    ja: "写真はすべて Unsplash のもので、Unsplash License に基づき使用しています。",
   },
   "projects.title": { en: "Projects", ja: "Projects" },
   "projects.subtitle": {
@@ -36,6 +55,15 @@ export const translations = {
   },
   "projects.visitSite": { en: "Visit Site ↗", ja: "サイトを見る ↗" },
   "projects.comingSoon": { en: "Coming soon", ja: "準備中" },
+  "projects.privatePreview": { en: "Private preview", ja: "限定公開" },
+  "projects.visitSiteLabel": {
+    en: "Visit {name} (opens in a new tab)",
+    ja: "{name}のサイトを見る（新しいタブで開きます）",
+  },
+  "projects.emailLabel": {
+    en: "Email the {name} team at {email}",
+    ja: "{name}チームへメール（{email}）",
+  },
   "status.inDevelopment": { en: "In Development", ja: "開発中" },
   "status.live": { en: "Live", ja: "公開中" },
   "status.beta": { en: "Beta", ja: "ベータ" },
@@ -43,6 +71,16 @@ export const translations = {
   "contact.subtitle": {
     en: "Interested in collaboration? Feel free to reach out.",
     ja: "ご興味がありましたら、お気軽にご連絡ください。",
+  },
+  "contact.emailLabel": {
+    en: "Email admin@sugertiger77.com",
+    ja: "admin@sugertiger77.comへメール",
+  },
+  "contact.copyEmail": { en: "Copy email", ja: "メールをコピー" },
+  "contact.copied": { en: "Email copied", ja: "メールをコピーしました" },
+  "contact.copyFailed": {
+    en: "Select and copy the email address above",
+    ja: "上のメールアドレスを選択してコピーしてください",
   },
   "footer.rights": {
     en: "© {year} sugertiger77. All rights reserved.",
