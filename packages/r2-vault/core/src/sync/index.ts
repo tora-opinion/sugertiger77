@@ -1,7 +1,8 @@
 // 担当C: 同期エンジン + APIクライアント。このファイルとサブディレクトリ sync/ 配下だけ編集してよい。
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, rename, rm, stat, realpath } from 'node:fs/promises';
+import { mkdir, rename, rm, lstat, open, realpath } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -538,26 +539,65 @@ function sameFileSnapshot(left: FileSnapshot, right: FileSnapshot): boolean {
     && left.dev === right.dev;
 }
 
-async function analyzeFile(filePath: string, crypto: CryptoApi): Promise<HashedFile> {
-  const before = await stat(filePath);
-  if (!before.isFile()) throw new Error('Source is not a regular file');
-  const beforeSnapshot = fileSnapshot(before);
-  const hash = createHash('sha256');
-  let plaintextSize = 0;
-  for await (const bytes of createReadStream(filePath)) {
-    const chunkBytes = bytes as Uint8Array;
-    hash.update(chunkBytes);
-    plaintextSize += chunkBytes.byteLength;
+async function openSourceFile(entry: FileEntry, expectedSnapshot?: FileSnapshot): Promise<{ handle: FileHandle; snapshot: FileSnapshot }> {
+  if (entry.isSymlink) throw new Error('Source is a symlink');
+  // Windows cannot reliably use O_NOFOLLOW, so lstat+fstat only narrows the race; metadata-identical replacements and hard-link edge cases remain possible.
+  const pathBefore = await lstat(entry.path);
+  if (pathBefore.isSymbolicLink() || !pathBefore.isFile()) throw new Error('Source is not a regular file');
+  const pathSnapshot = fileSnapshot(pathBefore);
+  const handle = await open(entry.path, 'r');
+  try {
+    const opened = await handle.stat();
+    const snapshot = fileSnapshot(opened);
+    if (!opened.isFile() || !sameFileSnapshot(pathSnapshot, snapshot)) throw new Error('Source file changed before reading');
+    if (opened.size !== entry.size || opened.mtimeMs !== entry.mtimeMs) throw new Error('Source file does not match scan snapshot');
+    if (expectedSnapshot && !sameFileSnapshot(snapshot, expectedSnapshot)) throw new Error('File changed before upload');
+    return { handle, snapshot };
+  } catch (error) {
+    await handle.close();
+    throw error;
   }
-  const sha256 = hash.digest('hex');
-  const after = await stat(filePath);
-  const afterSnapshot = fileSnapshot(after);
-  if (!sha256 || plaintextSize !== before.size || !sameFileSnapshot(beforeSnapshot, afterSnapshot)) {
-    throw new Error('File changed while hashing');
+}
+
+async function assertSourceFileUnchanged(entry: FileEntry, handle: FileHandle, snapshot: FileSnapshot): Promise<void> {
+  const openedAfter = await handle.stat();
+  if (!openedAfter.isFile() || !sameFileSnapshot(fileSnapshot(openedAfter), snapshot)) {
+    throw new Error('Source file changed while reading or uploading');
   }
-  const cipherSize = crypto.ciphertextSize(plaintextSize);
-  if (!Number.isSafeInteger(cipherSize) || cipherSize < 0) throw new Error('Ciphertext size is invalid');
-  return { sha256, size: plaintextSize, mtimeMs: after.mtimeMs, cipherSize, snapshot: afterSnapshot };
+  const pathAfter = await lstat(entry.path);
+  if (pathAfter.isSymbolicLink() || !pathAfter.isFile() || !sameFileSnapshot(fileSnapshot(pathAfter), snapshot)) {
+    throw new Error('Source file was removed or replaced while reading or uploading');
+  }
+}
+
+async function closeReadOnlyHandle(handle: FileHandle | undefined): Promise<void> {
+  if (!handle) return;
+  try {
+    await handle.close();
+  } catch {
+    // A read-only descriptor close failure should not prevent releasing other resources.
+  }
+}
+
+async function analyzeFile(entry: FileEntry, crypto: CryptoApi): Promise<HashedFile> {
+  const { handle, snapshot } = await openSourceFile(entry);
+  try {
+    const hash = createHash('sha256');
+    let plaintextSize = 0;
+    for await (const bytes of createReadStream(entry.path, { fd: handle.fd, start: 0, autoClose: false })) {
+      const chunkBytes = bytes as Uint8Array;
+      hash.update(chunkBytes);
+      plaintextSize += chunkBytes.byteLength;
+    }
+    const sha256 = hash.digest('hex');
+    await assertSourceFileUnchanged(entry, handle, snapshot);
+    if (!sha256 || plaintextSize !== snapshot.size) throw new Error('File changed while hashing');
+    const cipherSize = crypto.ciphertextSize(plaintextSize);
+    if (!Number.isSafeInteger(cipherSize) || cipherSize < 0) throw new Error('Ciphertext size is invalid');
+    return { sha256, size: plaintextSize, mtimeMs: snapshot.mtimeMs, cipherSize, snapshot };
+  } finally {
+    await handle.close();
+  }
 }
 
 function chunk<T>(values: T[], size: number): T[][] {
@@ -664,15 +704,47 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   async function flushPendingCommits(failures: SyncFailure[]): Promise<void> {
     if (pendingCommits.size === 0) return;
     const snapshot = [...pendingCommits.entries()];
-    const uploadedKeys = snapshot.filter(([, state]) => state === 'uploaded').map(([objectKey]) => objectKey);
+    const snapshotStates = new Map(snapshot);
+    const nonManifestUploads = snapshot
+      .filter(([objectKey, state]) => state === 'uploaded' && objectKey !== MANIFEST_OBJECT_KEY)
+      .map(([objectKey]) => objectKey);
+    const hasManifest = pendingCommits.get(MANIFEST_OBJECT_KEY) === 'uploaded';
     const deletedKeys = snapshot.filter(([, state]) => state === 'deleted').map(([objectKey]) => objectKey);
-    try {
-      await opts.api.commit(uploadedKeys, deletedKeys);
-      for (const [objectKey, state] of snapshot) {
-        if (pendingCommits.get(objectKey) === state) pendingCommits.delete(objectKey);
+    const uploadBatches = chunk(nonManifestUploads, API_URL_CHUNK_SIZE);
+    if (hasManifest) {
+      const lastUploadBatch = uploadBatches.at(-1);
+      if (lastUploadBatch && lastUploadBatch.length < API_URL_CHUNK_SIZE) lastUploadBatch.push(MANIFEST_OBJECT_KEY);
+      else uploadBatches.push([MANIFEST_OBJECT_KEY]);
+    }
+    const deleteBatches = chunk(deletedKeys, API_URL_CHUNK_SIZE);
+    const batches: Array<{ uploaded: string[]; deleted: string[] }> = [];
+
+    if (hasManifest) {
+      const ordinaryUploadBatches = uploadBatches.slice(0, -1);
+      for (let index = 0; index < ordinaryUploadBatches.length; index += 1) {
+        batches.push({ uploaded: ordinaryUploadBatches[index] ?? [], deleted: deleteBatches[index] ?? [] });
       }
-    } catch (error) {
-      for (const [objectKey] of snapshot) failures.push({ path: objectKey, error: `Commit failed: ${errorText(error)}` });
+      const remainingDeletes = deleteBatches.slice(ordinaryUploadBatches.length);
+      for (const batch of remainingDeletes.slice(0, -1)) batches.push({ uploaded: [], deleted: batch });
+      batches.push({ uploaded: uploadBatches.at(-1) ?? [], deleted: remainingDeletes.at(-1) ?? [] });
+    } else {
+      const batchCount = Math.max(uploadBatches.length, deleteBatches.length);
+      for (let index = 0; index < batchCount; index += 1) {
+        batches.push({ uploaded: uploadBatches[index] ?? [], deleted: deleteBatches[index] ?? [] });
+      }
+    }
+
+    for (const batch of batches) {
+      try {
+        await opts.api.commit(batch.uploaded, batch.deleted);
+        for (const objectKey of [...batch.uploaded, ...batch.deleted]) {
+          const state = snapshotStates.get(objectKey);
+          if (state && pendingCommits.get(objectKey) === state) pendingCommits.delete(objectKey);
+        }
+      } catch (error) {
+        const message = `Commit failed: ${errorText(error)}`;
+        for (const objectKey of [...batch.uploaded, ...batch.deleted]) failures.push({ path: objectKey, error: message });
+      }
     }
   }
 
@@ -718,16 +790,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   }
 
   async function uploadMultipartFile(
-    filePath: string,
+    entry: FileEntry,
     objectKey: string,
     hash: HashedFile,
     state: { objectStored: boolean },
   ): Promise<void> {
-    const before = await stat(filePath);
-    if (!before.isFile() || !sameFileSnapshot(fileSnapshot(before), hash.snapshot)) {
-      throw new Error('File changed before upload');
-    }
-
+    const filePath = entry.path;
+    let sourceHandle: FileHandle | undefined;
     let uploadId: string | undefined;
     let completed = false;
     let producerLocked = false;
@@ -749,6 +818,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
       await acquireMultipartProducer();
       producerLocked = true;
+      const source = await openSourceFile(entry, hash.snapshot);
+      sourceHandle = source.handle;
       const created: unknown = await opts.api.multipartCreate(objectKey, hash.cipherSize);
       if (isRecord(created) && typeof created.uploadId === 'string' && created.uploadId.length > 0) {
         uploadId = created.uploadId;
@@ -772,7 +843,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       let plaintextSize = 0;
       let uploadedPlaintextSha256: string | undefined;
       async function* trackedPlaintext(): AsyncIterable<Uint8Array> {
-        for await (const bytes of createReadStream(filePath)) {
+        for await (const bytes of createReadStream(filePath, { fd: source.handle.fd, start: 0, autoClose: false })) {
           const chunkBytes = bytes as Uint8Array;
           plaintextHash.update(chunkBytes);
           plaintextSize += chunkBytes.byteLength;
@@ -889,10 +960,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         || uploadedPlaintextSha256 !== hash.sha256) {
         throw new Error('Source or ciphertext size changed during upload');
       }
-      const after = await stat(filePath);
-      if (!after.isFile() || !sameFileSnapshot(fileSnapshot(after), hash.snapshot)) {
-        throw new Error('Source file changed during upload');
-      }
+      await assertSourceFileUnchanged(entry, source.handle, source.snapshot);
       const parts: MultipartCompleteRequest['parts'] = Array.from({ length: configuredPartCount }, (_, index) => {
         const partNumber = index + 1;
         const etag = etags.get(partNumber);
@@ -915,7 +983,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
       throw new Error(message);
     } finally {
-      if (producerLocked) releaseMultipartProducer();
+      try {
+        await closeReadOnlyHandle(sourceHandle);
+      } finally {
+        if (producerLocked) {
+          producerLocked = false;
+          releaseMultipartProducer();
+        }
+      }
     }
   }
 
@@ -926,6 +1001,11 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const hashErrors = new Map<string, string>();
 
     for (const [filePath, entry] of targets) {
+      if (entry.isSymlink) {
+        hashErrors.set(filePath, 'Source is a symlink');
+        items.push({ path: filePath, action: 'upload', size: entry.size });
+        continue;
+      }
       const existing = manifest.entries[filePath];
       if (existing && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
         items.push({ path: filePath, action: 'unchanged', size: entry.size });
@@ -933,7 +1013,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
       let hash: HashedFile;
       try {
-        hash = await analyzeFile(filePath, opts.crypto);
+        hash = await analyzeFile(entry, opts.crypto);
         hashes.set(filePath, hash);
       } catch (error) {
         hashErrors.set(filePath, errorText(error));
@@ -1062,23 +1142,22 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         ...singleFiles.map(async (file) => {
         let objectKey = '';
         let putCompleted = false;
+        let sourceHandle: FileHandle | undefined;
         try {
           objectKey = opts.crypto.objectKeyForPath(opts.key, file.item.path);
           if (uploadUrlsError) throw new Error(uploadUrlsError);
           const url = urls.get(objectKey);
           if (!url) throw new Error('Upload URL is missing');
           const hash = file.hash;
-          const before = await stat(file.item.path);
-          if (!before.isFile() || !sameFileSnapshot(fileSnapshot(before), hash.snapshot)) {
-            throw new Error('File changed before upload');
-          }
+          const source = await openSourceFile(file.entry, hash.snapshot);
+          sourceHandle = source.handle;
 
           const uploadHash = createHash('sha256');
           let uploadedSha256: string | undefined;
           let uploadedPlaintextSize = 0;
           let uploadedCipherSize = 0;
           async function* trackedPlaintext(): AsyncIterable<Uint8Array> {
-            for await (const bytes of createReadStream(file.item.path)) {
+            for await (const bytes of createReadStream(file.item.path, { fd: source.handle.fd, start: 0, autoClose: false })) {
               const chunkBytes = bytes as Uint8Array;
               uploadHash.update(chunkBytes);
               uploadedPlaintextSize += chunkBytes.byteLength;
@@ -1108,17 +1187,19 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           const response = await fetchImpl(url, streamRequest);
           if (!response.ok) throw new Error(`File upload failed with HTTP ${response.status}`);
           putCompleted = true;
-          const after = await stat(file.item.path);
+          await assertSourceFileUnchanged(file.entry, source.handle, source.snapshot);
           if (!uploadedSha256
             || uploadedSha256 !== hash.sha256
             || uploadedPlaintextSize !== hash.size
             || uploadedCipherSize !== hash.cipherSize
-            || !sameFileSnapshot(fileSnapshot(after), hash.snapshot)) {
+            || !sameFileSnapshot(source.snapshot, hash.snapshot)) {
             throw new Error('Source or ciphertext size changed during upload');
           }
           return { file, objectKey, hash, putCompleted, error: undefined } as const;
         } catch (error) {
           return { file, objectKey, putCompleted, error: errorText(error) } as const;
+        } finally {
+          if (sourceHandle) await sourceHandle.close();
         }
         }),
         ...multipartFiles.map(async (file) => {
@@ -1127,7 +1208,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           const multipartState = { objectStored: false };
           try {
             objectKey = opts.crypto.objectKeyForPath(opts.key, file.item.path);
-            await uploadMultipartFile(file.item.path, objectKey, file.hash, multipartState);
+            await uploadMultipartFile(file.entry, objectKey, file.hash, multipartState);
             putCompleted = multipartState.objectStored;
             return { file, objectKey, hash: file.hash, putCompleted, error: undefined } as const;
           } catch (error) {
@@ -1207,11 +1288,17 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           const outputPath = pathForRestore(entry.path, destRoot);
           const parentDir = path.dirname(outputPath);
           await mkdir(parentDir, { recursive: true });
-          const actualParent = await realpath(parentDir);
-          const parentRelative = path.relative(destRoot, actualParent);
-          if (parentRelative === '..' || parentRelative.startsWith(`..${path.sep}`) || path.isAbsolute(parentRelative)) {
-            throw new Error('Restore directory resolves outside destination');
-          }
+          // This narrows the race; the parent can still be swapped after validation.
+          const validateParent = async (): Promise<void> => {
+            const parentInfo = await lstat(parentDir);
+            if (parentInfo.isSymbolicLink() || !parentInfo.isDirectory()) throw new Error('Restore parent is not a regular directory');
+            const actualParent = await realpath(parentDir);
+            const parentRelative = path.relative(destRoot, actualParent);
+            if (parentRelative === '..' || parentRelative.startsWith(`..${path.sep}`) || path.isAbsolute(parentRelative)) {
+              throw new Error('Restore directory resolves outside destination');
+            }
+          };
+          await validateParent();
           const response = await fetchImpl(url, { method: 'GET' });
           if (!response.ok) throw new Error(`File download failed with HTTP ${response.status}`);
           const decrypted = opts.crypto.decryptStream(opts.key, responseBytes(response));
@@ -1225,10 +1312,12 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
             }
           }
           temporaryPath = path.join(parentDir, `.r2-vault-${randomUUID()}.tmp`);
+          await validateParent();
           await pipeline(Readable.from(verifiedPlaintext()), createWriteStream(temporaryPath, { flags: 'wx' }));
           if (plaintextSize !== entry.size || plaintextHash.digest('hex') !== entry.sha256) {
             throw new Error('Restored content does not match manifest metadata');
           }
+          await validateParent();
           await rename(temporaryPath, outputPath);
           temporaryPath = undefined;
           restored += 1;

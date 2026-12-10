@@ -121,6 +121,22 @@ export function createClassifierImpl(opts: ClassifierOptions): Classifier {
           continue;
         }
 
+        if (isTemporaryFile(path)) {
+          if (isKnownDisposableTempLocation(path, platform)) {
+            decisions[index] = makeClassification(entries[index]!.path, 'skip', 'heuristic', 'キャッシュ、一時ファイル、または再生成できるデータ', 0.92, false);
+          } else {
+            decisions[index] = makeClassification(
+              entries[index]!.path,
+              'review',
+              'low-confidence',
+              '拡張子だけでは一時ファイルか判断できないため確認が必要',
+              0.35,
+              false,
+            );
+          }
+          continue;
+        }
+
         const personalFolder = isInPersonalHomeFolder(path, home);
         const inInstallBody = matchesAnyInstallBody(path, platform);
         if (personalFolder && !inInstallBody && !isEditorRecoveryFile(path)) {
@@ -302,6 +318,13 @@ function hasExplicitSaveOrConfigRule(path: string, platform: Platform): boolean 
 }
 
 function isHeuristicSkip(path: string, home: string, definiteGeneratedInRepo: boolean, platform: Platform): boolean {
+  if (isKnownDisposableTempLocation(path, platform)) return true;
+  const ext = fileExtension(path);
+  if (isPathWithin(path, appendPath(home, 'downloads')) && ['.exe', '.msi', '.dmg', '.pkg'].includes(ext)) return true;
+  return definiteGeneratedInRepo;
+}
+
+function isKnownDisposableTempLocation(path: string, platform: Platform): boolean {
   const segments = pathSegments(path);
   if (segments.includes('node_modules')) return true;
   if (hasPathSequence(segments, ['.m2', 'repository']) || hasPathSequence(segments, ['.yarn', 'cache'])) return true;
@@ -310,11 +333,12 @@ function isHeuristicSkip(path: string, home: string, definiteGeneratedInRepo: bo
   if (segments.some((segment) => HEURISTIC_DIRECTORY_NAMES.has(segment))) return true;
   if (isBrowserProfilePath(path) && segments.some((segment) => BROWSER_CACHE_DIRECTORY_NAMES.has(segment))) return true;
   if (hasPathSequence(segments, ['library', 'caches']) || hasPathSequence(segments, ['appdata', 'local', 'temp'])) return true;
-  if (isRootLevelTempPath(segments, platform)) return true;
-  if (path.endsWith('.tmp') || path.endsWith('.temp')) return true;
+  return isRootLevelTempPath(segments, platform);
+}
+
+function isTemporaryFile(path: string): boolean {
   const ext = fileExtension(path);
-  if (isPathWithin(path, appendPath(home, 'downloads')) && ['.exe', '.msi', '.dmg', '.pkg'].includes(ext)) return true;
-  return definiteGeneratedInRepo;
+  return ext === '.tmp' || ext === '.temp';
 }
 
 function isRootLevelTempPath(segments: readonly string[], platform: Platform): boolean {

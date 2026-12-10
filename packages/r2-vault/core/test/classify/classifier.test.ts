@@ -258,6 +258,12 @@ describe('classifier', () => {
       entry('C:\\Users\\me\\AppData\\Local\\Temp\\scratch.dat'),
       entry('D:\\Temp\\scratch.dat'),
       entry('C:\\Users\\me\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache\\cache.bin'),
+      entry('C:\\Users\\me\\Documents\\scratch.tmp'),
+      entry('C:\\Program Files\\Tool\\scratch.tmp'),
+      entry('D:\\workspace\\project\\node_modules\\pkg\\scratch.tmp'),
+      entry('E:\\Games\\IndieGame\\slot.tmp'),
+      entry('C:\\Users\\you\\AppData\\Local\\Temp\\x.tmp'),
+      entry('E:\\Games\\IndieGame\\slot.temp'),
     ]);
 
     expect(results[0]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
@@ -265,6 +271,12 @@ describe('classifier', () => {
     expect(results[2]).toMatchObject({ verdict: 'skip', reason: 'heuristic' });
     expect(results[3]).toMatchObject({ verdict: 'skip', reason: 'heuristic' });
     expect(results[4]).toMatchObject({ verdict: 'skip', reason: 'heuristic' });
+    expect(results[5]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
+    expect(results[6]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
+    expect(results[7]).toMatchObject({ verdict: 'skip', reason: 'heuristic' });
+    expect(results[8]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
+    expect(results[9]).toMatchObject({ verdict: 'skip', reason: 'heuristic' });
+    expect(results[10]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
   });
 
   it('reviews editor recovery files instead of confidently skipping them', async () => {
