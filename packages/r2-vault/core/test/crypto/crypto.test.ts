@@ -19,6 +19,7 @@ const BIP39_24_WORD_VECTORS: ReadonlyArray<readonly [entropyHex: string, phrase:
   ['ff'.repeat(32), `${Array.from({ length: 23 }, () => 'zoo').join(' ')} vote`],
 ];
 const CHUNK_SIZE = 8;
+const DEFAULT_CHUNK_SIZE = 1024 * 1024;
 
 function fixedOptions(chunkSize = CHUNK_SIZE) {
   return {
@@ -225,6 +226,62 @@ describe('file stream encryption', () => {
     const finalMemory = process.memoryUsage().heapUsed + process.memoryUsage().external;
     // Once collection pressure has run, streaming retains only a small constant amount of memory.
     expect(finalMemory - baselineMemory).toBeLessThan(24 * 1024 * 1024);
+  });
+});
+
+describe('ciphertext size', () => {
+  const key = Buffer.alloc(32, 0x51);
+
+  it.each([
+    0,
+    1,
+    DEFAULT_CHUNK_SIZE - 1,
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_CHUNK_SIZE + 1,
+    DEFAULT_CHUNK_SIZE * 3,
+    DEFAULT_CHUNK_SIZE * 3 + 5,
+    5 * DEFAULT_CHUNK_SIZE,
+  ])('matches encryptStream output for %i bytes', async (length) => {
+    const plaintext = Buffer.alloc(length, 0x37);
+    const encrypted = await collect(vaultCrypto.encryptStream(key, fromBytes(plaintext)));
+    expect(vaultCrypto.ciphertextSize(length)).toBe(encrypted.byteLength);
+  });
+
+  it('matches encryptStream output when input arrives one byte at a time across a chunk boundary', async () => {
+    const plaintext = Buffer.alloc(DEFAULT_CHUNK_SIZE + 1, 0x37);
+    const encrypted = await collect(vaultCrypto.encryptStream(key, oneByteAtATime(plaintext)));
+    expect(vaultCrypto.ciphertextSize(plaintext.byteLength)).toBe(encrypted.byteLength);
+  });
+
+  it('matches encryptStream output for one huge input chunk', async () => {
+    const plaintext = Buffer.alloc(5 * DEFAULT_CHUNK_SIZE, 0x37);
+    const encrypted = await collect(vaultCrypto.encryptStream(key, fromBytes(plaintext)));
+    expect(vaultCrypto.ciphertextSize(plaintext.byteLength)).toBe(encrypted.byteLength);
+  });
+
+  it('calculates large sizes with per-chunk tag overhead without encrypting them', () => {
+    const gibibyte = 1024 ** 3;
+    const fiveHundredGiB = 500 * gibibyte;
+    const eightHundredGiB = 800 * gibibyte;
+    const fiveHundredSize = vaultCrypto.ciphertextSize(fiveHundredGiB);
+    const eightHundredSize = vaultCrypto.ciphertextSize(eightHundredGiB);
+
+    expect(fiveHundredSize).toBeGreaterThan(fiveHundredGiB);
+    expect(eightHundredSize).toBeGreaterThan(eightHundredGiB);
+    expect(eightHundredSize - fiveHundredSize - (eightHundredGiB - fiveHundredGiB)).toBe(
+      ((eightHundredGiB - fiveHundredGiB) / DEFAULT_CHUNK_SIZE) * 16,
+    );
+  });
+
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid plaintext size %s',
+    (size) => {
+      expect(() => vaultCrypto.ciphertextSize(size)).toThrow(RangeError);
+    },
+  );
+
+  it('rejects a ciphertext size outside the safe integer range', () => {
+    expect(() => vaultCrypto.ciphertextSize(Number.MAX_SAFE_INTEGER)).toThrow(RangeError);
   });
 });
 

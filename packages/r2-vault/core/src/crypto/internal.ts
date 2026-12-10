@@ -47,6 +47,7 @@ const GCM_TAG_SIZE = 16;
 const DEFAULT_CHUNK_SIZE = 1024 * 1024;
 const MAX_CHUNK_SIZE = 64 * 1024 * 1024;
 const MAX_UINT64 = 0xffff_ffff_ffff_ffffn;
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 type FileCryptoOptions = {
   chunkSize?: number;
@@ -193,6 +194,23 @@ function chunkSizeFromOptions(options: FileCryptoOptions): number {
   return size;
 }
 
+function chunkCountForPlaintextSize(plaintextSize: bigint, chunkSize: number): bigint {
+  const chunkSizeBigInt = BigInt(chunkSize);
+  return plaintextSize === 0n ? 1n : (plaintextSize + chunkSizeBigInt - 1n) / chunkSizeBigInt;
+}
+
+export function ciphertextSizeInternal(plaintextSize: number): number {
+  if (!Number.isSafeInteger(plaintextSize) || plaintextSize < 0) {
+    throw new RangeError('invalid plaintext size');
+  }
+  const size = BigInt(FILE_HEADER_SIZE) + BigInt(plaintextSize)
+    + chunkCountForPlaintextSize(BigInt(plaintextSize), DEFAULT_CHUNK_SIZE) * BigInt(GCM_TAG_SIZE);
+  if (size > MAX_SAFE_INTEGER_BIGINT) {
+    throw new RangeError('ciphertext size exceeds the safe integer range');
+  }
+  return Number(size);
+}
+
 function makeFileHeader(masterKey: MasterKey, options: FileCryptoOptions): {
   header: Buffer;
   dek: Buffer;
@@ -293,11 +311,13 @@ async function* encryptStreamCore(
 
     let used = 0;
     let chunkIndex = 0n;
+    let plaintextSize = 0n;
     for await (const incoming of plaintext) {
       assertUint8Array(incoming, 'Plaintext stream yielded a non-Uint8Array chunk');
       if (incoming.byteLength === 0) {
         continue;
       }
+      plaintextSize += BigInt(incoming.byteLength);
       let offset = 0;
       while (offset < incoming.byteLength) {
         if (used === chunkSize) {
@@ -313,6 +333,9 @@ async function* encryptStreamCore(
       }
     }
 
+    if (chunkIndex + 1n !== chunkCountForPlaintextSize(plaintextSize, chunkSize)) {
+      throw new VaultCryptoError('Unexpected encrypted file chunk count');
+    }
     yield encryptChunk(dek, header, noncePrefix, chunkIndex, chunkBuffer.subarray(0, used), true);
   } catch (error) {
     throw cryptoError(error, 'Failed to encrypt file stream');
