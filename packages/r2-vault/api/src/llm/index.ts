@@ -12,10 +12,11 @@ import { authenticate, createSubscriptionStore } from '../auth/index.js';
 import type { Env } from '../env.js';
 
 const LLM_PATH = '/v1/llm/classify';
-const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
-const ANTHROPIC_VERSION = '2026-10-21';
-const UPSTREAM_TIMEOUT_MS = 15_000;
-const MAX_TOKENS = 2_048;
+const OPENAI_RESPONSES_URL = 'https://api.openai.com/v1/responses';
+const DEFAULT_LLM_MODEL = 'gpt-6-luna';
+const UPSTREAM_TIMEOUT_MS = 30_000;
+const MAX_OUTPUT_TOKENS = 8_000;
+const REASONING_EFFORT = 'low' as const;
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 export const MAX_REQUEST_BODY_BYTES = 1_024 * 1_024;
 export const MAX_REQUEST_INPUT_CHARS = 60_000;
@@ -73,11 +74,6 @@ interface ValidatedModelResult {
   index: number;
   verdict: 'keep' | 'skip';
   confidence: number;
-}
-
-interface AnthropicTextBlock {
-  type: 'text';
-  text: string;
 }
 
 interface CacheHit {
@@ -151,6 +147,8 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
       return jsonResponse({ results: [] }, 200);
     }
 
+    const model = effectiveModel(env.LLM_MODEL);
+
     let cacheHits: CacheHit[];
     let uncachedItems: Array<LlmClassifyItem & { index: number }>;
     try {
@@ -159,7 +157,7 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
           const cacheKey = await buildCacheKey(
             item,
             user.userId,
-            env.LLM_MODEL,
+            model,
             hash,
           );
           const cached = await deps.cacheStore.get(cacheKey, now);
@@ -213,9 +211,10 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
       return errorResponse('rate_limited', 'Rate limit exceeded', 429);
     }
 
-    const upstreamResults = await classifyWithAnthropic(
+    const upstreamResults = await classifyWithOpenAI(
       deps.fetch,
       env,
+      model,
       uncachedItems,
     );
 
@@ -225,7 +224,7 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
           deps.cacheStore,
           hash,
           user.userId,
-          env.LLM_MODEL,
+          model,
           validation.value.items,
           uncachedItems,
           upstreamResults,
@@ -502,50 +501,71 @@ async function reserveUsage(
   });
 }
 
-async function classifyWithAnthropic(
+async function classifyWithOpenAI(
   fetchImpl: FetchFunction,
   env: Env,
+  model: string,
   items: Array<LlmClassifyItem & { index: number }>,
 ): Promise<ValidatedModelResult[]> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
   try {
-    const response = await fetchImpl(ANTHROPIC_URL, {
+    const response = await fetchImpl(OPENAI_RESPONSES_URL, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-        'anthropic-version': ANTHROPIC_VERSION,
         'content-type': 'application/json',
       },
       body: JSON.stringify({
-        model: env.LLM_MODEL,
-        max_tokens: MAX_TOKENS,
-        system: SYSTEM_PROMPT,
-        messages: [
-          {
-            role: 'user',
-            content: JSON.stringify({
-              items: items.map(({ index, path, ext, size, parentDir }) => ({
-                index,
-                path,
-                ext,
-                size,
-                parentDir,
-              })),
-            }),
+        model,
+        instructions: SYSTEM_PROMPT,
+        input: JSON.stringify({
+          items: items.map(({ index, path, ext, size, parentDir }) => ({
+            index,
+            path,
+            ext,
+            size,
+            parentDir,
+          })),
+        }),
+        reasoning: { effort: REASONING_EFFORT },
+        text: {
+          format: {
+            type: 'json_schema',
+            name: 'classification',
+            schema: CLASSIFICATION_SCHEMA,
+            strict: true,
           },
-        ],
+        },
+        max_output_tokens: MAX_OUTPUT_TOKENS,
+        store: false,
       }),
       signal: controller.signal,
     });
-
     if (!response.ok) {
+      console.warn('llm_upstream_http_error');
       return [];
     }
 
-    const upstreamBody: unknown = await response.json();
-    return parseAnthropicResults(upstreamBody, new Set(items.map((item) => item.index)));
+    let upstreamBody: unknown;
+    try {
+      upstreamBody = await response.json() as unknown;
+    } catch {
+      console.warn('llm_upstream_invalid_response');
+      return [];
+    }
+
+    const parsed = parseOpenAIResults(
+      upstreamBody,
+      new Set(items.map((item) => item.index)),
+    );
+    if (parsed === null) {
+      console.warn('llm_upstream_invalid_response');
+      return [];
+    }
+    return parsed;
   } catch {
+    console.warn('llm_upstream_request_failed');
     return [];
   } finally {
     clearTimeout(timeoutId);
@@ -579,30 +599,46 @@ async function cacheValidatedResults(
   );
 }
 
-function parseAnthropicResults(
+function parseOpenAIResults(
   value: unknown,
   requestedIndexes: Set<number>,
-): ValidatedModelResult[] {
-  if (!isRecord(value) || !Array.isArray(value.content)) {
-    return [];
+): ValidatedModelResult[] | null {
+  if (!isRecord(value) || value.status !== 'completed' || !Array.isArray(value.output)) {
+    return null;
   }
 
-  const text = value.content
-    .filter(isAnthropicTextBlock)
-    .map((block) => block.text)
-    .join('');
-  if (text.length === 0) {
-    return [];
+  const textParts: string[] = [];
+  for (const outputItem of value.output) {
+    if (!isRecord(outputItem) || typeof outputItem.type !== 'string') {
+      return null;
+    }
+    if (outputItem.type !== 'message') {
+      continue;
+    }
+    if (!Array.isArray(outputItem.content)) {
+      return null;
+    }
+    for (const contentItem of outputItem.content) {
+      if (!isRecord(contentItem) || typeof contentItem.type !== 'string') return null;
+      if (contentItem.type === 'refusal') return null;
+      if (contentItem.type === 'output_text') {
+        if (typeof contentItem.text !== 'string') return null;
+        textParts.push(contentItem.text);
+      }
+    }
   }
+
+  const text = textParts.join('');
+  if (text.length === 0) return null;
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
   } catch {
-    return [];
+    return null;
   }
   if (!isRecord(parsed) || !Array.isArray(parsed.results)) {
-    return [];
+    return null;
   }
 
   const seen = new Set<number>();
@@ -678,6 +714,12 @@ async function buildCacheKey(
   return `u:${userId}:${await hash(material)}`;
 }
 
+function effectiveModel(value: unknown): string {
+  return typeof value === 'string' && value.trim().length > 0
+    ? value.trim()
+    : DEFAULT_LLM_MODEL;
+}
+
 function normalizeBasename(path: string): string {
   const segments = path.replaceAll('\\', '/').split('/');
   return (segments.at(-1) ?? '').trim().normalize('NFKC').toLowerCase();
@@ -724,10 +766,6 @@ function isValidCacheEntry(entry: LlmCacheEntry, now: number): boolean {
     Number.isFinite(entry.expiresAt) &&
     entry.expiresAt > now
   );
-}
-
-function isAnthropicTextBlock(value: unknown): value is AnthropicTextBlock {
-  return isRecord(value) && value.type === 'text' && typeof value.text === 'string';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -781,3 +819,24 @@ const SYSTEM_PROMPT = [
   'Return only this JSON shape, with no markdown or explanation:',
   '{"results":[{"index":0,"verdict":"keep|skip","confidence":0.0}]}',
 ].join('\n');
+
+const CLASSIFICATION_SCHEMA = {
+  type: 'object',
+  properties: {
+    results: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          index: { type: 'integer' },
+          verdict: { type: 'string', enum: ['keep', 'skip'] },
+          confidence: { type: 'number', minimum: 0, maximum: 1 },
+        },
+        required: ['index', 'verdict', 'confidence'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['results'],
+  additionalProperties: false,
+} as const;
