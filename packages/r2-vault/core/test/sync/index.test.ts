@@ -9,6 +9,7 @@ import type {
   LlmClassifyItem,
   Manifest,
   MasterKey,
+  MultipartCompleteRequest,
 } from 'r2-vault-contracts';
 import { createApiClient, createSyncEngine, VaultApiError, type VaultApiClient } from '../../src/sync/index.js';
 
@@ -37,6 +38,7 @@ function fakeCipher(): CryptoApi {
     isValidRecoveryPhrase: () => true,
     masterKeyFromPhrase: () => new Uint8Array([1]),
     objectKeyForPath: (_key: MasterKey, filePath: string) => Buffer.from(filePath).toString('base64url'),
+    ciphertextSize: (plaintextSize: number) => plaintextSize + prefix.byteLength,
     async *encryptStream(_key, plaintext) {
       yield prefix;
       for await (const bytes of plaintext) yield bytes;
@@ -104,6 +106,22 @@ type FakeStorage = {
   failUploadKeys: Set<string>;
   uploadRequests: Array<Array<{ objectKey: string; size: number }>>;
   putContentLengths: Array<{ objectKey: string; value: string | null }>;
+  multipart: {
+    creates: Array<{ objectKey: string; size: number; uploadId: string }>;
+    partUrlRequests: Array<{ objectKey: string; uploadId: string; partNumbers: number[] }>;
+    completes: Array<{ objectKey: string; uploadId: string; parts: MultipartCompleteRequest['parts'] }>;
+    aborts: Array<{ objectKey: string; uploadId: string }>;
+    puts: Array<{ objectKey: string; partNumber: number; url: string; authorization: string | null; contentLength: string | null; body: Buffer }>;
+    uploads: Map<string, { objectKey: string; parts: Map<number, Buffer> }>;
+    sizing: { partSize(size: number): number; partCount(size: number): number };
+    failures: Map<string, Map<number, Array<number | 'network'>>>;
+    missingEtag: Set<string>;
+    active: number;
+    maxActive: number;
+    gate?: Promise<void>;
+    abortFailure?: string;
+    badCompleteSize?: boolean;
+  };
   state: { commitFailuresRemaining: number };
   deleteSourceForKey?: Map<string, string>;
 };
@@ -114,6 +132,19 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
   const failUploadKeys = new Set<string>();
   const uploadRequests: Array<Array<{ objectKey: string; size: number }>> = [];
   const putContentLengths: Array<{ objectKey: string; value: string | null }> = [];
+  const multipart: FakeStorage['multipart'] = {
+    creates: [],
+    partUrlRequests: [],
+    completes: [],
+    aborts: [],
+    puts: [],
+    uploads: new Map(),
+    sizing: { partSize: (size) => Math.max(1, size), partCount: () => 1 },
+    failures: new Map(),
+    missingEtag: new Set(),
+    active: 0,
+    maxActive: 0,
+  };
   const state = { commitFailuresRemaining: 0 };
   const deleteSourceForKey = new Map<string, string>();
   const api: VaultApiClient = {
@@ -131,6 +162,36 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
         throw new Error('temporary commit failure');
       }
     },
+    async multipartCreate(objectKey, size) {
+      const uploadId = `fake-upload-${multipart.creates.length + 1}`;
+      multipart.creates.push({ objectKey, size, uploadId });
+      multipart.uploads.set(uploadId, { objectKey, parts: new Map() });
+      return {
+        uploadId,
+        partSize: multipart.sizing.partSize(size),
+        partCount: multipart.sizing.partCount(size),
+      };
+    },
+    async multipartPartUrls(objectKey, uploadId, partNumbers) {
+      multipart.partUrlRequests.push({ objectKey, uploadId, partNumbers: [...partNumbers] });
+      return new Map(partNumbers.map((partNumber) => [
+        partNumber,
+        `fake-part://${uploadId}/${partNumber}/${multipart.partUrlRequests.length}`,
+      ]));
+    },
+    async multipartComplete(objectKey, uploadId, parts) {
+      multipart.completes.push({ objectKey, uploadId, parts: parts.map((part) => ({ ...part })) });
+      const upload = multipart.uploads.get(uploadId);
+      if (!upload) throw new Error('unknown fake upload id');
+      const body = Buffer.concat(parts.map(({ partNumber }) => upload.parts.get(partNumber) ?? Buffer.alloc(0)));
+      objects.set(objectKey, body);
+      return { size: multipart.badCompleteSize ? body.byteLength + 1 : body.byteLength };
+    },
+    async multipartAbort(objectKey, uploadId) {
+      multipart.aborts.push({ objectKey, uploadId });
+      if (multipart.abortFailure) throw new Error(multipart.abortFailure);
+      multipart.uploads.delete(uploadId);
+    },
     async classify(req) {
       return { results: req.items.map((item) => ({ path: item.path, verdict: 'keep' as const, confidence: 1 })) };
     },
@@ -147,6 +208,35 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
       objects.set(objectKey, body);
       return new Response(null, { status: 200 });
     }
+    if (url.startsWith('fake-part://')) {
+      const [, uploadId, partText, version] = /^fake-part:\/\/([^/]+)\/(\d+)\/(\d+)$/.exec(url) ?? [];
+      const partNumber = Number(partText);
+      const upload = uploadId ? multipart.uploads.get(uploadId) : undefined;
+      if (!upload) return new Response('unknown upload', { status: 404 });
+      multipart.active += 1;
+      multipart.maxActive = Math.max(multipart.maxActive, multipart.active);
+      try {
+        if (multipart.gate) await multipart.gate;
+        const body = await collectBody(init?.body);
+        multipart.puts.push({
+          objectKey: upload.objectKey,
+          partNumber,
+          url,
+          authorization: new Headers(init?.headers).get('authorization'),
+          contentLength: new Headers(init?.headers).get('content-length'),
+          body,
+        });
+        const failures = multipart.failures.get(upload.objectKey)?.get(partNumber);
+        const failure = failures?.shift();
+        if (failure === 'network') throw new Error('temporary part network failure');
+        if (typeof failure === 'number') return new Response('temporary part failure', { status: failure });
+        upload.parts.set(partNumber, body);
+        if (multipart.missingEtag.has(upload.objectKey)) return new Response(null, { status: 200 });
+        return new Response(null, { status: 200, headers: { etag: `etag-${partNumber}-${version}` } });
+      } finally {
+        multipart.active -= 1;
+      }
+    }
     if (url.startsWith('fake-download://')) {
       const objectKey = url.slice('fake-download://'.length);
       const body = objects.get(objectKey);
@@ -154,7 +244,7 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
     }
     throw new Error(`Unexpected fake URL: ${url}`);
   };
-  return { objects, api, fetch, commits, failUploadKeys, uploadRequests, putContentLengths, state, deleteSourceForKey };
+  return { objects, api, fetch, commits, failUploadKeys, uploadRequests, putContentLengths, multipart, state, deleteSourceForKey };
 }
 
 function engine(storage: FakeStorage, crypto = fakeCipher(), extra: Partial<Parameters<typeof createSyncEngine>[0]> = {}) {
@@ -166,6 +256,14 @@ function engine(storage: FakeStorage, crypto = fakeCipher(), extra: Partial<Para
     now: () => new Date('2026-01-01T00:00:00.000Z'),
     ...extra,
   });
+}
+
+function tinyMultipartSizing(partSize: number) {
+  const sizing = {
+    partSize: (_size: number) => partSize,
+    partCount: (size: number) => Math.ceil(size / partSize),
+  };
+  return sizing;
 }
 
 describe('createApiClient', () => {
@@ -194,6 +292,46 @@ describe('createApiClient', () => {
       '/v1/storage/download-urls', '/v1/storage/download-urls', '/v1/storage/download-urls',
     ]);
     expect(seen.every(({ authorization, method }) => authorization === 'Bearer fake-token' && method === 'POST')).toBe(true);
+  });
+
+  it('chunks multipart part URL requests at 500 and uses authenticated contract endpoints', async () => {
+    const seen: Array<{ path: string; body: Record<string, unknown>; authorization: string | null }> = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      seen.push({ path, body, authorization: new Headers(init?.headers).get('authorization') });
+      if (path.endsWith('/create')) return jsonResponse({ uploadId: 'u1', partSize: 64 * 1024 * 1024, partCount: 1 });
+      if (path.endsWith('/part-urls')) {
+        const partNumbers = body.partNumbers as number[];
+        return jsonResponse({ urls: partNumbers.map((partNumber) => ({ partNumber, url: `signed://${partNumber}`, expiresAt: '2030-01-01T00:00:00.000Z' })) });
+      }
+      if (path.endsWith('/complete')) return jsonResponse({ size: 4001 });
+      if (path.endsWith('/abort')) return new Response(null, { status: 204 });
+      return new Response(null, { status: 404 });
+    };
+    const client = createApiClient({ baseUrl: 'https://vault.example/', token: 'multipart-token', homeDir: '/home/test', fetch });
+    const created = await client.multipartCreate('object-key', 4001);
+    const partNumbers = Array.from({ length: 1001 }, (_, index) => index + 1);
+    const urls = await client.multipartPartUrls('object-key', created.uploadId, partNumbers);
+    const complete = await client.multipartComplete('object-key', created.uploadId, [
+      { partNumber: 1, etag: 'etag-1' },
+      { partNumber: 2, etag: 'etag-2' },
+    ]);
+    await client.multipartAbort('object-key', created.uploadId);
+
+    expect(urls.size).toBe(1001);
+    expect(urls.get(1001)).toBe('signed://1001');
+    expect(complete.size).toBe(4001);
+    expect(seen.map(({ path }) => path)).toEqual([
+      '/v1/storage/multipart/create',
+      '/v1/storage/multipart/part-urls',
+      '/v1/storage/multipart/part-urls',
+      '/v1/storage/multipart/part-urls',
+      '/v1/storage/multipart/complete',
+      '/v1/storage/multipart/abort',
+    ]);
+    expect(seen.slice(1, 4).map(({ body }) => (body.partNumbers as number[]).length)).toEqual([500, 500, 1]);
+    expect(seen.every(({ authorization }) => authorization === 'Bearer multipart-token')).toBe(true);
   });
 
   it('retries 429, 5xx, and network failures with backoff, but not inactive or quota errors', async () => {
@@ -329,6 +467,401 @@ describe('createSyncEngine', () => {
     expect(storage.commits[0]?.uploaded).toContain(MANIFEST_OBJECT_KEY);
   });
 
+  it('uses single PUT at the threshold and multipart one byte above it', async () => {
+    const dir = await makeTempDir();
+    const atThreshold = path.join(dir, 'threshold.txt');
+    const aboveThreshold = path.join(dir, 'above-threshold.txt');
+    await writeFile(atThreshold, 'abc');
+    await writeFile(aboveThreshold, 'abcd');
+    const baseCrypto = fakeCipher();
+    let encryptCalls = 0;
+    const crypto: CryptoApi = {
+      ...baseCrypto,
+      async *encryptStream(key, plaintext) {
+        encryptCalls += 1;
+        yield* baseCrypto.encryptStream(key, plaintext);
+      },
+    };
+    const storage = makeFakeStorage(crypto);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    const sync = engine(storage, crypto, { multipartThresholdBytes: 8, multipartSizing: storage.multipart.sizing });
+    const result = await sync.run([await candidate(atThreshold), await candidate(aboveThreshold)]);
+    const thresholdKey = crypto.objectKeyForPath(new Uint8Array([1]), atThreshold);
+    const aboveKey = crypto.objectKeyForPath(new Uint8Array([1]), aboveThreshold);
+
+    expect(result.uploaded).toBe(2);
+    expect(storage.uploadRequests.flat().find(({ objectKey }) => objectKey === thresholdKey)?.size).toBe(8);
+    expect(storage.multipart.creates.map(({ objectKey, size }) => ({ objectKey, size }))).toEqual([{ objectKey: aboveKey, size: 9 }]);
+    expect(encryptCalls).toBe(2);
+  });
+
+  it('splits exact and partial boundaries, completes ordered ETags, and restores multipart bytes', async () => {
+    const dir = await makeTempDir();
+    const exact = path.join(dir, 'boundary.txt');
+    const partial = path.join(dir, 'boundary-plus-one.txt');
+    const restored = path.join(dir, 'restored');
+    await writeFile(exact, 'abc');
+    await writeFile(partial, 'abcd');
+    const baseCrypto = fakeCipher();
+    let encryptCalls = 0;
+    const crypto: CryptoApi = {
+      ...baseCrypto,
+      async *encryptStream(key, plaintext) {
+        encryptCalls += 1;
+        yield* baseCrypto.encryptStream(key, plaintext);
+      },
+    };
+    const storage = makeFakeStorage(crypto);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    const sync = engine(storage, crypto, { multipartThresholdBytes: 7, multipartSizing: storage.multipart.sizing });
+    const result = await sync.run([await candidate(exact), await candidate(partial)]);
+    const exactKey = crypto.objectKeyForPath(new Uint8Array([1]), exact);
+    const partialKey = crypto.objectKeyForPath(new Uint8Array([1]), partial);
+
+    expect(result.uploaded).toBe(2);
+    expect(encryptCalls).toBe(2);
+    expect(storage.objects.get(exactKey)).toEqual(Buffer.from('fake:abc'));
+    expect(storage.objects.get(partialKey)).toEqual(Buffer.from('fake:abcd'));
+    expect(storage.multipart.puts.filter(({ objectKey }) => objectKey === exactKey).map(({ contentLength }) => contentLength)).toEqual(['4', '4']);
+    expect(storage.multipart.puts.filter(({ objectKey }) => objectKey === partialKey).map(({ contentLength }) => contentLength)).toEqual(['4', '4', '1']);
+    expect(storage.multipart.puts.every(({ authorization }) => authorization === null)).toBe(true);
+    expect(storage.multipart.puts.every(({ contentLength, body }) => contentLength === String(body.byteLength))).toBe(true);
+    const complete = storage.multipart.completes.find(({ objectKey }) => objectKey === partialKey);
+    expect(complete?.parts.map(({ partNumber }) => partNumber)).toEqual([1, 2, 3]);
+    expect(complete?.parts.every(({ etag }) => etag.length > 0)).toBe(true);
+
+    const restoreResult = await sync.restore(restored);
+    expect(restoreResult.restored).toBe(2);
+    expect(await readFile(restoredPath(restored, partial), 'utf8')).toBe('abcd');
+  });
+
+  it('supports a one-part multipart upload using injected tiny sizing', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'one-part.txt');
+    await writeFile(filePath, '');
+    const baseCrypto = fakeCipher();
+    let storage: FakeStorage | undefined;
+    const crypto: CryptoApi = {
+      ...baseCrypto,
+      async *encryptStream(key, plaintext) {
+        if (!storage || storage.multipart.creates.length === 0) throw new Error('multipart create must precede encryption');
+        yield* baseCrypto.encryptStream(key, plaintext);
+      },
+    };
+    storage = makeFakeStorage(crypto);
+    storage.multipart.sizing = tinyMultipartSizing(8);
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 1,
+      multipartSizing: storage.multipart.sizing,
+    }).run([await candidate(filePath)]);
+    const key = crypto.objectKeyForPath(new Uint8Array([1]), filePath);
+
+    expect(result.uploaded).toBe(1);
+    expect(storage.multipart.puts.filter(({ objectKey }) => objectKey === key).map(({ body }) => body.byteLength)).toEqual([5]);
+    expect(storage.multipart.completes.find(({ objectKey }) => objectKey === key)?.parts).toHaveLength(1);
+  });
+
+  it('retries a temporary part failure with the same retained buffer', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'part-retry.txt');
+    await writeFile(filePath, 'retry');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const key = crypto.objectKeyForPath(new Uint8Array([1]), filePath);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    storage.multipart.failures.set(key, new Map([[1, [503]]]));
+    const sleeps: number[] = [];
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartSizing: storage.multipart.sizing,
+      multipartSleep: async (milliseconds) => { sleeps.push(milliseconds); },
+    }).run([await candidate(filePath)]);
+    const firstPartPuts = storage.multipart.puts.filter(({ objectKey, partNumber }) => objectKey === key && partNumber === 1);
+
+    expect(result.failed).toEqual([]);
+    expect(firstPartPuts).toHaveLength(2);
+    expect(firstPartPuts[0]?.body).toEqual(firstPartPuts[1]?.body);
+    expect(sleeps).toEqual([100]);
+    expect(storage.multipart.aborts).toEqual([]);
+  });
+
+  it('retries rate-limited and network part failures with retained buffers', async () => {
+    const dir = await makeTempDir();
+    const rateLimitedPath = path.join(dir, 'rate-limited.txt');
+    const networkPath = path.join(dir, 'network-failure.txt');
+    await writeFile(rateLimitedPath, 'rate');
+    await writeFile(networkPath, 'network');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const rateLimitedKey = crypto.objectKeyForPath(new Uint8Array([1]), rateLimitedPath);
+    const networkKey = crypto.objectKeyForPath(new Uint8Array([1]), networkPath);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    storage.multipart.failures.set(rateLimitedKey, new Map([[1, [429]]]));
+    storage.multipart.failures.set(networkKey, new Map([[1, ['network']]]));
+    const sleeps: number[] = [];
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartSizing: storage.multipart.sizing,
+      multipartSleep: async (milliseconds) => { sleeps.push(milliseconds); },
+    }).run([await candidate(rateLimitedPath), await candidate(networkPath)]);
+
+    expect(result.failed).toEqual([]);
+    for (const key of [rateLimitedKey, networkKey]) {
+      const firstPartPuts = storage.multipart.puts.filter(({ objectKey, partNumber }) => objectKey === key && partNumber === 1);
+      expect(firstPartPuts).toHaveLength(2);
+      expect(firstPartPuts[0]?.body).toEqual(firstPartPuts[1]?.body);
+    }
+    expect(sleeps).toEqual([100, 100]);
+    expect(storage.multipart.aborts).toEqual([]);
+  });
+
+  it('refreshes a forbidden part URL and retries that part', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'refresh-url.txt');
+    await writeFile(filePath, 'refresh');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const key = crypto.objectKeyForPath(new Uint8Array([1]), filePath);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    storage.multipart.failures.set(key, new Map([[1, [403]]]));
+    const sleeps: number[] = [];
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartSizing: storage.multipart.sizing,
+      multipartSleep: async (milliseconds) => { sleeps.push(milliseconds); },
+    }).run([await candidate(filePath)]);
+    const partOnePuts = storage.multipart.puts.filter(({ objectKey, partNumber }) => objectKey === key && partNumber === 1);
+    const requests = storage.multipart.partUrlRequests.filter(({ objectKey }) => objectKey === key);
+
+    expect(result.failed).toEqual([]);
+    expect(requests.map(({ partNumbers }) => partNumbers)).toEqual([[1, 2, 3], [1]]);
+    expect(partOnePuts).toHaveLength(2);
+    expect(partOnePuts[0]?.url).not.toBe(partOnePuts[1]?.url);
+    expect(partOnePuts[0]?.body).toEqual(partOnePuts[1]?.body);
+    expect(sleeps).toEqual([100]);
+  });
+
+  it('aborts permanent part failures, excludes that file, and continues with another file', async () => {
+    const dir = await makeTempDir();
+    const failingPath = path.join(dir, 'permanent-failure.txt');
+    const succeedingPath = path.join(dir, 'other-file.txt');
+    await writeFile(failingPath, 'failure');
+    await writeFile(succeedingPath, 'success');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const failingKey = crypto.objectKeyForPath(new Uint8Array([1]), failingPath);
+    const succeedingKey = crypto.objectKeyForPath(new Uint8Array([1]), succeedingPath);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    storage.multipart.failures.set(failingKey, new Map([[1, [400]]]));
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartSizing: storage.multipart.sizing,
+      multipartSleep: async () => undefined,
+    }).run([await candidate(failingPath), await candidate(succeedingPath)]);
+
+    expect(result.failed.some(({ path: failed }) => failed === failingPath)).toBe(true);
+    expect(result.manifest.entries[failingPath]).toBeUndefined();
+    expect(result.manifest.entries[succeedingPath]).toBeDefined();
+    expect(storage.multipart.puts.filter(({ objectKey }) => objectKey === failingKey)).toHaveLength(1);
+    expect(storage.multipart.aborts.some(({ objectKey }) => objectKey === failingKey)).toBe(true);
+    expect(storage.multipart.completes.some(({ objectKey }) => objectKey === failingKey)).toBe(false);
+    expect(storage.objects.has(succeedingKey)).toBe(true);
+  });
+
+  it('exhausts three part retries with backoff before aborting', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'retry-exhaustion.txt');
+    await writeFile(filePath, 'unstable');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const key = crypto.objectKeyForPath(new Uint8Array([1]), filePath);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    storage.multipart.failures.set(key, new Map([[1, [503, 503, 503, 503]]]));
+    const sleeps: number[] = [];
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartSizing: storage.multipart.sizing,
+      multipartSleep: async (milliseconds) => { sleeps.push(milliseconds); },
+    }).run([await candidate(filePath)]);
+    const partOnePuts = storage.multipart.puts.filter(({ objectKey, partNumber }) => objectKey === key && partNumber === 1);
+
+    expect(partOnePuts).toHaveLength(4);
+    expect(sleeps).toEqual([100, 200, 400]);
+    expect(result.failed.some(({ path: failed }) => failed === filePath)).toBe(true);
+    expect(storage.multipart.aborts.some(({ objectKey }) => objectKey === key)).toBe(true);
+    expect(storage.multipart.completes.some(({ objectKey }) => objectKey === key)).toBe(false);
+    expect(result.manifest.entries[filePath]).toBeUndefined();
+  });
+
+  it('aborts without complete when ciphertext is shorter than ciphertextSize', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'truncated-ciphertext.txt');
+    await writeFile(filePath, 'truncate');
+    const baseCrypto = fakeCipher();
+    const prefix = Buffer.from('fake:');
+    const crypto: CryptoApi = {
+      ...baseCrypto,
+      async *encryptStream(_key, plaintext) {
+        yield prefix;
+        let pending: Uint8Array | undefined;
+        for await (const bytes of plaintext) {
+          if (pending) yield pending;
+          pending = bytes;
+        }
+        if (pending && pending.byteLength > 1) yield pending.subarray(0, pending.byteLength - 1);
+      },
+    };
+    const storage = makeFakeStorage(crypto);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartSizing: storage.multipart.sizing,
+    }).run([await candidate(filePath)]);
+
+    expect(result.failed.find(({ path: failed }) => failed === filePath)?.error).toContain('Source or ciphertext size changed');
+    expect(storage.multipart.aborts).toHaveLength(1);
+    expect(storage.multipart.completes).toEqual([]);
+    expect(result.manifest.entries[filePath]).toBeUndefined();
+  });
+
+  it('aborts a bad complete response without manifesting the stored object', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'bad-complete.txt');
+    await writeFile(filePath, 'complete');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const key = crypto.objectKeyForPath(new Uint8Array([1]), filePath);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    storage.multipart.badCompleteSize = true;
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartSizing: storage.multipart.sizing,
+    }).run([await candidate(filePath)]);
+
+    expect(result.failed.find(({ path: failed }) => failed === filePath)?.error).toContain('complete response size');
+    expect(storage.multipart.completes).toHaveLength(1);
+    expect(storage.multipart.aborts).toHaveLength(1);
+    expect(result.manifest.entries[filePath]).toBeUndefined();
+    expect(storage.commits.some(({ uploaded }) => uploaded.includes(key))).toBe(true);
+  });
+
+  it('aborts on missing ETag and reports abort errors when cleanup also fails', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'missing-etag.txt');
+    await writeFile(filePath, 'etag');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const key = crypto.objectKeyForPath(new Uint8Array([1]), filePath);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    storage.multipart.missingEtag.add(key);
+    storage.multipart.abortFailure = 'abort unavailable';
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartSizing: storage.multipart.sizing,
+    }).run([await candidate(filePath)]);
+
+    expect(result.failed.find(({ path: failed }) => failed === filePath)?.error).toContain('missing ETag');
+    expect(result.failed.find(({ path: failed }) => failed === filePath)?.error).toContain('abort unavailable');
+    expect(storage.multipart.aborts).toHaveLength(1);
+    expect(result.manifest.entries[filePath]).toBeUndefined();
+  });
+
+  it('aborts when create sizing differs from the configured multipart sizing', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'bad-create-size.txt');
+    await writeFile(filePath, 'create');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    const create = storage.api.multipartCreate.bind(storage.api);
+    storage.api.multipartCreate = async (objectKey, size) => {
+      const response = await create(objectKey, size);
+      return { ...response, partSize: response.partSize + 1 };
+    };
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartSizing: storage.multipart.sizing,
+    }).run([await candidate(filePath)]);
+
+    expect(result.failed.find(({ path: failed }) => failed === filePath)?.error).toContain('part sizing');
+    expect(storage.multipart.aborts).toHaveLength(1);
+    expect(storage.multipart.completes).toEqual([]);
+  });
+
+  it('aborts when encrypted output contains bytes beyond the declared ciphertext size', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'extra-ciphertext.txt');
+    await writeFile(filePath, 'extra');
+    const baseCrypto = fakeCipher();
+    const crypto: CryptoApi = {
+      ...baseCrypto,
+      async *encryptStream(key, plaintext) {
+        yield* baseCrypto.encryptStream(key, plaintext);
+        yield Buffer.from('!');
+      },
+    };
+    const storage = makeFakeStorage(crypto);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    const result = await engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartSizing: storage.multipart.sizing,
+    }).run([await candidate(filePath)]);
+
+    expect(result.failed.find(({ path: failed }) => failed === filePath)?.error).toContain('exceeds the expected size');
+    expect(storage.multipart.aborts).toHaveLength(1);
+    expect(storage.multipart.completes).toEqual([]);
+    expect(result.manifest.entries[filePath]).toBeUndefined();
+  });
+
+  it('bounds multipart concurrency and stops reading ciphertext while all part slots are occupied', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'backpressure.txt');
+    await writeFile(filePath, '0123456789abcdef0123456789abcdef');
+    const baseCrypto = fakeCipher();
+    let yieldedBytes = 0;
+    let encryptCalls = 0;
+    const crypto: CryptoApi = {
+      ...baseCrypto,
+      async *encryptStream(_key, plaintext) {
+        encryptCalls += 1;
+        const prefix = Buffer.from('fake:');
+        yieldedBytes += prefix.byteLength;
+        yield prefix;
+        for await (const bytes of plaintext) {
+          for (const byte of bytes) {
+            yieldedBytes += 1;
+            yield Uint8Array.of(byte);
+          }
+        }
+      },
+    };
+    let releaseGate: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    const storage = makeFakeStorage(crypto);
+    storage.multipart.gate = gate;
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    const sync = engine(storage, crypto, {
+      multipartThresholdBytes: 0,
+      multipartConcurrency: 3,
+      multipartSizing: storage.multipart.sizing,
+    });
+    const running = sync.run([await candidate(filePath)]);
+    try {
+      for (let attempt = 0; attempt < 1000 && storage.multipart.active < 3; attempt += 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      }
+      expect(storage.multipart.active).toBe(3);
+      expect(storage.multipart.maxActive).toBe(3);
+      expect(yieldedBytes).toBe(12);
+      expect(encryptCalls).toBe(1);
+    } finally {
+      releaseGate?.();
+    }
+    const result = await running;
+    expect(result.failed).toEqual([]);
+    expect(storage.multipart.maxActive).toBeLessThanOrEqual(3);
+  });
+
   it('does not manifest an upload when actual ciphertext length differs from preflight', async () => {
     const dir = await makeTempDir();
     const filePath = path.join(dir, 'changing-encryption-length.txt');
@@ -337,9 +870,10 @@ describe('createSyncEngine', () => {
     let streamCalls = 0;
     const crypto: CryptoApi = {
       ...baseCrypto,
+      ciphertextSize: (size) => baseCrypto.ciphertextSize(size) + 1,
       async *encryptStream(_key, plaintext) {
         streamCalls += 1;
-        yield Buffer.from(streamCalls === 1 ? 'fake:' : 'fake:!');
+        yield Buffer.from('fake:');
         for await (const bytes of plaintext) yield bytes;
       },
     };
@@ -347,15 +881,15 @@ describe('createSyncEngine', () => {
     const result = await engine(storage, crypto).run([await candidate(filePath)]);
     const objectKey = crypto.objectKeyForPath(new Uint8Array([1]), filePath);
 
-    expect(streamCalls).toBe(2);
+    expect(streamCalls).toBe(1);
     expect(result.failed.some(({ path: failedPath }) => failedPath === filePath)).toBe(true);
     expect(result.manifest.entries[filePath]).toBeUndefined();
     expect(storage.objects.has(MANIFEST_OBJECT_KEY)).toBe(false);
     expect(storage.commits.at(-1)?.uploaded).toContain(objectKey);
     expect(storage.uploadRequests.flat().find(({ objectKey: key }) => key === objectKey)?.size)
-      .toBe(Buffer.byteLength('content') + Buffer.byteLength('fake:'));
+      .toBe(Buffer.byteLength('content') + Buffer.byteLength('fake:') + 1);
     expect(storage.putContentLengths.find(({ objectKey: key }) => key === objectKey)?.value)
-      .toBe(String(Buffer.byteLength('content') + Buffer.byteLength('fake:')));
+      .toBe(String(Buffer.byteLength('content') + Buffer.byteLength('fake:') + 1));
   });
 
   it('does not upload unchanged files on the second run', async () => {
