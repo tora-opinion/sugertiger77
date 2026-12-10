@@ -5,6 +5,16 @@ import { mkdir, rename, rm, stat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+// 契約の定数・サイズ計算は複製せず契約から直接読む（サーバーと食い違わないように）。
+// 配布時はバンドラ（esbuild等）で契約ごとまとめる前提。
+import {
+  MANIFEST_OBJECT_KEY,
+  MULTIPART_MAX_OBJECT_BYTES,
+  MULTIPART_MAX_PARTS,
+  MULTIPART_THRESHOLD_BYTES,
+  multipartPartCount,
+  multipartPartSize,
+} from 'r2-vault-contracts';
 import type {
   ApiErrorCode,
   Classification,
@@ -33,33 +43,6 @@ import type {
   UploadUrlsResponse,
 } from 'r2-vault-contracts';
 
-// Runtime copies of the multipart sizing contract. The source-only contract package is not
-// loadable on every supported Node 22 runtime, so keep these exactly aligned with contracts/src/index.ts.
-const CONTRACT_MIB = 1024 * 1024;
-const MULTIPART_THRESHOLD_BYTES: typeof import('r2-vault-contracts').MULTIPART_THRESHOLD_BYTES = 64 * CONTRACT_MIB;
-const MULTIPART_MAX_PARTS: typeof import('r2-vault-contracts').MULTIPART_MAX_PARTS = 10_000;
-const MULTIPART_DEFAULT_PART_BYTES = 64 * CONTRACT_MIB;
-const MULTIPART_MAX_PART_BYTES = 90 * CONTRACT_MIB;
-const MULTIPART_MAX_OBJECT_BYTES = MULTIPART_MAX_PARTS * MULTIPART_MAX_PART_BYTES;
-
-function multipartPartSize(ciphertextBytes: number): number {
-  if (!Number.isSafeInteger(ciphertextBytes) || ciphertextBytes < 1) {
-    throw new RangeError('invalid size');
-  }
-  if (ciphertextBytes > MULTIPART_MAX_OBJECT_BYTES) {
-    throw new RangeError('object too large for multipart');
-  }
-  if (Math.ceil(ciphertextBytes / MULTIPART_DEFAULT_PART_BYTES) <= MULTIPART_MAX_PARTS) {
-    return MULTIPART_DEFAULT_PART_BYTES;
-  }
-  return Math.ceil(ciphertextBytes / MULTIPART_MAX_PARTS / CONTRACT_MIB) * CONTRACT_MIB;
-}
-
-function multipartPartCount(ciphertextBytes: number): number {
-  return Math.ceil(ciphertextBytes / multipartPartSize(ciphertextBytes));
-}
-
-const MANIFEST_OBJECT_KEY: typeof import('r2-vault-contracts').MANIFEST_OBJECT_KEY = 'manifest.enc';
 
 const API_URL_CHUNK_SIZE = 500;
 const LLM_CHUNK_SIZE = 100;
