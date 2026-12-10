@@ -1143,7 +1143,7 @@ describe('createSyncEngine', () => {
     expect(new Set(uploadedKeys).size).toBe(expectedUploadKeys.length);
     expect([...uploadedKeys].sort()).toEqual([...expectedUploadKeys].sort());
     expect(uploadedKeys.some((key) => deletedKeys.includes(key))).toBe(false);
-  });
+  }, 60_000); // 実ファイルを1,200個作るため、既定の5秒では遅いマシンで足りない
 
   it('batches mixed uploads and expired deletes without duplicates or key overlap', async () => {
     const dir = await makeTempDir();
