@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { authenticate, createSubscriptionStore, handleAuth } from '../../src/auth/index.js';
+import { authenticate, createAuthHandler, createSubscriptionStore, handleAuth } from '../../src/auth/index.js';
 import {
   bearer,
   executionContext,
@@ -59,7 +59,7 @@ describe('auth endpoints', () => {
     const row = setup.db.users.get(body.userId)!;
     expect(row.email).toBe('user@example.test');
     expect(row.password_salt).toMatch(/^[0-9a-f]{32}$/);
-    expect(row.password_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.password_hash).toMatch(/^pbkdf2-sha256\$100000\$[0-9a-f]{32}\$[0-9a-f]{64}$/);
     const salt = Uint8Array.from(row.password_salt.match(/../g)!, (byte) => Number.parseInt(byte, 16));
     const passwordKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(PASSWORD), 'PBKDF2', false, ['deriveBits']);
     const expectedHash = new Uint8Array(await crypto.subtle.deriveBits(
@@ -67,7 +67,7 @@ describe('auth endpoints', () => {
       passwordKey,
       256,
     ));
-    expect(row.password_hash).toBe(Array.from(expectedHash, (byte) => byte.toString(16).padStart(2, '0')).join(''));
+    expect(row.password_hash).toBe(`pbkdf2-sha256$100000$${row.password_salt}$${Array.from(expectedHash, (byte) => byte.toString(16).padStart(2, '0')).join('')}`);
     const payloadPart = body.token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
     const tokenPayload = JSON.parse(atob(payloadPart + '='.repeat((4 - payloadPart.length % 4) % 4))) as { iat: number; exp: number };
     expect(tokenPayload.exp - tokenPayload.iat).toBe(30 * 24 * 60 * 60);
@@ -108,7 +108,7 @@ describe('auth endpoints', () => {
     expect((await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: 'wrong password' }, differentIp))?.status).toBe(401);
     const success = await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: PASSWORD }, differentIp);
     expect(success?.status).toBe(200);
-    expect(setup.db.attempts.size).toBe(1); // the first IP's independent counter remains
+    expect(setup.db.attempts.size).toBe(4); // email and IP counters remain; success resets only its pair counter
 
     const staleStartedAt = Math.floor(Date.now() / 1000) - 901;
     const key = JSON.stringify(['limit@example.test', '203.0.113.14']);
@@ -116,6 +116,60 @@ describe('auth endpoints', () => {
     const newWindow = await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: 'wrong password' }, headers);
     expect(newWindow?.status).toBe(401);
     expect(setup.db.attempts.get(key)).toMatchObject({ count: 1 });
+  });
+
+  it('limits an email across IPs and an IP across emails', async () => {
+    for (let index = 0; index < 10; index += 1) {
+      const response = await postAuth(
+        setup.env,
+        '/v1/auth/login',
+        { email: 'email-limit@example.test', password: 'wrong password' },
+        { 'CF-Connecting-IP': `198.51.100.${index + 1}` },
+      );
+      expect(response?.status).toBe(401);
+    }
+    expect((await postAuth(
+      setup.env,
+      '/v1/auth/login',
+      { email: 'email-limit@example.test', password: 'wrong password' },
+      { 'CF-Connecting-IP': '198.51.100.50' },
+    ))?.status).toBe(429);
+
+    setup = makeEnv();
+    for (let index = 0; index < 30; index += 1) {
+      const response = await postAuth(
+        setup.env,
+        '/v1/auth/login',
+        { email: `ip-limit-${index}@example.test`, password: 'wrong password' },
+        { 'CF-Connecting-IP': '203.0.113.77' },
+      );
+      expect(response?.status).toBe(401);
+    }
+    expect((await postAuth(
+      setup.env,
+      '/v1/auth/login',
+      { email: 'ip-limit-final@example.test', password: 'wrong password' },
+      { 'CF-Connecting-IP': '203.0.113.77' },
+    ))?.status).toBe(429);
+  });
+
+  it('accepts legacy raw hashes and upgrades them after a successful login', async () => {
+    const user = setup.db.addUser({ email: 'legacy@example.test' });
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(PASSWORD), 'PBKDF2', false, ['deriveBits']);
+    const hash = new Uint8Array(await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 100_000 },
+      key,
+      256,
+    ));
+    user.password_salt = Array.from(salt, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    user.password_hash = Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('');
+
+    const response = await postAuth(setup.env, '/v1/auth/login', { email: user.email, password: PASSWORD });
+
+    expect(response?.status).toBe(200);
+    expect(user.password_hash).toMatch(/^pbkdf2-sha256\$100000\$/);
+    expect(user.password_salt).toMatch(/^[0-9a-f]{32}$/);
   });
 
   it('rejects malformed auth input and returns null for unowned route/method pairs', async () => {
@@ -193,6 +247,14 @@ describe('auth endpoints', () => {
       created_at: new Date().toISOString(),
     });
 
+    const ownEmailPairKey = JSON.stringify([own.email, '192.0.2.99']);
+    setup.db.seedAttempt(ownEmailPairKey, 2, Math.floor(Date.now() / 1000));
+    setup.db.attempts.set(`email:${own.email}`, { count: 2, window_started_at: Math.floor(Date.now() / 1000) });
+    setup.db.llmUsage.set(own.id, { month_count: 3, monthly_input_chars: 100 });
+    setup.db.llmUsage.set(other.id, { month_count: 1, monthly_input_chars: 20 });
+    setup.db.llmCache.add(`u:${own.id}:deadbeef`);
+    setup.db.llmCache.add(`u:${other.id}:deadbeef`);
+
     const response = await handleAuth(authRequest('/v1/account', { method: 'DELETE', headers: bearer(token) }), setup.env, executionContext());
     expect(response?.status).toBe(204);
     expect(setup.db.users.has(own.id)).toBe(false);
@@ -203,6 +265,58 @@ describe('auth endpoints', () => {
     expect(setup.bucket.listPrefixes).toEqual([`u/${own.id}/`, `u/${own.id}/`]);
     expect(setup.bucket.abortedUploadIds).toEqual([pending.uploadId]);
     expect(setup.db.multipartUploads.size).toBe(0);
+    expect(setup.db.llmUsage.has(own.id)).toBe(false);
+    expect(setup.db.llmUsage.has(other.id)).toBe(true);
+    expect([...setup.db.llmCache]).toEqual([`u:${other.id}:deadbeef`]);
+    expect(setup.db.attempts.has(ownEmailPairKey)).toBe(false);
+    expect(setup.db.attempts.has(`email:${own.email}`)).toBe(false);
+  });
+
+  it('cancels Stripe before account deletion and preserves all data if cancellation fails', async () => {
+    const own = setup.db.addUser();
+    const token = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256' }, {
+      sub: own.id,
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    setup.bucket.objects.set(`u/${own.id}/keep`, { size: 7 });
+    setup.db.llmUsage.set(own.id, { month_count: 1, monthly_input_chars: 10 });
+
+    let cancellationCalled = false;
+    const successfulHandler = createAuthHandler({
+      cancelStripeSubscriptions: async (userId) => {
+        expect(userId).toBe(own.id);
+        cancellationCalled = true;
+        expect(setup.bucket.objects.has(`u/${own.id}/keep`)).toBe(true);
+      },
+    });
+    const deleted = await successfulHandler(
+      authRequest('/v1/account', { method: 'DELETE', headers: bearer(token) }),
+      setup.env,
+      executionContext(),
+    );
+    expect(deleted?.status).toBe(204);
+    expect(cancellationCalled).toBe(true);
+
+    const preserved = setup.db.addUser({ email: 'preserve@example.test' });
+    const preservedToken = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256' }, {
+      sub: preserved.id,
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    setup.bucket.objects.set(`u/${preserved.id}/keep`, { size: 9 });
+    setup.db.llmUsage.set(preserved.id, { month_count: 2, monthly_input_chars: 20 });
+    const failingHandler = createAuthHandler({ cancelStripeSubscriptions: async () => { throw new Error('Stripe unavailable'); } });
+    const failed = await failingHandler(
+      authRequest('/v1/account', { method: 'DELETE', headers: bearer(preservedToken) }),
+      setup.env,
+      executionContext(),
+    );
+    expect(failed?.status).toBe(502);
+    expect(setup.db.users.has(preserved.id)).toBe(true);
+    expect(setup.db.llmUsage.has(preserved.id)).toBe(true);
+    expect(setup.bucket.objects.has(`u/${preserved.id}/keep`)).toBe(true);
+    expect(setup.bucket.listPrefixes).not.toContain(`u/${preserved.id}/`);
   });
 
   it('preserves the account and multipart record when R2 abort fails during deletion', async () => {

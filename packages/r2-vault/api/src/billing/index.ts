@@ -46,6 +46,16 @@ export interface StripeLikeClient {
       create(params: Stripe.BillingPortal.SessionCreateParams): Promise<Stripe.BillingPortal.Session>;
     };
   };
+  subscriptions: {
+    retrieve(subscriptionId: string): Promise<unknown>;
+    cancel(subscriptionId: string): Promise<unknown>;
+    list(params: {
+      customer: string;
+      status: 'all';
+      limit: number;
+      starting_after?: string;
+    }): Promise<{ data: unknown[]; has_more: boolean }>;
+  };
   webhooks: {
     constructEventAsync(
       payload: string,
@@ -78,11 +88,15 @@ export interface StripeEventStore {
 
 export interface BillingDependencies {
   authenticate: Authenticator;
-  store: SubscriptionStore;
+  store: SubscriptionStore & Partial<Pick<InternalBillingSubscriptionStore, 'updateStripeSubscriptionId'>>;
   stripe: StripeLikeClient;
   eventStore?: StripeEventStore;
   clock?: BillingClock;
   webhookCryptoProvider?: Stripe.CryptoProvider;
+}
+
+interface InternalBillingSubscriptionStore {
+  updateStripeSubscriptionId(userId: string, subscriptionId: string | null): Promise<void>;
 }
 
 export type BillingHandler = (
@@ -248,14 +262,15 @@ interface ParsedCheckoutEvent {
 
 interface ParsedSubscriptionEvent {
   kind: 'subscription';
-  customerId: string;
+  subscriptionId: string;
+  customerId: string | null;
   userIdFromMetadata: string | null;
-  patch: Pick<SubscriptionRecord, 'plan' | 'status' | 'currentPeriodEnd'>;
 }
 
 interface ParsedInvoiceEvent {
   kind: 'invoice';
-  customerId: string;
+  subscriptionId: string | null;
+  customerId: string | null;
 }
 
 interface ParsedUnknownEvent {
@@ -299,10 +314,7 @@ function validateEvent(event: Stripe.Event): ValidatedWebhookEvent {
   return { id, created, type, object: data.object };
 }
 
-function parseEvent(
-  event: ValidatedWebhookEvent,
-  env: Env,
-): ParsedWebhookEvent {
+function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
   switch (event.type) {
     case 'checkout.session.completed': {
       const customerId = readCustomerId(event.object.customer, false);
@@ -312,54 +324,49 @@ function parseEvent(
     }
     case 'customer.subscription.created':
     case 'customer.subscription.updated': {
-      const customerId = readCustomerId(event.object.customer, true);
-      if (customerId === null) throw new BillingInputError('invalid webhook payload');
-      const items = event.object.items;
-      if (!isRecord(items) || !Array.isArray(items.data)) {
-        throw new BillingInputError('invalid webhook payload');
-      }
-
-      const prices = priceIds(env);
+      const subscriptionId = readOptionalString(event.object, 'id');
+      if (subscriptionId === null) throw new BillingInputError('invalid webhook payload');
+      const customerId = readCustomerId(event.object.customer, false);
       const metadata = readMetadata(event.object.metadata);
-      let plan: PlanId | null = null;
-      let currentPeriodEnd: string | null = null;
-      for (const item of items.data) {
-        if (!isRecord(item)) throw new BillingInputError('invalid webhook payload');
-        const candidatePlan = planForPrice(priceIdFromItem(item), prices);
-        if (plan === null && candidatePlan !== null) plan = candidatePlan;
-        if (currentPeriodEnd === null) {
-          currentPeriodEnd = periodEnd(item.current_period_end);
-        }
-      }
-
-      const status = event.object.status;
-      if (!isNonEmptyString(status)) throw new BillingInputError('invalid webhook payload');
       return {
         kind: 'subscription',
+        subscriptionId,
         customerId,
         userIdFromMetadata: metadata.userId ?? null,
-        patch: { plan, status: subscriptionStatus(status), currentPeriodEnd },
       };
     }
     case 'customer.subscription.deleted': {
-      const customerId = readCustomerId(event.object.customer, true);
-      if (customerId === null) throw new BillingInputError('invalid webhook payload');
+      const subscriptionId = readOptionalString(event.object, 'id');
+      if (subscriptionId === null) throw new BillingInputError('invalid webhook payload');
+      const customerId = readCustomerId(event.object.customer, false);
       const metadata = readMetadata(event.object.metadata);
       return {
         kind: 'subscription',
+        subscriptionId,
         customerId,
         userIdFromMetadata: metadata.userId ?? null,
-        patch: { plan: null, status: 'canceled', currentPeriodEnd: null },
       };
     }
     case 'invoice.payment_failed': {
-      const customerId = readCustomerId(event.object.customer, true);
-      if (customerId === null) throw new BillingInputError('invalid webhook payload');
-      return { kind: 'invoice', customerId };
+      const customerId = readCustomerId(event.object.customer, false);
+      const subscriptionId = invoiceSubscriptionId(event.object);
+      return { kind: 'invoice', customerId, subscriptionId };
     }
     default:
       return { kind: 'unknown', customerId: null };
   }
+}
+
+function invoiceSubscriptionId(invoice: Record<string, unknown>): string | null {
+  const direct = invoice.subscription;
+  if (direct !== undefined && direct !== null) return readCustomerId(direct, false);
+  const parent = invoice.parent;
+  if (!isRecord(parent)) return null;
+  const details = parent.subscription_details;
+  if (!isRecord(details)) return null;
+  const nested = details.subscription;
+  if (nested === undefined || nested === null) return null;
+  return readCustomerId(nested, false);
 }
 
 function isBillingPath(pathname: string): boolean {
@@ -465,9 +472,120 @@ async function findUserByCandidates(
   return null;
 }
 
+interface RetrievedSubscriptionState {
+  id: string;
+  customerId: string;
+  patch: Pick<SubscriptionRecord, 'plan' | 'status' | 'currentPeriodEnd'>;
+}
+
+function parseRetrievedSubscription(value: unknown, env: Env): RetrievedSubscriptionState {
+  if (!isRecord(value)) throw new Error('invalid Stripe subscription response');
+  const id = value.id;
+  const status = value.status;
+  if (!isNonEmptyString(id) || !isNonEmptyString(status)) {
+    throw new Error('invalid Stripe subscription response');
+  }
+  let customerId: string;
+  try {
+    const parsedCustomerId = readCustomerId(value.customer, true);
+    if (parsedCustomerId === null) throw new Error('missing Stripe customer id');
+    customerId = parsedCustomerId;
+  } catch {
+    throw new Error('invalid Stripe subscription response');
+  }
+
+  const items = value.items;
+  if (!isRecord(items) || !Array.isArray(items.data)) {
+    throw new Error('invalid Stripe subscription response');
+  }
+  const firstItem = items.data[0];
+  const prices = priceIds(env);
+  let plan: PlanId | null = null;
+  if (firstItem !== undefined) {
+    try {
+      plan = planForPrice(priceIdFromItem(firstItem), prices);
+    } catch {
+      throw new Error('invalid Stripe subscription response');
+    }
+  }
+
+  const rawPeriodEnd = value.current_period_end ??
+    (isRecord(firstItem) ? firstItem.current_period_end : null);
+  let currentPeriodEnd: string | null;
+  try {
+    currentPeriodEnd = periodEnd(rawPeriodEnd);
+  } catch {
+    throw new Error('invalid Stripe subscription response');
+  }
+
+  return {
+    id,
+    customerId,
+    patch: { plan, status: subscriptionStatus(status), currentPeriodEnd },
+  };
+}
+
+function isStripeResourceMissing(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  if (error.statusCode === 404 || error.status === 404 || error.code === 'resource_missing') return true;
+  return isRecord(error.raw) && error.raw.code === 'resource_missing';
+}
+
+async function retrieveSubscriptionState(
+  subscriptionId: string,
+  deps: BillingDependencies,
+  env: Env,
+): Promise<RetrievedSubscriptionState | null> {
+  let value: unknown;
+  try {
+    value = await deps.stripe.subscriptions.retrieve(subscriptionId);
+  } catch (error) {
+    if (isStripeResourceMissing(error)) return null;
+    throw error;
+  }
+  const state = parseRetrievedSubscription(value, env);
+  if (state.id !== subscriptionId) throw new Error('Stripe returned a different subscription');
+  return state;
+}
+
+async function persistSubscriptionSignal(
+  input: {
+    subscriptionId: string;
+    customerId: string | null;
+    userIdFromMetadata?: string | null;
+  },
+  deps: BillingDependencies,
+  env: Env,
+): Promise<void> {
+  const current = await retrieveSubscriptionState(input.subscriptionId, deps, env);
+  const customerId = current?.customerId ?? input.customerId;
+  const matchedByCustomer = customerId
+    ? await deps.store.findByStripeCustomerId(customerId)
+    : null;
+  const user = matchedByCustomer ??
+    (input.userIdFromMetadata ? await deps.store.get(input.userIdFromMetadata) : null);
+  if (!user) return;
+
+  const patch: Pick<SubscriptionRecord, 'plan' | 'status' | 'currentPeriodEnd'> = current?.patch ?? {
+    plan: null,
+    status: 'canceled',
+    currentPeriodEnd: null,
+  };
+  await deps.store.update(user.userId, {
+    ...patch,
+    ...(customerId ? { stripeCustomerId: customerId } : {}),
+  });
+
+  const internalStore = deps.store as SubscriptionStore & Partial<InternalBillingSubscriptionStore>;
+  if (internalStore.updateStripeSubscriptionId) {
+    await internalStore.updateStripeSubscriptionId(user.userId, input.subscriptionId);
+  }
+}
+
 async function applyWebhookEvent(
   parsed: ParsedWebhookEvent,
   deps: BillingDependencies,
+  env: Env,
 ): Promise<void> {
   switch (parsed.kind) {
     case 'unknown':
@@ -489,22 +607,15 @@ async function applyWebhookEvent(
       return;
     }
     case 'subscription': {
-      const matchedByCustomer = await deps.store.findByStripeCustomerId(parsed.customerId);
-      const user = matchedByCustomer ??
-        (parsed.userIdFromMetadata ? await deps.store.get(parsed.userIdFromMetadata) : null);
-      if (!user) return;
-      await deps.store.update(
-        user.userId,
-        matchedByCustomer
-          ? parsed.patch
-          : { ...parsed.patch, stripeCustomerId: parsed.customerId },
-      );
+      await persistSubscriptionSignal(parsed, deps, env);
       return;
     }
     case 'invoice': {
-      const user = await deps.store.findByStripeCustomerId(parsed.customerId);
-      if (!user) return;
-      await deps.store.update(user.userId, { status: 'past_due' });
+      if (parsed.subscriptionId === null) return;
+      await persistSubscriptionSignal({
+        subscriptionId: parsed.subscriptionId,
+        customerId: parsed.customerId,
+      }, deps, env);
       return;
     }
   }
@@ -541,7 +652,7 @@ async function webhook(
   let parsed: ParsedWebhookEvent;
   try {
     validated = validateEvent(event);
-    parsed = parseEvent(validated, env);
+    parsed = parseEvent(validated);
   } catch (error) {
     if (error instanceof BillingConfigurationError) return internalError();
     return apiError(400, 'invalid_request', 'invalid webhook payload');
@@ -562,7 +673,7 @@ async function webhook(
   if (claim === 'in_progress') return internalError();
 
   try {
-    if (claim === 'claimed') await applyWebhookEvent(parsed, deps);
+    if (claim === 'claimed') await applyWebhookEvent(parsed, deps, env);
     await eventStore.complete(validated.id, clock.now());
   } catch (error) {
     try {
@@ -840,15 +951,89 @@ export function createBillingHandler(deps: BillingDependencies): BillingHandler 
   };
 }
 
+function stripeClientFor(env: Env): StripeLikeClient {
+  return new Stripe(env.STRIPE_SECRET_KEY, {
+    httpClient: Stripe.createFetchHttpClient(),
+  });
+}
+
+/** Cancel the account's current subscription before auth deletes any local data. */
+export async function cancelStripeSubscriptionsForAccount(
+  userId: string,
+  env: Env,
+  stripeOverride?: StripeLikeClient,
+): Promise<void> {
+  const account = await env.DB.prepare(
+    'SELECT stripe_customer_id, stripe_subscription_id FROM users WHERE id = ?',
+  )
+    .bind(userId)
+    .first<{ stripe_customer_id: string | null; stripe_subscription_id: string | null }>();
+  if (!account || !isNonEmptyString(account.stripe_customer_id)) return;
+  const customerId = account.stripe_customer_id;
+
+  const stripe = stripeOverride ?? stripeClientFor(env);
+  const handledSubscriptionIds = new Set<string>();
+  const storedSubscriptionId = account.stripe_subscription_id;
+  if (isNonEmptyString(storedSubscriptionId)) {
+    try {
+      const subscription = await stripe.subscriptions.retrieve(storedSubscriptionId);
+      if (!isRecord(subscription) || subscription.id !== storedSubscriptionId) {
+        throw new Error('invalid Stripe subscription response');
+      }
+      const actualCustomer = readCustomerId(subscription.customer, true);
+      if (actualCustomer !== customerId || !isNonEmptyString(subscription.status)) {
+        throw new Error('Stripe subscription does not belong to account customer');
+      }
+      handledSubscriptionIds.add(storedSubscriptionId);
+      if (subscription.status !== 'canceled' && subscription.status !== 'incomplete_expired') {
+        await stripe.subscriptions.cancel(storedSubscriptionId);
+      }
+    } catch (error) {
+      if (!isStripeResourceMissing(error)) throw error;
+    }
+  }
+
+  let startingAfter: string | undefined;
+  const seen = new Set<string>();
+  while (true) {
+    const page = await stripe.subscriptions.list({
+      customer: customerId,
+      status: 'all',
+      limit: 100,
+      ...(startingAfter ? { starting_after: startingAfter } : {}),
+    });
+    if (!isRecord(page) || !Array.isArray(page.data) || typeof page.has_more !== 'boolean') {
+      throw new Error('invalid Stripe subscription list response');
+    }
+    let lastId: string | null = null;
+    for (const rawSubscription of page.data) {
+      if (!isRecord(rawSubscription) || !isNonEmptyString(rawSubscription.id)) {
+        throw new Error('invalid Stripe subscription list item');
+      }
+      const subscriptionCustomerId = readCustomerId(rawSubscription.customer, true);
+      if (subscriptionCustomerId !== customerId || !isNonEmptyString(rawSubscription.status)) {
+        throw new Error('Stripe returned a subscription for a different customer');
+      }
+      lastId = rawSubscription.id;
+      if (handledSubscriptionIds.has(rawSubscription.id)) continue;
+      if (rawSubscription.status !== 'canceled' && rawSubscription.status !== 'incomplete_expired') {
+        await stripe.subscriptions.cancel(rawSubscription.id);
+      }
+    }
+    if (!page.has_more) return;
+    if (!lastId || seen.has(lastId)) throw new Error('invalid Stripe subscription pagination');
+    seen.add(lastId);
+    startingAfter = lastId;
+  }
+}
+
 /** POST /v1/billing/checkout, /portal, /webhook を担当 */
 export async function handleBilling(
   req: Request,
   env: Env,
   ctx: ExecutionContext,
 ): Promise<Response | null> {
-  const stripe = new Stripe(env.STRIPE_SECRET_KEY, {
-    httpClient: Stripe.createFetchHttpClient(),
-  });
+  const stripe = stripeClientFor(env);
   const handler = createBillingHandler({
     authenticate,
     store: createSubscriptionStore(env),
