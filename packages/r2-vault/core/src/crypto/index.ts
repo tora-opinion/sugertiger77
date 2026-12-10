@@ -1,6 +1,7 @@
 import type { CryptoApi } from 'r2-vault-contracts';
 import {
   VaultCryptoError,
+  ciphertextSizeInternal,
   decryptJsonInternal,
   decryptStreamInternal,
   encryptJsonInternal,
@@ -23,4 +24,5 @@ export const vaultCrypto: CryptoApi = {
   encryptJson: encryptJsonInternal,
   decryptJson: decryptJsonInternal,
   objectKeyForPath: objectKeyForPathInternal,
+  ciphertextSize: ciphertextSizeInternal,
 };
