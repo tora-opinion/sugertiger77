@@ -567,7 +567,7 @@ export function makeEnv(): { env: Env; db: FakeD1; bucket: FakeBucket } {
     R2_SECRET_ACCESS_KEY: 'test-secret-key-not-real',
     STRIPE_SECRET_KEY: 'test-stripe-key',
     STRIPE_WEBHOOK_SECRET: 'test-webhook-key',
-    ANTHROPIC_API_KEY: 'test-llm-key',
+    OPENAI_API_KEY: 'test-llm-key',
     R2_ACCOUNT_ID: 'abc123def456',
     R2_BUCKET_NAME: 'test-vault',
     APP_URL: 'https://app.example.test',

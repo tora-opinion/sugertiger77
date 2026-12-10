@@ -513,7 +513,7 @@ async function classifyWithAnthropic(
     const response = await fetchImpl(ANTHROPIC_URL, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${env.ANTHROPIC_API_KEY}`,
+        Authorization: `Bearer ${env.OPENAI_API_KEY}`,
         'anthropic-version': ANTHROPIC_VERSION,
         'content-type': 'application/json',
       },

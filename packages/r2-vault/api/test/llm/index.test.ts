@@ -123,7 +123,7 @@ function makeEnv(monthlyLimit = '10'): Env {
     R2_SECRET_ACCESS_KEY: 'test-placeholder',
     STRIPE_SECRET_KEY: 'test-placeholder',
     STRIPE_WEBHOOK_SECRET: 'test-placeholder',
-    ANTHROPIC_API_KEY: 'test-placeholder',
+    OPENAI_API_KEY: 'test-placeholder',
     R2_ACCOUNT_ID: 'test-placeholder',
     R2_BUCKET_NAME: 'test-placeholder',
     APP_URL: 'https://example.invalid',

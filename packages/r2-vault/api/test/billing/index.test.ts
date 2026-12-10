@@ -24,7 +24,7 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
     R2_SECRET_ACCESS_KEY: 'r2-secret-test-only',
     STRIPE_SECRET_KEY: 'sk_test_only',
     STRIPE_WEBHOOK_SECRET: 'whsec_test_only',
-    ANTHROPIC_API_KEY: 'anthropic-test-only',
+    OPENAI_API_KEY: 'anthropic-test-only',
     R2_ACCOUNT_ID: 'account-test-only',
     R2_BUCKET_NAME: 'bucket-test-only',
     APP_URL: 'https://app.example.test/',

@@ -9,7 +9,7 @@ export interface Env {
   R2_SECRET_ACCESS_KEY: string;
   STRIPE_SECRET_KEY: string;
   STRIPE_WEBHOOK_SECRET: string;
-  ANTHROPIC_API_KEY: string;
+  OPENAI_API_KEY: string;
 
   // vars
   R2_ACCOUNT_ID: string;

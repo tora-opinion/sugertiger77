@@ -15,12 +15,12 @@ bucket_name = "r2-vault-data"
 
 # 秘密情報は wrangler secret で設定する（コード・リポジトリに入れない）:
 #   JWT_SECRET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY,
-#   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, ANTHROPIC_API_KEY
+#   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, OPENAI_API_KEY
 [vars]
 R2_ACCOUNT_ID = ""
 R2_BUCKET_NAME = "r2-vault-data"
 APP_URL = "http://localhost:8787"
-LLM_MODEL = "claude-haiku-5-5"
+LLM_MODEL = "gpt-6-luna"
 LLM_MONTHLY_CALL_LIMIT = "2000"
 STRIPE_PRICE_BASIC = ""
 STRIPE_PRICE_PLUS = ""
