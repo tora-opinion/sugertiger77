@@ -369,7 +369,10 @@ describe('real router + core end-to-end round trips', () => {
       const secondProjected = recordObject(JSON.parse(recordString(secondRecord, 'input')) as unknown, 'second projected LLM input');
       const secondItems = recordArray(secondProjected, 'items');
       const actualParentDir = recordString(recordObject(secondItems[0], 'actual LLM item'), 'parentDir');
-      expect(actualParentDir.startsWith('~/')).toBe(true);
+      // 一時ディレクトリはホーム(偽のAlice)の外。ホーム外はドライブ文字・ルートを落とした相対形で送られる。
+      expect(actualParentDir).not.toMatch(/^([A-Za-z]:|[\\/])/);
+      expect(actualParentDir).not.toContain('\\');
+      expect(actualParentDir.endsWith('Project')).toBe(true);
       const userMatch = /(?:^|[\\/])(?:Users|home)[\\/]([^\\/]+)/i.exec(actual.path);
       if (userMatch) {
         expect(actualParentDir).not.toContain(userMatch[1]!);

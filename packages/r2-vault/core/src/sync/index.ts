@@ -44,6 +44,7 @@ import type {
   UploadUrlsRequest,
   UploadUrlsResponse,
 } from 'r2-vault-contracts';
+import { isSafeLlmClassifyRequest, projectLlmClassifyRequest } from '../classify/llm-metadata.js';
 
 
 const API_URL_CHUNK_SIZE = 500;
@@ -130,13 +131,7 @@ function validObjectKey(value: unknown): value is string {
 }
 
 function isManifestStagingKey(value: string): boolean {
-  return /^manifest-[A-Za-z0-9_-]{22,43}\.enc$/.test(value);
-}
-
-function isSafeExtension(value: unknown): value is string {
-  return typeof value === 'string'
-    && value === value.toLowerCase()
-    && (value === '' || /^\.[\p{L}\p{N}_+-]{1,32}$/u.test(value));
+  return /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/.test(value);
 }
 
 function validUploadId(value: unknown): value is string {
@@ -206,25 +201,6 @@ function validateUrlResponse(value: unknown, label: string): Array<{ objectKey: 
     result.push({ objectKey: item.objectKey, url: item.url });
   }
   return result;
-}
-
-function sanitizeParentDir(value: string, homeDir: string): string {
-  const normalized = path.posix.normalize(value.replace(/\\/g, '/')).replace(/\/$/, '');
-  const home = path.posix.normalize(homeDir.replace(/\\/g, '/')).replace(/\/$/, '');
-  const lowerValue = normalized.toLowerCase();
-  const lowerHome = home.toLowerCase();
-  if (lowerHome && lowerValue === lowerHome) return '~';
-  if (lowerHome && lowerValue.startsWith(`${lowerHome}/`)) return `~/${normalized.slice(home.length + 1)}`;
-
-  const segments = normalized.split('/');
-  const userRoot = segments.findIndex((segment, index) =>
-    (segment.toLowerCase() === 'users' || segment.toLowerCase() === 'home')
-    && index + 1 < segments.length && (segments[index + 1] ?? '').length > 0);
-  if (userRoot >= 0) {
-    const suffix = segments.slice(userRoot + 2).join('/');
-    return suffix ? `~/${suffix}` : '~';
-  }
-  return normalized || '.';
 }
 
 function validateLlmResponse(value: unknown): LlmClassifyResponse {
@@ -455,25 +431,29 @@ export function createApiClient(opts: {
   }
 
   async function classify(req: LlmClassifyRequest): Promise<LlmClassifyResponse> {
-    if (!isRecord(req) || !Array.isArray(req.items) || req.items.some((item) => !isRecord(item)
-      || !isSafeExtension(item.ext)
-      || typeof item.size !== 'number'
-      || !Number.isSafeInteger(item.size)
-      || item.size < 0
-      || typeof item.parentDir !== 'string'
-      || item.parentDir.length > 2048
-      || /[\u0000-\u001f\u007f]/u.test(item.parentDir))) {
+    if (!isRecord(req) || !Array.isArray(req.items)) {
       throw new VaultApiError('invalid_request', 'Invalid classify request');
     }
+    const sourceItems: LlmClassifyItem[] = [];
+    for (const item of req.items) {
+      if (!isRecord(item)
+        || typeof item.ext !== 'string'
+        || typeof item.size !== 'number'
+        || !Number.isSafeInteger(item.size)
+        || item.size < 0
+        || typeof item.parentDir !== 'string') {
+        throw new VaultApiError('invalid_request', 'Invalid classify request');
+      }
+      sourceItems.push({ ext: item.ext, size: item.size, parentDir: item.parentDir });
+    }
     const results: LlmClassifyResponse['results'] = [];
-    for (let start = 0; start < req.items.length; start += LLM_CHUNK_SIZE) {
-      const sourceChunk = req.items.slice(start, start + LLM_CHUNK_SIZE);
-      const items: LlmClassifyItem[] = sourceChunk.map((item) => ({
-        ext: item.ext,
-        size: item.size,
-        parentDir: sanitizeParentDir(item.parentDir, opts.homeDir),
-      }));
-      const raw = await requestJson('/v1/llm/classify', { items });
+    for (let start = 0; start < sourceItems.length; start += LLM_CHUNK_SIZE) {
+      const sourceChunk = sourceItems.slice(start, start + LLM_CHUNK_SIZE);
+      const request: LlmClassifyRequest = projectLlmClassifyRequest(sourceChunk, opts.homeDir);
+      if (!isSafeLlmClassifyRequest(request)) {
+        throw new VaultApiError('invalid_request', 'Invalid classify request');
+      }
+      const raw = await requestJson('/v1/llm/classify', request);
       const response = validateLlmResponse(raw);
       results.push(...response.results
         .filter((result) => result.index >= 0 && result.index < sourceChunk.length)
@@ -1344,7 +1324,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           const outputPath = pathForRestore(entry.path, destRoot);
           const parentDir = path.dirname(outputPath);
           await mkdir(parentDir, { recursive: true });
-          // This narrows the race; the parent can still be swapped after validation.
           const validateParent = async (): Promise<void> => {
             const parentInfo = await lstat(parentDir);
             if (parentInfo.isSymbolicLink() || !parentInfo.isDirectory()) throw new Error('Restore parent is not a regular directory');
@@ -1373,6 +1352,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           if (plaintextSize !== entry.size || plaintextHash.digest('hex') !== entry.sha256) {
             throw new Error('Restored content does not match manifest metadata');
           }
+          // Recheck with lstat + realpath immediately before rename; no await separates the check from rename.
+          // Directory-handle-relative operations are needed to fully close the remaining TOCTOU window.
           await validateParent();
           await rename(temporaryPath, outputPath);
           temporaryPath = undefined;
