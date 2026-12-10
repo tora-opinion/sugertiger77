@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   Classification,
   CryptoApi,
@@ -12,6 +12,25 @@ import type {
   MultipartCompleteRequest,
 } from 'r2-vault-contracts';
 import { createApiClient, createSyncEngine, VaultApiError, type VaultApiClient } from '../../src/sync/index.js';
+
+const symlinkLstatPaths = vi.hoisted(() => new Set<string>());
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      const info = await actual.lstat(...args);
+      if (!symlinkLstatPaths.has(String(args[0]))) return info;
+      return new Proxy(info, {
+        get(target, property) {
+          if (property === 'isSymbolicLink') return () => true;
+          return Reflect.get(target, property, target);
+        },
+      });
+    },
+  };
+});
 
 const MANIFEST_OBJECT_KEY: typeof import('r2-vault-contracts').MANIFEST_OBJECT_KEY = 'manifest.enc';
 
@@ -122,7 +141,7 @@ type FakeStorage = {
     abortFailure?: string;
     badCompleteSize?: boolean;
   };
-  state: { commitFailuresRemaining: number };
+  state: { commitFailuresRemaining: number; commitCallCount: number; failCommitCalls: Set<number> };
   deleteSourceForKey?: Map<string, string>;
 };
 
@@ -145,7 +164,7 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
     active: 0,
     maxActive: 0,
   };
-  const state = { commitFailuresRemaining: 0 };
+  const state = { commitFailuresRemaining: 0, commitCallCount: 0, failCommitCalls: new Set<number>() };
   const deleteSourceForKey = new Map<string, string>();
   const api: VaultApiClient = {
     async uploadUrls(requested) {
@@ -156,11 +175,13 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
       return new Map(keys.filter((key) => objects.has(key)).map((key) => [key, `fake-download://${key}`]));
     },
     async commit(uploaded, deleted) {
+      state.commitCallCount += 1;
       commits.push({ uploaded: [...uploaded], deleted: [...deleted] });
       if (state.commitFailuresRemaining > 0) {
         state.commitFailuresRemaining -= 1;
         throw new Error('temporary commit failure');
       }
+      if (state.failCommitCalls.delete(state.commitCallCount)) throw new Error('temporary commit failure');
     },
     async multipartCreate(objectKey, size) {
       const uploadId = `fake-upload-${multipart.creates.length + 1}`;
@@ -947,6 +968,54 @@ describe('createSyncEngine', () => {
     expect(storage.objects.get(objectKey)).toEqual(originalCiphertext);
   });
 
+  it('rejects a candidate marked as a symlink before requesting upload URLs', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'marked-link.txt');
+    await writeFile(filePath, 'not read');
+    const file = await candidate(filePath);
+    file.entry.isSymlink = true;
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+
+    const result = await engine(storage, crypto).run([file]);
+
+    expect(result.failed.find(({ path: failedPath }) => failedPath === filePath)?.error).toContain('symlink');
+    expect(storage.uploadRequests).toEqual([]);
+    expect(storage.objects.has(crypto.objectKeyForPath(new Uint8Array([1]), filePath))).toBe(false);
+  });
+
+  it('rejects a path that lstat reports as a symlink', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'replaced-link.txt');
+    await writeFile(filePath, 'not uploaded');
+    const file = await candidate(filePath);
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    symlinkLstatPaths.add(filePath);
+    try {
+      const result = await engine(storage, crypto).run([file]);
+      expect(result.failed.find(({ path: failedPath }) => failedPath === filePath)?.error).toContain('regular file');
+      expect(storage.uploadRequests).toEqual([]);
+    } finally {
+      symlinkLstatPaths.delete(filePath);
+    }
+  });
+
+  it('rejects a source whose size no longer matches its scan entry', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'scan-size.txt');
+    await writeFile(filePath, 'scan snapshot');
+    const file = await candidate(filePath);
+    file.entry.size += 1;
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+
+    const result = await engine(storage, crypto).run([file]);
+
+    expect(result.failed.find(({ path: failedPath }) => failedPath === filePath)?.error).toContain('scan snapshot');
+    expect(storage.uploadRequests).toEqual([]);
+  });
+
   it('marks missing entries, deletes after grace, and clears missingSince on reappearance', async () => {
     const dir = await makeTempDir();
     const filePath = path.join(dir, 'missing.txt');
@@ -1048,6 +1117,143 @@ describe('createSyncEngine', () => {
     expect(storage.commits).toHaveLength(2);
   });
 
+  it('batches 1,200 uploads into commits of 500, 500, and 201 with the manifest last', async () => {
+    const dir = await makeTempDir();
+    const candidates = [];
+    for (let index = 0; index < 1200; index += 1) {
+      const filePath = path.join(dir, `small-${index}.txt`);
+      await writeFile(filePath, 'x');
+      candidates.push(await candidate(filePath));
+    }
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+
+    const result = await engine(storage, crypto, { concurrency: 25 }).run(candidates);
+
+    expect(result.failed).toEqual([]);
+    expect(storage.commits.map(({ uploaded }) => uploaded.length)).toEqual([500, 500, 201]);
+    expect(storage.commits.at(-1)?.uploaded).toContain(MANIFEST_OBJECT_KEY);
+    expect(storage.commits.slice(0, -1).every(({ uploaded }) => !uploaded.includes(MANIFEST_OBJECT_KEY))).toBe(true);
+    expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
+
+    const uploadedKeys = storage.commits.flatMap(({ uploaded }) => uploaded.filter((key) => key !== MANIFEST_OBJECT_KEY));
+    const deletedKeys = storage.commits.flatMap(({ deleted }) => deleted);
+    const expectedUploadKeys = candidates.map(({ entry }) => crypto.objectKeyForPath(new Uint8Array([1]), entry.path));
+    expect(uploadedKeys).toHaveLength(expectedUploadKeys.length);
+    expect(new Set(uploadedKeys).size).toBe(expectedUploadKeys.length);
+    expect([...uploadedKeys].sort()).toEqual([...expectedUploadKeys].sort());
+    expect(uploadedKeys.some((key) => deletedKeys.includes(key))).toBe(false);
+  }, 60_000); // 実ファイルを1,200個作るため、既定の5秒では遅いマシンで足りない
+
+  it('batches mixed uploads and expired deletes without duplicates or key overlap', async () => {
+    const dir = await makeTempDir();
+    const candidates = await Promise.all(Array.from({ length: 501 }, async (_, index) => {
+      const filePath = path.join(dir, `mixed-upload-${index}.txt`);
+      await writeFile(filePath, 'x');
+      return candidate(filePath);
+    }));
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const entries: Record<string, Manifest['entries'][string]> = {};
+    for (let index = 0; index < 501; index += 1) {
+      const filePath = `/expired/${index}.txt`;
+      entries[filePath] = {
+        path: filePath,
+        objectKey: crypto.objectKeyForPath(new Uint8Array([1]), filePath),
+        size: 1,
+        mtimeMs: 0,
+        sha256: '0'.repeat(64),
+        uploadedAt: '2025-01-01T00:00:00.000Z',
+        missingSince: '2025-10-01T00:00:00.000Z',
+      };
+    }
+    const manifest: Manifest = { version: 1, generatedAt: '2025-01-01T00:00:00.000Z', entries };
+    storage.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await crypto.encryptJson(new Uint8Array([1]), manifest)));
+
+    const result = await engine(storage, crypto, {
+      concurrency: 25,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      graceDays: 30,
+    }).run(candidates);
+
+    expect(result.failed).toEqual([]);
+    expect(storage.commits.length).toBeGreaterThan(0);
+    expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
+    expect(storage.commits.slice(0, -1).every(({ uploaded }) => !uploaded.includes(MANIFEST_OBJECT_KEY))).toBe(true);
+    expect(storage.commits.at(-1)?.uploaded).toContain(MANIFEST_OBJECT_KEY);
+    expect(storage.commits.filter(({ uploaded }) => uploaded.includes(MANIFEST_OBJECT_KEY))).toHaveLength(1);
+    expect(storage.commits.every(({ uploaded, deleted }) => uploaded.every((key) => !deleted.includes(key)))).toBe(true);
+
+    const uploadedKeys = storage.commits.flatMap(({ uploaded }) => uploaded.filter((key) => key !== MANIFEST_OBJECT_KEY));
+    const deletedKeys = storage.commits.flatMap(({ deleted }) => deleted);
+    const expectedUploadKeys = candidates.map(({ entry }) => crypto.objectKeyForPath(new Uint8Array([1]), entry.path));
+    const expectedDeleteKeys = Object.values(entries).map(({ objectKey }) => objectKey);
+    expect(uploadedKeys).toHaveLength(expectedUploadKeys.length);
+    expect(new Set(uploadedKeys).size).toBe(expectedUploadKeys.length);
+    expect([...uploadedKeys].sort()).toEqual([...expectedUploadKeys].sort());
+    expect(deletedKeys).toHaveLength(expectedDeleteKeys.length);
+    expect(new Set(deletedKeys).size).toBe(expectedDeleteKeys.length);
+    expect([...deletedKeys].sort()).toEqual([...expectedDeleteKeys].sort());
+    expect(uploadedKeys.some((key) => deletedKeys.includes(key))).toBe(false);
+  });
+
+  it('keeps failed commit batch keys pending and does not resend successful batches', async () => {
+    const dir = await makeTempDir();
+    const candidates = [];
+    for (let index = 0; index < 1000; index += 1) {
+      const filePath = path.join(dir, `retry-${index}.txt`);
+      await writeFile(filePath, 'x');
+      candidates.push(await candidate(filePath));
+    }
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    storage.state.failCommitCalls.add(2);
+    const sync = engine(storage, crypto, { concurrency: 25 });
+
+    const first = await sync.run(candidates);
+    const successfulKeys = storage.commits[0]?.uploaded ?? [];
+    const failedKeys = storage.commits[1]?.uploaded ?? [];
+    expect(first.failed.map(({ path: failedPath }) => failedPath)).toEqual(failedKeys);
+    expect(storage.commits).toHaveLength(3);
+    expect(storage.commits[2]?.uploaded).toEqual([MANIFEST_OBJECT_KEY]);
+
+    const second = await sync.run(candidates);
+
+    expect(second.failed).toEqual([]);
+    expect(storage.commits).toHaveLength(4);
+    expect(storage.commits[3]?.uploaded).toEqual(failedKeys);
+    expect(storage.commits[3]?.uploaded.some((key) => successfulKeys.includes(key))).toBe(false);
+    expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
+  });
+
+  it('splits more than 500 pending deletes and commits the manifest in the final batch', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const entries: Record<string, Manifest['entries'][string]> = {};
+    for (let index = 0; index < 1001; index += 1) {
+      const filePath = `/deleted/${index}.txt`;
+      entries[filePath] = {
+        path: filePath,
+        objectKey: crypto.objectKeyForPath(new Uint8Array([1]), filePath),
+        size: 1,
+        mtimeMs: 0,
+        sha256: '0'.repeat(64),
+        uploadedAt: '2025-01-01T00:00:00.000Z',
+        missingSince: '2025-10-01T00:00:00.000Z',
+      };
+    }
+    const manifest: Manifest = { version: 1, generatedAt: '2025-01-01T00:00:00.000Z', entries };
+    storage.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await crypto.encryptJson(new Uint8Array([1]), manifest)));
+
+    const result = await engine(storage, crypto).run([]);
+
+    expect(result.failed).toEqual([]);
+    expect(storage.commits.map(({ deleted }) => deleted.length)).toEqual([500, 500, 1]);
+    expect(storage.commits.at(-1)?.uploaded).toEqual([MANIFEST_OBJECT_KEY]);
+    expect(storage.commits.slice(0, -1).every(({ uploaded }) => !uploaded.includes(MANIFEST_OBJECT_KEY))).toBe(true);
+    expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
+  });
+
   it('lets a later delete or reupload replace the pending commit state for the same key', async () => {
     const dir = await makeTempDir();
     const filePath = path.join(dir, 'commit-state.txt');
@@ -1084,6 +1290,32 @@ describe('createSyncEngine', () => {
     const result = await sync.restore(dest);
     expect(result.restored).toBe(1);
     expect(await readFile(restoredPath(dest, source), 'utf8')).toBe('round-trip contents');
+  });
+
+  it('rejects a restore parent that lstat reports as a symlink without creating files', async () => {
+    const dir = await makeTempDir();
+    const source = path.join(dir, 'restore-symlink-parent.txt');
+    const dest = path.join(dir, 'restore-symlink-parent-output');
+    await writeFile(source, 'must not be restored');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    await engine(storage, crypto).run([await candidate(source)]);
+    await mkdir(dest, { recursive: true });
+    const outputPath = restoredPath(await realpath(dest), source);
+    const parentDir = path.dirname(outputPath);
+    symlinkLstatPaths.add(parentDir);
+    try {
+      const result = await engine(storage, crypto).restore(dest);
+
+      expect(result.restored).toBe(0);
+      expect(result.errors?.[0]?.path).toBe(source);
+      expect(result.errors?.[0]?.error).toContain('Restore parent is not a regular directory');
+      expect(await readFile(outputPath, 'utf8').catch(() => undefined)).toBeUndefined();
+      const files = await readdir(dest, { recursive: true });
+      expect(files.some((name) => String(name).endsWith('.tmp'))).toBe(false);
+    } finally {
+      symlinkLstatPaths.delete(parentDir);
+    }
   });
 
   it('rejects restored plaintext that does not match manifest size or sha256', async () => {
