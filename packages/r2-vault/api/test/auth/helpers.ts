@@ -31,6 +31,28 @@ interface FakeObjectUsage {
   updated_at: string;
 }
 
+export interface FakeMultipartUploadRow {
+  upload_id: string;
+  user_id: string;
+  object_key: string;
+  size: number;
+  part_size: number;
+  part_count: number;
+  status: 'pending' | 'completed' | 'aborted';
+  created_at: string;
+}
+
+interface FakeMultipartPart {
+  etag: string;
+  size: number;
+}
+
+interface FakeR2Multipart {
+  key: string;
+  parts: Map<number, FakeMultipartPart>;
+  aborted: boolean;
+}
+
 interface FakeResult<T = Record<string, unknown>> {
   success: true;
   results: T[];
@@ -77,6 +99,7 @@ export class FakeD1 {
   readonly users = new Map<string, FakeUser>();
   readonly attempts = new Map<string, FakeAttempt>();
   readonly objectUsage = new Map<string, FakeObjectUsage>();
+  readonly multipartUploads = new Map<string, FakeMultipartUploadRow>();
   readonly executed: Array<{ sql: string; values: unknown[] }> = [];
 
   prepare(sql: string): FakeStatement {
@@ -87,12 +110,14 @@ export class FakeD1 {
     const users = copy(this.users);
     const attempts = copy(this.attempts);
     const objectUsage = copy(this.objectUsage);
+    const multipartUploads = copy(this.multipartUploads);
     try {
       return statements.map((statement) => this.execute(statement.boundSql, statement.boundValues));
     } catch (error) {
       this.replaceMap(this.users, users);
       this.replaceMap(this.attempts, attempts);
       this.replaceMap(this.objectUsage, objectUsage);
+      this.replaceMap(this.multipartUploads, multipartUploads);
       throw error;
     }
   }
@@ -170,6 +195,82 @@ export class FakeD1 {
     if (normalized.startsWith('select id from users where id')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{ id: user.id }] : []);
+    }
+    if (normalized.startsWith('select (select count(*) from multipart_uploads where user_id = ? and status =')) {
+      const userId = String(values[0]);
+      const countCutoff = String(values[1]);
+      const bytesUserId = String(values[2]);
+      const cutoff = String(values[3]);
+      const allPending = [...this.multipartUploads.values()].filter((upload) =>
+        upload.user_id === userId && upload.status === 'pending' && upload.created_at >= countCutoff,
+      );
+      const reserved = [...this.multipartUploads.values()].filter((upload) =>
+        upload.user_id === bytesUserId && upload.status === 'pending' && upload.created_at >= cutoff,
+      );
+      return result([{ pending_count: allPending.length, pending_bytes: reserved.reduce((sum, upload) => sum + upload.size, 0) }]);
+    }
+    if (normalized.startsWith('select upload_id, user_id, object_key, size, part_size, part_count, status, created_at from multipart_uploads where upload_id = ? and user_id = ? and object_key = ?')) {
+      const upload = this.multipartUploads.get(String(values[0]));
+      return result(upload && upload.user_id === values[1] && upload.object_key === values[2] && upload.status === 'pending'
+        ? [copy(upload) as unknown as Record<string, unknown>]
+        : []);
+    }
+    if (normalized.startsWith('select upload_id, user_id, object_key, size, part_size, part_count, status, created_at from multipart_uploads where upload_id = ?')) {
+      const upload = this.multipartUploads.get(String(values[0]));
+      return result(upload ? [copy(upload) as unknown as Record<string, unknown>] : []);
+    }
+    if (normalized.startsWith('select upload_id, object_key from multipart_uploads where user_id = ? and status =')) {
+      const userId = String(values[0]);
+      const uploads = [...this.multipartUploads.values()]
+        .filter((upload) => upload.user_id === userId && upload.status === 'pending')
+        .map(({ upload_id, object_key }) => ({ upload_id, object_key }));
+      return result(uploads);
+    }
+    if (normalized.startsWith('insert into multipart_uploads')) {
+      const [uploadId, userId, objectKey, size, partSize, partCount, createdAt, guardUserId, addedSize,
+        sumUserId, cutoff, quota, countUserId, countCutoff, maxPending] = values;
+      const user = this.users.get(String(guardUserId));
+      const active = [...this.multipartUploads.values()].filter((upload) =>
+        upload.user_id === String(sumUserId) && upload.status === 'pending' && upload.created_at >= String(cutoff),
+      );
+      const activeCount = [...this.multipartUploads.values()].filter((upload) =>
+        upload.user_id === String(countUserId) && upload.status === 'pending' && upload.created_at >= String(countCutoff),
+      ).length;
+      if (!user || user.bytes_used + Number(addedSize) + active.reduce((sum, upload) => sum + upload.size, 0) > Number(quota) || activeCount >= Number(maxPending)) {
+        return result();
+      }
+      const id = String(uploadId);
+      if (this.multipartUploads.has(id)) throw new Error('UNIQUE constraint failed: multipart_uploads.upload_id');
+      this.multipartUploads.set(id, {
+        upload_id: id,
+        user_id: String(userId),
+        object_key: String(objectKey),
+        size: Number(size),
+        part_size: Number(partSize),
+        part_count: Number(partCount),
+        status: 'pending',
+        created_at: String(createdAt),
+      });
+      return result([], 1);
+    }
+    if (normalized.startsWith('update multipart_uploads set status =')) {
+      const status = normalized.includes("status = 'completed'") ? 'completed' : 'aborted';
+      const [uploadId, userId] = values;
+      const upload = this.multipartUploads.get(String(uploadId));
+      if (!upload || upload.user_id !== userId || upload.status !== 'pending') return result();
+      upload.status = status;
+      return result([], 1);
+    }
+    if (normalized.startsWith('delete from multipart_uploads where user_id =')) {
+      const userId = String(values[0]);
+      let changes = 0;
+      for (const [uploadId, upload] of this.multipartUploads) {
+        if (upload.user_id === userId) {
+          this.multipartUploads.delete(uploadId);
+          changes += 1;
+        }
+      }
+      return result([], changes);
     }
     if (normalized.startsWith('insert into users')) {
       const [id, email, passwordHash, passwordSalt, createdAt] = values.map(String);
@@ -264,6 +365,9 @@ export class FakeD1 {
         for (const [key, usage] of this.objectUsage) {
           if (usage.user_id === id) this.objectUsage.delete(key);
         }
+        for (const [uploadId, upload] of this.multipartUploads) {
+          if (upload.user_id === id) this.multipartUploads.delete(uploadId);
+        }
       }
       return result([], Number(changed));
     }
@@ -306,6 +410,76 @@ export class FakeBucket {
   readonly heads: string[] = [];
   readonly deletes: string[] = [];
   readonly listPrefixes: string[] = [];
+  readonly multipartUploads = new Map<string, FakeR2Multipart>();
+  readonly abortedUploadIds: string[] = [];
+  readonly completedUploadIds: string[] = [];
+  readonly abortFailures = new Set<string>();
+  readonly missingMultipartUploadIds = new Set<string>();
+  readonly completeSizeOverrides = new Map<string, number>();
+  private nextUploadId = 1;
+
+  async createMultipartUpload(key: string): Promise<{ uploadId: string }> {
+    const uploadId = `fake-upload-${this.nextUploadId++}`;
+    this.multipartUploads.set(uploadId, { key, parts: new Map(), aborted: false });
+    return { uploadId };
+  }
+
+  resumeMultipartUpload(key: string, uploadId: string) {
+    const multipart = this.multipartUploads.get(uploadId);
+    const requireMultipart = () => {
+      if (!multipart || multipart.key !== key || multipart.aborted) throw new Error('multipart upload not found');
+      return multipart;
+    };
+    return {
+      uploadPart: async (partNumber: number, body: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob) => {
+        const upload = requireMultipart();
+        const size = await this.bodyLength(body);
+        const etag = `fake-etag-${uploadId}-${partNumber}-${size}`;
+        upload.parts.set(partNumber, { etag, size });
+        return { partNumber, etag };
+      },
+      complete: async (parts: Array<{ partNumber: number; etag: string }>) => {
+        const upload = requireMultipart();
+        let size = 0;
+        for (const part of parts) {
+          const stored = upload.parts.get(part.partNumber);
+          if (!stored || stored.etag !== part.etag) throw new Error('invalid multipart parts');
+          size += stored.size;
+        }
+        const actualSize = this.completeSizeOverrides.get(uploadId) ?? size;
+        this.objects.set(key, { size: actualSize });
+        this.completedUploadIds.push(uploadId);
+        this.multipartUploads.delete(uploadId);
+        return { size: actualSize };
+      },
+      abort: async () => {
+        if (this.abortFailures.has(uploadId)) throw new Error('simulated R2 abort failure');
+        if (this.missingMultipartUploadIds.has(uploadId)) throw new Error('NoSuchUpload: multipart upload does not exist (10024)');
+        if (!multipart || multipart.key !== key) return;
+        multipart.aborted = true;
+        this.abortedUploadIds.push(uploadId);
+      },
+    };
+  }
+
+  private async bodyLength(body: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob): Promise<number> {
+    if (typeof body === 'string') return new TextEncoder().encode(body).byteLength;
+    if (body instanceof ArrayBuffer) return body.byteLength;
+    if (ArrayBuffer.isView(body)) return body.byteLength;
+    if (body instanceof Blob) return body.size;
+    let size = 0;
+    const reader = body.getReader();
+    try {
+      while (true) {
+        const item = await reader.read();
+        if (item.done) break;
+        size += item.value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return size;
+  }
 
   async head(key: string): Promise<{ size: number } | null> {
     this.heads.push(key);
