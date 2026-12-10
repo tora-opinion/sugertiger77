@@ -1,5 +1,26 @@
-// 担当B: 暗号化層。このファイルとサブディレクトリ crypto/ 配下だけ編集してよい。
 import type { CryptoApi } from 'r2-vault-contracts';
+import {
+  VaultCryptoError,
+  decryptJsonInternal,
+  decryptStreamInternal,
+  encryptJsonInternal,
+  encryptStreamInternal,
+  generateRecoveryPhraseInternal,
+  isValidRecoveryPhraseInternal,
+  masterKeyFromPhraseInternal,
+  objectKeyForPathInternal,
+} from './internal.js';
 
-/** CryptoApi の実装（node:crypto のみ使用。暗号は自作せず標準のAES-256-GCM/HKDF/HMACを組み合わせる） */
-export declare const vaultCrypto: CryptoApi;
+export { VaultCryptoError } from './internal.js';
+
+/** CryptoApi implementation using only node:crypto standard primitives. */
+export const vaultCrypto: CryptoApi = {
+  generateRecoveryPhrase: generateRecoveryPhraseInternal,
+  isValidRecoveryPhrase: isValidRecoveryPhraseInternal,
+  masterKeyFromPhrase: masterKeyFromPhraseInternal,
+  encryptStream: encryptStreamInternal,
+  decryptStream: decryptStreamInternal,
+  encryptJson: encryptJsonInternal,
+  decryptJson: decryptJsonInternal,
+  objectKeyForPath: objectKeyForPathInternal,
+};
