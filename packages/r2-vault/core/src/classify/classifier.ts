@@ -3,12 +3,14 @@ import type {
   Classification,
   FileEntry,
   LlmClient,
+  LlmClassifyRequest,
   Platform,
   UserRules,
   Verdict,
 } from 'r2-vault-contracts';
 import type { Classifier, ClassifierOptions } from './index.js';
 import { CLASSIFIER_RULES } from './rules/index.js';
+import { isSafeLlmClassifyRequest, projectLlmClassifyRequest } from './llm-metadata.js';
 import {
   fileExtension,
   globMatchNormalizedPath,
@@ -218,7 +220,7 @@ export function createClassifierImpl(opts: ClassifierOptions): Classifier {
       if (opts.llm !== undefined) {
         for (let offset = 0; offset < undecidedGroups.length; offset += LLM_BATCH_SIZE) {
           const batch = undecidedGroups.slice(offset, offset + LLM_BATCH_SIZE);
-          const outcomes = await classifyBatch(opts.llm, batch);
+          const outcomes = await classifyBatch(opts.llm, batch, opts.homeDir);
           for (const [batchIndex, group] of batch.entries()) {
             const outcome = outcomes.get(batchIndex) ?? fallbackLlmOutcome();
             for (const index of group.indices) {
@@ -488,15 +490,18 @@ function originalParentDir(path: string): string {
 async function classifyBatch(
   llm: LlmClient,
   batch: readonly LlmGroup[],
+  homeDir: string,
 ): Promise<Map<number, LlmOutcome>> {
   const fallback = fallbackLlmOutcome();
   const fallbackAll = (): Map<number, LlmOutcome> => new Map(batch.map((_, index) => [index, fallback]));
-  const request = {
-    items: batch.map((group) => ({ ext: group.ext, size: group.size, parentDir: group.parentDir })),
-  };
   let response: unknown;
   try {
-    response = await withTimeout(Promise.resolve().then(() => llm.classify(request)), LLM_TIMEOUT_MS);
+    const request: LlmClassifyRequest = projectLlmClassifyRequest(
+      batch.map((group) => ({ ext: group.ext, size: group.size, parentDir: group.parentDir })),
+      homeDir,
+    );
+    if (!isSafeLlmClassifyRequest(request)) return fallbackAll();
+    response = await withTimeout(Promise.resolve(llm.classify(request)), LLM_TIMEOUT_MS);
   } catch {
     return fallbackAll();
   }

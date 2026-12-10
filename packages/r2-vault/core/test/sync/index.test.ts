@@ -23,6 +23,8 @@ import {
 } from '../../src/sync/index.js';
 
 const symlinkLstatPaths = vi.hoisted(() => new Set<string>());
+const symlinkLstatAfterCalls = vi.hoisted(() => new Map<string, number>());
+const realpathAfterCalls = vi.hoisted(() => new Map<string, { remaining: number; value: string }>());
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -30,7 +32,14 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     lstat: async (...args: Parameters<typeof actual.lstat>) => {
       const info = await actual.lstat(...args);
-      if (!symlinkLstatPaths.has(String(args[0]))) return info;
+      const lstatPath = String(args[0]);
+      let reportSymlink = symlinkLstatPaths.has(lstatPath);
+      const callsBeforeSymlink = symlinkLstatAfterCalls.get(lstatPath);
+      if (callsBeforeSymlink !== undefined) {
+        if (callsBeforeSymlink <= 0) reportSymlink = true;
+        else symlinkLstatAfterCalls.set(lstatPath, callsBeforeSymlink - 1);
+      }
+      if (!reportSymlink) return info;
       return new Proxy(info, {
         get(target, property) {
           if (property === 'isSymbolicLink') return () => true;
@@ -38,11 +47,20 @@ vi.mock('node:fs/promises', async (importOriginal) => {
         },
       });
     },
+    realpath: async (...args: Parameters<typeof actual.realpath>) => {
+      const realpathPath = String(args[0]);
+      const override = realpathAfterCalls.get(realpathPath);
+      if (override !== undefined) {
+        if (override.remaining <= 0) return override.value;
+        override.remaining -= 1;
+      }
+      return actual.realpath(...args);
+    },
   };
 });
 
 const MANIFEST_OBJECT_KEY: typeof import('r2-vault-contracts').MANIFEST_OBJECT_KEY = 'manifest.enc';
-const isManifestStagingKey = (key: string): boolean => /^manifest-[A-Za-z0-9_-]{22,43}\.enc$/.test(key);
+const isManifestStagingKey = (key: string): boolean => /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/.test(key);
 
 const tempDirs: string[] = [];
 
@@ -516,10 +534,10 @@ describe('createApiClient', () => {
     expect(JSON.parse(outgoingJson[0] ?? '{}')).toEqual({
       items: [
         { ext: '.pdf', size: 1, parentDir: '~/Documents/病院' },
-        { ext: '.sav', size: 2, parentDir: '~/x' },
-        { ext: '.txt', size: 3, parentDir: '~/Library/Notes' },
-        { ext: '.bin', size: 4, parentDir: '~/Documents' },
-        { ext: '.sav', size: 5, parentDir: 'E:/Games/IndieGame' },
+        { ext: '.sav', size: 2, parentDir: 'Users/~/x' },
+        { ext: '.txt', size: 3, parentDir: 'Users/~/Library/Notes' },
+        { ext: '.bin', size: 4, parentDir: 'home/~/Documents' },
+        { ext: '.sav', size: 5, parentDir: 'Games/IndieGame' },
       ],
     });
     expect(secureResponse.results.map(({ index }) => index)).toEqual([0, 1, 2, 3, 4]);
@@ -544,6 +562,50 @@ describe('createApiClient', () => {
     });
     expect(result).toMatchObject({ manifest: { status: 'applied', version: 4 } });
     await expect(client.commit(['manifest.enc'], [])).rejects.toMatchObject({ code: 'invalid_request' });
+
+    for (const length of [16, 64]) {
+      await expect(client.commit([], [], { stagingKey: `manifest-${'a'.repeat(length)}.enc`, baseVersion: 0 })).resolves.toMatchObject({
+        manifest: { status: 'applied', version: 4 },
+      });
+    }
+    for (const length of [15, 65]) {
+      await expect(client.commit([], [], { stagingKey: `manifest-${'a'.repeat(length)}.enc`, baseVersion: 0 }))
+        .rejects.toMatchObject({ code: 'invalid_request' });
+    }
+  });
+
+  it('sanitizes invalid extensions and truncates long classify paths before sending', async () => {
+    const outgoing: Array<{ items: unknown[] }> = [];
+    const client = createApiClient({
+      baseUrl: 'https://vault.example',
+      token: 'fake',
+      homeDir: 'C:\\Users\\Alice',
+      fetch: async (_input, init) => {
+        outgoing.push(JSON.parse(String(init?.body)) as { items: unknown[] });
+        return jsonResponse({ results: [{ index: 0, verdict: 'keep', confidence: 0.9 }] });
+      },
+    });
+    const longParent = `C:\\Users\\Alice\\${'leading'.repeat(150)}\\kept\\tail`;
+    await client.classify({ items: [
+      { ext: '.PDF', size: 1, parentDir: longParent, path: 'private-file-name.PDF' },
+      { ext: '.longextensionname123', size: 2, parentDir: 'D:\\Users\\Bob\\x' },
+      { ext: '.病院', size: 3, parentDir: '/home/erin/.config' },
+    ] as Array<LlmClassifyItem & { path: string }> });
+
+    const items = outgoing.flatMap(({ items: part }) => part) as LlmClassifyItem[];
+    expect(items.map(({ ext }) => ext)).toEqual(['.pdf', '', '']);
+    expect(items[0]?.parentDir.length).toBeLessThanOrEqual(1024);
+    expect(items[0]?.parentDir.startsWith('~/')).toBe(true);
+    expect(items[0]?.parentDir.endsWith('/kept/tail')).toBe(true);
+    expect(items[1]?.parentDir).toBe('Users/~/x');
+    expect(items[2]?.parentDir).toBe('home/~/.config');
+    expect(JSON.stringify(outgoing)).not.toContain('private-file-name');
+    expect(JSON.stringify(outgoing)).not.toContain('Bob');
+    expect(JSON.stringify(outgoing)).not.toMatch(/[A-Za-z]:/);
+    for (const rawItem of items) expect(Object.keys(rawItem).sort()).toEqual(['ext', 'parentDir', 'size']);
+
+    await expect(client.classify({ items: [{ ext: '.txt', size: Number.MAX_SAFE_INTEGER + 1, parentDir: 'folder' }] }))
+      .rejects.toMatchObject({ code: 'invalid_request' });
   });
 });
 
@@ -594,7 +656,7 @@ describe('createSyncEngine', () => {
     expect(request?.size).toBe(Buffer.byteLength('first contents') + Buffer.byteLength('fake:'));
     expect(put?.value).toBe(String(Buffer.byteLength('first contents') + Buffer.byteLength('fake:')));
     expect(storage.commits[0]?.uploaded).toContain(objectKey);
-    expect(storage.commits[1]?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits[1]?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{24}\.enc$/);
     expect(storage.commits[1]?.manifest?.baseVersion).toBe(0);
     expect(storage.commits.every(({ uploaded }) => uploaded.every((key) => key !== MANIFEST_OBJECT_KEY && !isManifestStagingKey(key)))).toBe(true);
   });
@@ -1055,7 +1117,7 @@ describe('createSyncEngine', () => {
 
     expect(result.uploaded).toBe(1);
     expect(storage.commits.some(({ uploaded }) => uploaded.includes(crypto.objectKeyForPath(new Uint8Array([1]), filePath)))).toBe(true);
-    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
   });
 
   it('updates only manifest mtime when contents are unchanged', async () => {
@@ -1193,7 +1255,7 @@ describe('createSyncEngine', () => {
     expect(storage.objects.has(objectKey)).toBe(true);
     expect(storage.objects.has(MANIFEST_OBJECT_KEY)).toBe(false);
     const firstStageKey = storage.commits.at(-1)?.manifest?.stagingKey;
-    expect(firstStageKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(firstStageKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
     expect(storage.objects.has(firstStageKey ?? '')).toBe(true);
     expect(storage.commits.at(-2)?.uploaded).toContain(objectKey);
     expect(storage.commits.at(-1)?.uploaded).toEqual([]);
@@ -1203,7 +1265,7 @@ describe('createSyncEngine', () => {
     expect(second.manifest.entries[filePath]).toBeDefined();
     expect(storage.commits.at(-2)?.uploaded).toContain(objectKey);
     expect(storage.commits.at(-1)?.uploaded).toEqual([]);
-    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
     expect(storage.commits.at(-1)?.manifest?.stagingKey).not.toBe(firstStageKey);
     expect(storage.downloadRequests.some((keys) => keys.includes(MANIFEST_OBJECT_KEY))).toBe(true);
   });
@@ -1276,7 +1338,7 @@ describe('createSyncEngine', () => {
     expect(storage.objects.has(crypto.objectKeyForPath(new Uint8Array([1]), filePath))).toBe(true);
     expect(manifestRequests).toHaveLength(5);
     expect(new Set(stagingKeys).size).toBe(5);
-    expect(stagingKeys.every((key) => typeof key === 'string' && /^manifest-[A-Za-z0-9_-]{22,43}\.enc$/.test(key))).toBe(true);
+    expect(stagingKeys.every((key) => typeof key === 'string' && /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/.test(key))).toBe(true);
     expect([...storage.objects.keys()].some(isManifestStagingKey)).toBe(false);
   });
 
@@ -1366,7 +1428,7 @@ describe('createSyncEngine', () => {
 
     expect(result.failed).toEqual([]);
     expect(storage.commits.map(({ uploaded }) => uploaded.length)).toEqual([500, 500, 200, 0]);
-    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
     expect(storage.commits.every(({ uploaded }) => uploaded.every((key) => key !== MANIFEST_OBJECT_KEY && !isManifestStagingKey(key)))).toBe(true);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
 
@@ -1413,7 +1475,7 @@ describe('createSyncEngine', () => {
     expect(result.failed).toEqual([]);
     expect(storage.commits.length).toBeGreaterThan(0);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
-    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
     expect(storage.commits.every(({ uploaded }) => uploaded.every((key) => key !== MANIFEST_OBJECT_KEY && !isManifestStagingKey(key)))).toBe(true);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.every((key) => !deleted.includes(key)))).toBe(true);
 
@@ -1453,7 +1515,7 @@ describe('createSyncEngine', () => {
     const second = await sync.run(candidates);
 
     expect(second.failed).toEqual([]);
-    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
     expect(storage.commits.flatMap(({ uploaded }) => uploaded)).toEqual(expect.arrayContaining(failedKeys));
     expect(successfulKeys.length).toBeGreaterThan(0);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
@@ -1483,7 +1545,7 @@ describe('createSyncEngine', () => {
     expect(result.failed).toEqual([]);
     expect(storage.commits.map(({ deleted }) => deleted.length)).toEqual([500, 500, 1, 0]);
     expect(storage.commits.at(-1)?.uploaded).toEqual([]);
-    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
     expect(storage.commits.every(({ uploaded }) => uploaded.every((key) => key !== MANIFEST_OBJECT_KEY && !isManifestStagingKey(key)))).toBe(true);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
   });
@@ -1562,6 +1624,59 @@ describe('createSyncEngine', () => {
       expect(files.some((name) => String(name).endsWith('.tmp'))).toBe(false);
     } finally {
       symlinkLstatPaths.delete(parentDir);
+    }
+  });
+
+  it('rejects a restore parent swapped to a symlink before rename', async () => {
+    const dir = await makeTempDir();
+    const source = path.join(dir, 'restore-late-symlink-parent.txt');
+    const dest = path.join(dir, 'restore-late-symlink-parent-output');
+    await writeFile(source, 'must not be renamed');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    await engine(storage, crypto).run([await candidate(source)]);
+    await mkdir(dest, { recursive: true });
+    const outputPath = restoredPath(await realpath(dest), source);
+    const parentDir = path.dirname(outputPath);
+    symlinkLstatAfterCalls.set(parentDir, 2);
+    try {
+      const result = await engine(storage, crypto).restore(dest);
+
+      expect(result.restored).toBe(0);
+      expect(result.errors?.[0]?.path).toBe(source);
+      expect(result.errors?.[0]?.error).toContain('Restore parent is not a regular directory');
+      expect(await readFile(outputPath, 'utf8').catch(() => undefined)).toBeUndefined();
+      const files = await readdir(dest, { recursive: true });
+      expect(files.some((name) => String(name).endsWith('.tmp'))).toBe(false);
+    } finally {
+      symlinkLstatAfterCalls.delete(parentDir);
+    }
+  });
+
+  it('rejects a restore parent whose final realpath escapes before rename', async () => {
+    const dir = await makeTempDir();
+    const source = path.join(dir, 'restore-late-realpath-parent.txt');
+    const dest = path.join(dir, 'restore-late-realpath-parent-output');
+    await writeFile(source, 'must not be renamed');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    await engine(storage, crypto).run([await candidate(source)]);
+    await mkdir(dest, { recursive: true });
+    const destRoot = await realpath(dest);
+    const outputPath = restoredPath(destRoot, source);
+    const parentDir = path.dirname(outputPath);
+    realpathAfterCalls.set(parentDir, { remaining: 2, value: path.dirname(destRoot) });
+    try {
+      const result = await engine(storage, crypto).restore(dest);
+
+      expect(result.restored).toBe(0);
+      expect(result.errors?.[0]?.path).toBe(source);
+      expect(result.errors?.[0]?.error).toContain('Restore directory resolves outside destination');
+      expect(await readFile(outputPath, 'utf8').catch(() => undefined)).toBeUndefined();
+      const files = await readdir(dest, { recursive: true });
+      expect(files.some((name) => String(name).endsWith('.tmp'))).toBe(false);
+    } finally {
+      realpathAfterCalls.delete(parentDir);
     }
   });
 

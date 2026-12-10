@@ -316,7 +316,7 @@ describe('classifier', () => {
     const entries = Array.from({ length: 250 }, (_, index) => entry(`D:\\unknown\\folder-${index}\\file.${index}`, index));
     const results = await createClassifier({ platform: 'win32', homeDir: 'C:\\Users\\me', llm }).classify(entries);
     expect(batches.map((batch) => batch.items.length)).toEqual([100, 100, 50]);
-    expect(batches[0]?.items[0]?.parentDir).toBe('D:\\unknown\\folder-0');
+    expect(batches[0]?.items[0]?.parentDir).toBe('unknown/folder-0');
     expect(results).toHaveLength(250);
     for (const batch of batches) {
       for (const item of batch.items) expect(Object.keys(item).sort()).toEqual(['ext', 'parentDir', 'size']);
@@ -337,9 +337,53 @@ describe('classifier', () => {
     ]);
     expect(batches).toHaveLength(1);
     expect(batches[0]?.items).toHaveLength(1);
-    expect(batches[0]?.items[0]?.parentDir).toBe('/Volumes/Data/Folder');
+    expect(batches[0]?.items[0]?.parentDir).toBe('Volumes/Data/Folder');
     expect(results.map((result) => result.verdict)).toEqual(['skip', 'skip']);
     expect(results.map((result) => result.reason)).toEqual(['llm', 'llm']);
+  });
+
+  it('sends only anonymized parent metadata to injected LLM clients', async () => {
+    const batches: LlmClassifyRequest[] = [];
+    const filenames = ['alice-secret.zzz', 'bob-secret.zzz', 'carol-secret.zzz', 'dave-secret.zzz', 'erin-secret.zzz', 'game-secret.zzz', 'frank-secret.zzz', 'coincidental-secret.zzz'];
+    const paths = [
+      `C:\\Users\\Alice\\work\\${filenames[0]}`,
+      `D:\\Users\\Bob\\x\\${filenames[1]}`,
+      `C:\\Documents and Settings\\Carol\\Desktop\\${filenames[2]}`,
+      `/Users/dave/Library/${filenames[3]}`,
+      `/home/erin/.config/${filenames[4]}`,
+      `E:\\Games\\IndieGame\\saves\\${filenames[5]}`,
+      `\\\\NAS\\share\\Users\\Frank\\docs\\${filenames[6]}`,
+      `D:\\Users\\Bob\\Documents\\AliceData\\${filenames[7]}`,
+    ];
+    const llm = {
+      async classify(request: LlmClassifyRequest): Promise<LlmClassifyResponse> {
+        batches.push(request);
+        return { results: request.items.map((_, index) => ({ index, verdict: 'keep', confidence: 0.9 })) };
+      },
+    };
+
+    await createClassifier({ platform: 'win32', homeDir: 'C:\\Users\\Alice', llm })
+      .classify(paths.map((filePath) => entry(filePath)));
+
+    const serialized = JSON.stringify(batches);
+    expect(batches).toHaveLength(1);
+    expect(batches[0]?.items.map(({ parentDir }) => parentDir)).toEqual([
+      '~/work',
+      'Users/~/x',
+      'Documents and Settings/~/Desktop',
+      'Users/~/Library',
+      'home/~/.config',
+      'Games/IndieGame/saves',
+      'Users/~/docs',
+      'Users/~/Documents/AliceData',
+    ]);
+    for (const value of ['Bob', 'Carol', 'dave', 'erin', 'Frank', 'NAS', 'share', ...filenames]) {
+      expect(serialized).not.toContain(value);
+    }
+    expect(serialized).not.toMatch(/(?:^|[\/"])Alice(?:[\/"]|$)/);
+    expect(serialized).not.toMatch(/[A-Za-z]:/);
+    expect(serialized).toContain('AliceData');
+    for (const item of batches[0]?.items ?? []) expect(Object.keys(item).sort()).toEqual(['ext', 'parentDir', 'size']);
   });
 
   it('maps LLM results by index and reviews duplicate, missing, and out-of-range indices', async () => {
