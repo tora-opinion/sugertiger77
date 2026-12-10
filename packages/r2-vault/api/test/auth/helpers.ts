@@ -12,6 +12,7 @@ export interface FakeUser {
   stripe_subscription_id: string | null;
   current_period_end: string | null;
   bytes_used: number;
+  deletion_started_at: string | null;
 }
 
 export const TEST_PLAN_QUOTA_BYTES = {
@@ -103,6 +104,14 @@ export class FakeD1 {
   readonly multipartUploads = new Map<string, FakeMultipartUploadRow>();
   readonly llmUsage = new Map<string, { month_count: number; monthly_input_chars: number }>();
   readonly llmCache = new Set<string>();
+  lifecycleSweepState = {
+    user_cursor: null as string | null,
+    active_user_id: null as string | null,
+    active_user_object_cursor: null as string | null,
+    deleted_prefix_cursor: null as string | null,
+    active_deleted_prefix: null as string | null,
+    active_deleted_object_cursor: null as string | null,
+  };
   readonly executed: Array<{ sql: string; values: unknown[] }> = [];
 
   prepare(sql: string): FakeStatement {
@@ -140,6 +149,7 @@ export class FakeD1 {
       stripe_subscription_id: null,
       current_period_end: null,
       bytes_used: 0,
+      deletion_started_at: null,
       ...overrides,
     };
     this.users.set(user.id, user);
@@ -188,6 +198,16 @@ export class FakeD1 {
         bytes_used: user.bytes_used,
       }] : []);
     }
+    if (normalized.startsWith('select id, plan, subscription_status, bytes_used, deletion_started_at from users')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{
+        id: user.id,
+        plan: user.plan,
+        subscription_status: user.subscription_status,
+        bytes_used: user.bytes_used,
+        deletion_started_at: user.deletion_started_at,
+      }] : []);
+    }
     if (normalized.startsWith('select id, plan, subscription_status, bytes_used from users')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{
@@ -196,6 +216,10 @@ export class FakeD1 {
         subscription_status: user.subscription_status,
         bytes_used: user.bytes_used,
       }] : []);
+    }
+    if (normalized.startsWith('select email, deletion_started_at from users where id')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{ email: user.email, deletion_started_at: user.deletion_started_at }] : []);
     }
     if (normalized.startsWith('select email from users where id')) {
       const user = this.users.get(String(values[0]));
@@ -215,6 +239,26 @@ export class FakeD1 {
     if (normalized.startsWith('select id from users where id')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{ id: user.id }] : []);
+    }
+    if (normalized.startsWith('select id from users where (? is null or id > ?)')) {
+      const cursor = values[0] === null ? null : String(values[0]);
+      const next = [...this.users.keys()].sort().find((id) => cursor === null || id > cursor);
+      return result(next ? [{ id: next }] : []);
+    }
+    if (normalized.startsWith('select user_cursor, active_user_id, active_user_object_cursor')) {
+      return result([{ ...this.lifecycleSweepState }]);
+    }
+    if (normalized.startsWith('update lifecycle_sweep_state')) {
+      const [userCursor, activeUserId, activeObjectCursor, deletedPrefixCursor, activeDeletedPrefix, activeDeletedObjectCursor] = values;
+      this.lifecycleSweepState = {
+        user_cursor: userCursor === null ? null : String(userCursor),
+        active_user_id: activeUserId === null ? null : String(activeUserId),
+        active_user_object_cursor: activeObjectCursor === null ? null : String(activeObjectCursor),
+        deleted_prefix_cursor: deletedPrefixCursor === null ? null : String(deletedPrefixCursor),
+        active_deleted_prefix: activeDeletedPrefix === null ? null : String(activeDeletedPrefix),
+        active_deleted_object_cursor: activeDeletedObjectCursor === null ? null : String(activeDeletedObjectCursor),
+      };
+      return result([], 1);
     }
     if (normalized.startsWith('select (select count(*) from multipart_uploads where user_id = ? and status =')) {
       const userId = String(values[0]);
@@ -246,6 +290,16 @@ export class FakeD1 {
         .map(({ upload_id, object_key }) => ({ upload_id, object_key }));
       return result(uploads);
     }
+    if (normalized.startsWith("select upload_id, user_id, object_key from multipart_uploads where status = 'pending' and created_at <=")) {
+      const cutoff = String(values[0]);
+      const limit = Number(values[1]);
+      const uploads = [...this.multipartUploads.values()]
+        .filter((upload) => upload.status === 'pending' && upload.created_at <= cutoff)
+        .sort((left, right) => left.created_at.localeCompare(right.created_at))
+        .slice(0, limit)
+        .map(({ upload_id, user_id, object_key }) => ({ upload_id, user_id, object_key }));
+      return result(uploads);
+    }
     if (normalized.startsWith('insert into multipart_uploads')) {
       const [uploadId, userId, objectKey, size, partSize, partCount, createdAt, guardUserId, addedSize,
         sumUserId, cutoff, quota, countUserId, countCutoff, maxPending] = values;
@@ -256,7 +310,7 @@ export class FakeD1 {
       const activeCount = [...this.multipartUploads.values()].filter((upload) =>
         upload.user_id === String(countUserId) && upload.status === 'pending' && upload.created_at >= String(countCutoff),
       ).length;
-      if (!user || user.bytes_used + Number(addedSize) + active.reduce((sum, upload) => sum + upload.size, 0) > Number(quota) || activeCount >= Number(maxPending)) {
+      if (!user || user.deletion_started_at !== null || user.bytes_used + Number(addedSize) + active.reduce((sum, upload) => sum + upload.size, 0) > Number(quota) || activeCount >= Number(maxPending)) {
         return result();
       }
       const id = String(uploadId);
@@ -292,6 +346,13 @@ export class FakeD1 {
       }
       return result([], changes);
     }
+    if (normalized.startsWith("delete from multipart_uploads where upload_id = ? and status = 'pending' and created_at <= ?")) {
+      const [uploadId, cutoff] = values.map(String);
+      const upload = this.multipartUploads.get(uploadId!);
+      if (!upload || upload.status !== 'pending' || upload.created_at > cutoff!) return result();
+      this.multipartUploads.delete(uploadId!);
+      return result([], 1);
+    }
     if (normalized.startsWith('insert into users')) {
       const [id, email, passwordHash, passwordSalt, createdAt] = values.map(String);
       if ([...this.users.values()].some((user) => user.email === email)) {
@@ -309,6 +370,7 @@ export class FakeD1 {
         stripe_subscription_id: null,
         current_period_end: null,
         bytes_used: 0,
+        deletion_started_at: null,
       });
       return result([], 1);
     }
@@ -359,7 +421,13 @@ export class FakeD1 {
       const uploads = JSON.parse(String(values[0])) as Array<{ objectKey: string; size: number }>;
       const deleted = JSON.parse(String(values[1])) as string[];
       const user = this.users.get(String(values[2]));
-      if (!user) return result();
+      const allowInactive = Number(values[3]) === 1;
+      if (
+        !user ||
+        (normalized.includes('deletion_started_at is null') && user.deletion_started_at !== null) ||
+        (normalized.includes("subscription_status in ('active', 'trialing')")
+          && user.subscription_status !== 'active' && user.subscription_status !== 'trialing' && !allowInactive)
+      ) return result();
       let delta = 0;
       for (const upload of uploads) {
         const prior = this.objectUsage.get(`${user.id}\0${upload.objectKey}`);
@@ -373,6 +441,10 @@ export class FakeD1 {
     }
     if (normalized.startsWith('insert into object_usage')) {
       const [userId, updatedAt, uploadJson] = values;
+      const guardUser = this.users.get(String(values[3]));
+      const allowInactive = Number(values[4]) === 1;
+      if (!guardUser || guardUser.deletion_started_at !== null
+        || (guardUser.subscription_status !== 'active' && guardUser.subscription_status !== 'trialing' && !allowInactive)) return result();
       const uploads = JSON.parse(String(uploadJson)) as Array<{ objectKey: string; size: number }>;
       for (const upload of uploads) {
         this.objectUsage.set(`${userId}\0${upload.objectKey}`, {
@@ -386,6 +458,10 @@ export class FakeD1 {
     }
     if (normalized.startsWith('delete from object_usage')) {
       const [userId, deletedJson] = values;
+      const guardUser = this.users.get(String(values[2]));
+      const allowInactive = Number(values[3]) === 1;
+      if (!guardUser || guardUser.deletion_started_at !== null
+        || (guardUser.subscription_status !== 'active' && guardUser.subscription_status !== 'trialing' && !allowInactive)) return result();
       const deleted = JSON.parse(String(deletedJson)) as string[];
       let changes = 0;
       for (const objectKey of deleted) {
@@ -405,6 +481,20 @@ export class FakeD1 {
         }
       }
       return result([], Number(changed));
+    }
+    if (normalized.startsWith('update users set deletion_started_at = coalesce')) {
+      const [startedAt, userId] = values.map(String);
+      const user = this.users.get(userId!);
+      if (!user) return result();
+      user.deletion_started_at ??= startedAt!;
+      return result([], 1);
+    }
+    if (normalized.startsWith('update users set deletion_started_at = null where id = ? and deletion_started_at = ?')) {
+      const [userId, startedAt] = values.map(String);
+      const user = this.users.get(userId!);
+      if (!user || user.deletion_started_at !== startedAt) return result();
+      user.deletion_started_at = null;
+      return result([], 1);
     }
     if (normalized.startsWith('update users set password_hash')) {
       const [passwordHash, passwordSalt, userId] = values.map(String);
@@ -449,7 +539,7 @@ export class FakeD1 {
 }
 
 export class FakeBucket {
-  readonly objects = new Map<string, { size: number }>();
+  readonly objects = new Map<string, { size: number; uploaded?: Date }>();
   readonly heads: string[] = [];
   readonly deletes: string[] = [];
   readonly listPrefixes: string[] = [];
@@ -490,7 +580,7 @@ export class FakeBucket {
           size += stored.size;
         }
         const actualSize = this.completeSizeOverrides.get(uploadId) ?? size;
-        this.objects.set(key, { size: actualSize });
+        this.objects.set(key, { size: actualSize, uploaded: new Date() });
         this.completedUploadIds.push(uploadId);
         this.multipartUploads.delete(uploadId);
         return { size: actualSize };
@@ -537,19 +627,40 @@ export class FakeBucket {
     }
   }
 
-  async list(options: { prefix?: string; limit?: number; cursor?: string } = {}): Promise<{
-    objects: Array<{ key: string }>;
+  async list(options: { prefix?: string; limit?: number; cursor?: string; delimiter?: string; startAfter?: string } = {}): Promise<{
+    objects: Array<{ key: string; uploaded: Date }>;
+    delimitedPrefixes: string[];
     truncated: boolean;
     cursor?: string;
   }> {
     const prefix = options.prefix ?? '';
     this.listPrefixes.push(prefix);
     const limit = options.limit ?? 1000;
-    const keys = [...this.objects.keys()].filter((key) => key.startsWith(prefix) && (!options.cursor || key > options.cursor)).sort();
-    const objects = keys.slice(0, limit).map((key) => ({ key }));
+    const after = options.cursor ?? options.startAfter;
+    if (options.delimiter) {
+      const allKeys = [...this.objects.keys()].filter((key) => key.startsWith(prefix)).sort();
+      const prefixes = [...new Set(allKeys.flatMap((key) => {
+        const remainder = key.slice(prefix.length);
+        const delimiterIndex = remainder.indexOf(options.delimiter!);
+        return delimiterIndex < 0 ? [] : [`${prefix}${remainder.slice(0, delimiterIndex + 1)}`];
+      }))].filter((item) => !after || item > after).sort();
+      const delimitedPrefixes = prefixes.slice(0, limit);
+      return {
+        objects: [],
+        delimitedPrefixes,
+        truncated: prefixes.length > limit,
+        ...(prefixes.length > limit && delimitedPrefixes.length > 0 ? { cursor: delimitedPrefixes[delimitedPrefixes.length - 1] } : {}),
+      };
+    }
+    const keys = [...this.objects.keys()]
+      .filter((key) => key.startsWith(prefix) && (!after || key > after))
+      .sort();
+    const pageKeys = keys.slice(0, limit);
+    const objects = pageKeys.map((key) => ({ key, uploaded: this.objects.get(key)?.uploaded ?? new Date() }));
     const truncated = keys.length > limit;
     return {
       objects,
+      delimitedPrefixes: [],
       truncated,
       ...(truncated && objects.length ? { cursor: objects[objects.length - 1].key } : {}),
     };

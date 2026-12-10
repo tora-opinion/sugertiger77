@@ -467,6 +467,7 @@ function validateRequest(
       parentDir.length < 1 ||
       parentDir.length > 1_024 ||
       /[\u0000-\u001f\u007f-\u009f]/.test(parentDir) ||
+      !isAllowedParentDirectory(parentDir) ||
       hasUnredactedUserSegment(parentDir)
     ) {
       return { ok: false };
@@ -736,6 +737,13 @@ function effectiveModel(value: unknown): string {
 
 function inputCharacterCount(items: readonly LlmClassifyItem[]): number {
   return items.reduce((total, item) => total + item.parentDir.length + item.ext.length, 0);
+}
+
+function isAllowedParentDirectory(parentDir: string): boolean {
+  if (/documents and settings/i.test(parentDir)) return false;
+  if (parentDir === '~' || /^~[\\/]/.test(parentDir)) return true;
+  if (parentDir.startsWith('~')) return false;
+  return !/^(?:[\\/]|[a-z]:)/i.test(parentDir);
 }
 
 function hasUnredactedUserSegment(parentDir: string): boolean {

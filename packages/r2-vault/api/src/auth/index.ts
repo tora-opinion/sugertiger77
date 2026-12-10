@@ -264,8 +264,10 @@ async function authenticateToken(token: string, env: Env): Promise<AuthedUser | 
     return null;
   }
   if (!validSignature) return null;
-  const user = await env.DB.prepare('SELECT id FROM users WHERE id = ?').bind(sub).first<{ id: string }>();
-  return user ? { userId: user.id } : null;
+  // A valid short-lived token remains authenticated through account deletion so
+  // storage handlers can return their explicit 410 account-unavailable result.
+  // Handlers that access account data still check D1 ownership and lifecycle state.
+  return { userId: sub };
 }
 
 async function authenticateRequest(req: Request, env: Env): Promise<AuthedUser | null> {
@@ -406,10 +408,16 @@ async function handleAccountDelete(
   const user = await authenticateRequest(req, env);
   if (!user) throw new AuthError(401, 'unauthorized', 'unauthorized');
 
-  const account = await env.DB.prepare('SELECT email FROM users WHERE id = ?')
+  const account = await env.DB.prepare('SELECT email, deletion_started_at FROM users WHERE id = ?')
     .bind(user.userId)
-    .first<{ email: string }>();
+    .first<{ email: string; deletion_started_at: string | null }>();
   if (!account) throw new AuthError(404, 'not_found', 'account not found');
+
+  const deletionStartedAt = account.deletion_started_at ?? new Date().toISOString();
+  const marked = await env.DB.prepare(
+    'UPDATE users SET deletion_started_at = COALESCE(deletion_started_at, ?) WHERE id = ?',
+  ).bind(deletionStartedAt, user.userId).run();
+  if (marked.meta.changes === 0) throw new AuthError(404, 'not_found', 'account not found');
 
   if (!cancelStripeSubscriptions) {
     throw new AuthError(500, 'internal', 'account deletion failed');
@@ -417,6 +425,8 @@ async function handleAccountDelete(
   try {
     await cancelStripeSubscriptions(user.userId, env);
   } catch {
+    // Deletion remains marked for retry. Clearing the marker here could reopen
+    // storage while a concurrent deletion attempt is already removing objects.
     throw new AuthError(502, 'internal', 'account deletion failed');
   }
 

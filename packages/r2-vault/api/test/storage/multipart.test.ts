@@ -383,6 +383,85 @@ describe('multipart storage endpoints', () => {
     expect(repeated?.status).toBe(200);
   });
 
+  it('checks subscription and 24-hour expiration before consuming a multipart part body', async () => {
+    const setup = makeEnv();
+    const inactive = setup.db.addUser();
+    const inactiveUpload = await createUpload(setup, inactive.id, 'inactive-part.enc', 4);
+    const inactiveUrls = await partUrls(setup, inactive.id, 'inactive-part.enc', inactiveUpload.uploadId, [1]);
+    const inactiveUrl = ((await inactiveUrls!.json()) as { urls: Array<{ url: string }> }).urls[0]!.url;
+    inactive.subscription_status = 'canceled';
+    const inactiveRequest = new Request(inactiveUrl, {
+      method: 'PUT',
+      headers: { 'Content-Length': '4' },
+      body: 'data',
+    });
+
+    const inactiveResponse = await handleStorage(inactiveRequest, setup.env, executionContext());
+
+    expect(inactiveResponse?.status).toBe(402);
+    expect(inactiveRequest.bodyUsed).toBe(false);
+    expect(setup.bucket.multipartUploads.get(inactiveUpload.uploadId)?.parts.size).toBe(0);
+
+    const expired = setup.db.addUser();
+    const expiredUpload = await createUpload(setup, expired.id, 'expired-part.enc', 4);
+    const expiredUrls = await partUrls(setup, expired.id, 'expired-part.enc', expiredUpload.uploadId, [1]);
+    const expiredUrl = ((await expiredUrls!.json()) as { urls: Array<{ url: string }> }).urls[0]!.url;
+    setup.db.multipartUploads.get(expiredUpload.uploadId)!.created_at = new Date(Date.now() - 24 * 60 * 60 * 1000 - 1).toISOString();
+    const expiredRequest = new Request(expiredUrl, {
+      method: 'PUT',
+      headers: { 'Content-Length': '4' },
+      body: 'data',
+    });
+
+    const expiredResponse = await handleStorage(expiredRequest, setup.env, executionContext());
+
+    expect(expiredResponse?.status).toBe(400);
+    expect(expiredRequest.bodyUsed).toBe(false);
+    expect(setup.bucket.multipartUploads.get(expiredUpload.uploadId)?.parts.size).toBe(0);
+  });
+
+  it('returns an idempotent completion after subscription expiry and the 24-hour window', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const objectKey = 'complete-retry.enc';
+    const upload = await createUpload(setup, user.id, objectKey, 4);
+    const urlsResponse = await partUrls(setup, user.id, objectKey, upload.uploadId, [1]);
+    const url = ((await urlsResponse!.json()) as { urls: Array<{ url: string }> }).urls[0]!.url;
+    const partResponse = await putPart(setup, url, '4', 'data');
+    const part = await partResponse!.json() as { etag: string };
+    const parts = [{ partNumber: 1, etag: part.etag }];
+    const completed = await postFor(setup, user.id, '/v1/storage/multipart/complete', { objectKey, uploadId: upload.uploadId, parts });
+    expect(completed?.status).toBe(200);
+
+    user.subscription_status = 'canceled';
+    setup.db.multipartUploads.get(upload.uploadId)!.created_at = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    const retry = await postFor(setup, user.id, '/v1/storage/multipart/complete', { objectKey, uploadId: upload.uploadId, parts: [] });
+
+    expect(retry?.status).toBe(200);
+    expect(await retry!.json()).toEqual({ size: 4 });
+  });
+
+  it('rejects manifest keys on multipart create and rechecks the active manifest at completion', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const activeKey = 'manifest-abcdefghijklmnop.enc';
+    setup.manifestStates.set(user.id, { user_id: user.id, version: 1, object_key: activeKey });
+
+    const manifestAlias = await postFor(setup, user.id, '/v1/storage/multipart/create', { objectKey: 'manifest.enc', size: 4 });
+    const currentManifest = await postFor(setup, user.id, '/v1/storage/multipart/create', { objectKey: activeKey, size: 4 });
+    expect(manifestAlias?.status).toBe(400);
+    expect(currentManifest?.status).toBe(400);
+
+    const stagingKey = 'manifest-qrstuvwxyzABCDEF.enc';
+    const upload = await createUpload(setup, user.id, stagingKey, 4);
+    setup.manifestStates.set(user.id, { user_id: user.id, version: 2, object_key: stagingKey });
+    const complete = await postFor(setup, user.id, '/v1/storage/multipart/complete', {
+      objectKey: stagingKey, uploadId: upload.uploadId, parts: [],
+    });
+    expect(complete?.status).toBe(400);
+    expect(setup.bucket.completedUploadIds).not.toContain(upload.uploadId);
+  });
+
   it('rejects part-url and complete requests for multipart uploads older than 24 hours', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser();
