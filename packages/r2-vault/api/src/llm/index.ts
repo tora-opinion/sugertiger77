@@ -636,7 +636,11 @@ function parseOpenAIResults(
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || !Array.isArray(parsed.results)) {
+  if (
+    !isRecord(parsed) ||
+    !Array.isArray(parsed.results) ||
+    Object.keys(parsed).some((key) => key !== 'results')
+  ) {
     return null;
   }
 
@@ -662,6 +666,9 @@ function parseOpenAIResults(
       !requestedIndexes.has(index) ||
       indexCounts.get(index) !== 1 ||
       seen.has(index) ||
+      Object.keys(rawResult).some(
+        (key) => key !== 'index' && key !== 'verdict' && key !== 'confidence',
+      ) ||
       (verdict !== 'keep' && verdict !== 'skip') ||
       typeof confidence !== 'number' ||
       !Number.isFinite(confidence) ||
