@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { SINGLE_PUT_MAX_BYTES } from 'r2-vault-contracts';
 import { handleStorage } from '../../src/storage/index.js';
 import {
   bearer,
@@ -8,6 +9,10 @@ import {
 } from '../auth/helpers.js';
 
 vi.mock('r2-vault-contracts', () => ({
+  SINGLE_PUT_MAX_BYTES: 5 * 1024 ** 3 - 5 * 1024 ** 2,
+  MULTIPART_MAX_OBJECT_BYTES: 10_000 * 90 * 1024 ** 2,
+  multipartPartSize: (size: number) => Math.max(4, Math.ceil(size / 100) * 4),
+  multipartPartCount: (size: number) => Math.ceil(size / Math.max(4, Math.ceil(size / 100) * 4)),
   PLAN_QUOTA_BYTES: {
     basic: 100 * 1024 ** 3,
     plus: 500 * 1024 ** 3,
@@ -124,7 +129,7 @@ describe('storage endpoints', () => {
 
     const underQuota = setup.db.addUser({ plan: 'pro', subscription_status: 'active' });
     const tooBig = await requestFor(setup, underQuota.id, '/v1/storage/upload-urls', {
-      objects: [{ objectKey: 'huge', size: 5 * 1024 ** 3 + 1 }],
+      objects: [{ objectKey: 'huge', size: SINGLE_PUT_MAX_BYTES + 1 }],
     });
     expect(tooBig?.status).toBe(400);
     expect(await errorJson(tooBig)).toMatchObject({ error: { code: 'invalid_request' } });

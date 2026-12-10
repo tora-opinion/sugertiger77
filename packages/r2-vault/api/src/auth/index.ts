@@ -45,6 +45,15 @@ interface JwtPayload {
   exp: number;
 }
 
+interface PendingMultipartUploadRow {
+  upload_id: string;
+  object_key: string;
+}
+
+function isMissingR2MultipartUpload(error: unknown): boolean {
+  return error instanceof Error && (error.message.includes('10024') || error.message.includes('NoSuchUpload'));
+}
+
 function jsonError(status: number, code: AuthErrorCode, message: string): Response {
   return Response.json({ error: { code, message } }, { status });
 }
@@ -328,6 +337,18 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
 async function handleAccountDelete(req: Request, env: Env): Promise<Response> {
   const user = await authenticateRequest(req, env);
   if (!user) throw new AuthError(401, 'unauthorized', 'unauthorized');
+
+  const pendingUploads = await env.DB.prepare(
+    "SELECT upload_id, object_key FROM multipart_uploads WHERE user_id = ? AND status = 'pending'",
+  ).bind(user.userId).all<PendingMultipartUploadRow>();
+  for (const upload of pendingUploads.results) {
+    try {
+      await env.BUCKET.resumeMultipartUpload(`u/${user.userId}/${upload.object_key}`, upload.upload_id).abort();
+    } catch (error) {
+      if (!isMissingR2MultipartUpload(error)) throw error;
+    }
+  }
+  await env.DB.prepare('DELETE FROM multipart_uploads WHERE user_id = ?').bind(user.userId).run();
 
   const prefix = `u/${user.userId}/`;
   let cursor: string | undefined;

@@ -181,6 +181,17 @@ describe('auth endpoints', () => {
     });
     for (let i = 0; i < 1001; i += 1) setup.bucket.objects.set(`u/${own.id}/key_${i}`, { size: i });
     setup.bucket.objects.set(`u/${other.id}/keep`, { size: 10 });
+    const pending = await setup.bucket.createMultipartUpload(`u/${own.id}/pending.enc`);
+    setup.db.multipartUploads.set(pending.uploadId, {
+      upload_id: pending.uploadId,
+      user_id: own.id,
+      object_key: 'pending.enc',
+      size: 12,
+      part_size: 4,
+      part_count: 3,
+      status: 'pending',
+      created_at: new Date().toISOString(),
+    });
 
     const response = await handleAuth(authRequest('/v1/account', { method: 'DELETE', headers: bearer(token) }), setup.env, executionContext());
     expect(response?.status).toBe(204);
@@ -190,6 +201,36 @@ describe('auth endpoints', () => {
     expect(setup.bucket.deletes.every((key) => key.startsWith(`u/${own.id}/`))).toBe(true);
     expect(setup.bucket.objects.has(`u/${other.id}/keep`)).toBe(true);
     expect(setup.bucket.listPrefixes).toEqual([`u/${own.id}/`, `u/${own.id}/`]);
+    expect(setup.bucket.abortedUploadIds).toEqual([pending.uploadId]);
+    expect(setup.db.multipartUploads.size).toBe(0);
+  });
+
+  it('preserves the account and multipart record when R2 abort fails during deletion', async () => {
+    const own = setup.db.addUser();
+    const token = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256' }, {
+      sub: own.id,
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const pending = await setup.bucket.createMultipartUpload(`u/${own.id}/pending.enc`);
+    setup.db.multipartUploads.set(pending.uploadId, {
+      upload_id: pending.uploadId,
+      user_id: own.id,
+      object_key: 'pending.enc',
+      size: 12,
+      part_size: 4,
+      part_count: 3,
+      status: 'pending',
+      created_at: new Date().toISOString(),
+    });
+    setup.bucket.abortFailures.add(pending.uploadId);
+
+    const response = await handleAuth(authRequest('/v1/account', { method: 'DELETE', headers: bearer(token) }), setup.env, executionContext());
+    expect(response?.status).toBe(500);
+    expect(await response!.json()).toMatchObject({ error: { code: 'internal', message: 'internal error' } });
+    expect(setup.db.users.has(own.id)).toBe(true);
+    expect(setup.db.multipartUploads.get(pending.uploadId)?.status).toBe('pending');
+    expect(setup.bucket.listPrefixes).toHaveLength(0);
   });
 
   it('implements SubscriptionStore get, lookup, partial whitelisted update, and email lookup', async () => {
