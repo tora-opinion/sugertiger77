@@ -302,12 +302,16 @@ async function* encryptStreamCore(
       throw new VaultCryptoError('Plaintext must be an AsyncIterable<Uint8Array>');
     }
     const fileHeader = makeFileHeader(key, options);
-    header = fileHeader.header;
-    dek = fileHeader.dek;
-    noncePrefix = Buffer.from(header.subarray(69, 73));
-    const chunkSize = header.readUInt32BE(5);
-    chunkBuffer = Buffer.alloc(chunkSize);
-    yield Buffer.from(header);
+    const cryptoHeader = fileHeader.header;
+    const cryptoDek = fileHeader.dek;
+    header = cryptoHeader;
+    dek = cryptoDek;
+    const cryptoNoncePrefix = Buffer.from(cryptoHeader.subarray(69, 73));
+    noncePrefix = cryptoNoncePrefix;
+    const chunkSize = cryptoHeader.readUInt32BE(5);
+    const cryptoChunkBuffer = Buffer.alloc(chunkSize);
+    chunkBuffer = cryptoChunkBuffer;
+    yield Buffer.from(cryptoHeader);
 
     let used = 0;
     let chunkIndex = 0n;
@@ -321,13 +325,13 @@ async function* encryptStreamCore(
       let offset = 0;
       while (offset < incoming.byteLength) {
         if (used === chunkSize) {
-          yield encryptChunk(dek, header, noncePrefix, chunkIndex, chunkBuffer.subarray(0, used), false);
+          yield encryptChunk(cryptoDek, cryptoHeader, cryptoNoncePrefix, chunkIndex, cryptoChunkBuffer.subarray(0, used), false);
           chunkIndex += 1n;
-          chunkBuffer.fill(0);
+          cryptoChunkBuffer.fill(0);
           used = 0;
         }
         const copied = Math.min(chunkSize - used, incoming.byteLength - offset);
-        chunkBuffer.set(incoming.subarray(offset, offset + copied), used);
+        cryptoChunkBuffer.set(incoming.subarray(offset, offset + copied), used);
         used += copied;
         offset += copied;
       }
@@ -336,7 +340,7 @@ async function* encryptStreamCore(
     if (chunkIndex + 1n !== chunkCountForPlaintextSize(plaintextSize, chunkSize)) {
       throw new VaultCryptoError('Unexpected encrypted file chunk count');
     }
-    yield encryptChunk(dek, header, noncePrefix, chunkIndex, chunkBuffer.subarray(0, used), true);
+    yield encryptChunk(cryptoDek, cryptoHeader, cryptoNoncePrefix, chunkIndex, cryptoChunkBuffer.subarray(0, used), true);
   } catch (error) {
     throw cryptoError(error, 'Failed to encrypt file stream');
   } finally {
@@ -462,26 +466,30 @@ export async function* decryptStreamInternal(
     if (ciphertext === null || ciphertext === undefined || typeof ciphertext[Symbol.asyncIterator] !== 'function') {
       throw new VaultCryptoError('Ciphertext must be an AsyncIterable<Uint8Array>');
     }
-    reader = new AsyncByteReader(ciphertext);
-    header = await reader.readAtMost(FILE_HEADER_SIZE);
-    if (header.byteLength !== FILE_HEADER_SIZE) {
+    const streamReader = new AsyncByteReader(ciphertext);
+    reader = streamReader;
+    const cryptoHeader = await streamReader.readAtMost(FILE_HEADER_SIZE);
+    header = cryptoHeader;
+    if (cryptoHeader.byteLength !== FILE_HEADER_SIZE) {
       throw new VaultCryptoError('Truncated encrypted file header');
     }
-    if (!header.subarray(0, 4).equals(FILE_MAGIC) || header.readUInt8(4) !== FORMAT_VERSION) {
+    if (!cryptoHeader.subarray(0, 4).equals(FILE_MAGIC) || cryptoHeader.readUInt8(4) !== FORMAT_VERSION) {
       throw new VaultCryptoError('Unsupported encrypted file format');
     }
-    const chunkSize = header.readUInt32BE(5);
+    const chunkSize = cryptoHeader.readUInt32BE(5);
     if (chunkSize < 1 || chunkSize > MAX_CHUNK_SIZE) {
       throw new VaultCryptoError('Invalid encrypted file chunk size');
     }
 
-    dek = readUnwrappedDek(key, header);
-    noncePrefix = Buffer.from(header.subarray(69, 73));
+    const cryptoDek = readUnwrappedDek(key, cryptoHeader);
+    dek = cryptoDek;
+    const cryptoNoncePrefix = Buffer.from(cryptoHeader.subarray(69, 73));
+    noncePrefix = cryptoNoncePrefix;
     const frameSize = chunkSize + GCM_TAG_SIZE;
     let chunkIndex = 0n;
 
     while (true) {
-      const frame = await reader.readAtMost(frameSize);
+      const frame = await streamReader.readAtMost(frameSize);
       if (frame.byteLength === 0) {
         throw new VaultCryptoError('Encrypted file is missing its final chunk');
       }
@@ -491,11 +499,11 @@ export async function* decryptStreamInternal(
 
       let isFinal = frame.byteLength < frameSize;
       if (frame.byteLength === frameSize) {
-        const lookahead = await reader.readAtMost(1);
+        const lookahead = await streamReader.readAtMost(1);
         if (lookahead.byteLength === 0) {
           isFinal = true;
         } else {
-          reader.unreadByte(lookahead[0]!);
+          streamReader.unreadByte(lookahead[0]!);
           isFinal = false;
         }
       }
@@ -505,7 +513,7 @@ export async function* decryptStreamInternal(
 
       let plaintextChunk: Buffer;
       try {
-        plaintextChunk = decryptChunk(dek, header, noncePrefix, chunkIndex, frame, isFinal);
+        plaintextChunk = decryptChunk(cryptoDek, cryptoHeader, cryptoNoncePrefix, chunkIndex, frame, isFinal);
       } catch (error) {
         throw cryptoError(error, 'Encrypted file chunk authentication failed');
       }
@@ -526,9 +534,10 @@ export async function* decryptStreamInternal(
     dek?.fill(0);
     noncePrefix?.fill(0);
     header?.fill(0);
-    if (reader !== undefined) {
+    const cleanupReader = reader;
+    if (cleanupReader !== undefined) {
       try {
-        await reader.close();
+        await cleanupReader.close();
       } catch (error) {
         throw cryptoError(error, 'Failed to close ciphertext stream');
       }
