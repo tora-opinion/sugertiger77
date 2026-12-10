@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SINGLE_PUT_MAX_BYTES } from 'r2-vault-contracts';
-import { handleStorage } from '../../src/storage/index.js';
+import { handleStorage, sweepExpiredReservations } from '../../src/storage/index.js';
 import {
   bearer,
   executionContext,
-  makeEnv,
+  makeStorageEnv as makeEnv,
   TEST_PLAN_QUOTA_BYTES,
-} from '../auth/helpers.js';
+} from './helpers.js';
 
 vi.mock('r2-vault-contracts', () => ({
   SINGLE_PUT_MAX_BYTES: 5 * 1024 ** 3 - 5 * 1024 ** 2,
@@ -142,11 +142,162 @@ describe('storage endpoints', () => {
     const noPlanUpload = await requestFor(setup, noPlan.id, '/v1/storage/upload-urls', {
       objects: [{ objectKey: 'zero', size: 0 }],
     });
-    expect(noPlanUpload?.status).toBe(200);
+    expect(noPlanUpload?.status).toBe(400);
     const noPlanNonzero = await requestFor(setup, noPlan.id, '/v1/storage/upload-urls', {
       objects: [{ objectKey: 'nonzero', size: 1 }],
     });
     expect(noPlanNonzero?.status).toBe(413);
+  });
+
+  it('rejects zero-size single PUT reservations', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const response = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'empty.enc', size: 0 }],
+    });
+    expect(response?.status).toBe(400);
+    expect(await errorJson(response)).toMatchObject({ error: { code: 'invalid_request' } });
+    expect(setup.reservations.size).toBe(0);
+  });
+
+  it('overwrites reservations by key and excludes expired reservations without deleting unrelated rows', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const first = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'same.enc', size: 3 }],
+    });
+    expect(first?.status).toBe(200);
+    const second = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'same.enc', size: 5 }],
+    });
+    expect(second?.status).toBe(200);
+    expect([...setup.reservations.values()].filter((row) => row.user_id === user.id)).toHaveLength(1);
+    const overwritten = setup.reservations.get(`${user.id}\0same.enc`)!;
+    expect(overwritten.reserved_size).toBe(5);
+    expect(Date.parse(overwritten.expires_at) - Date.parse(overwritten.created_at)).toBe(60 * 60 * 1000);
+
+    setup.reservations.get(`${user.id}\0same.enc`)!.expires_at = new Date(Date.now() - 1).toISOString();
+    setup.reservations.set(`${user.id}\0stale.enc`, {
+      user_id: user.id,
+      object_key: 'stale.enc',
+      reserved_size: 99,
+      created_at: new Date(Date.now() - 3_600_000).toISOString(),
+      expires_at: new Date(Date.now() - 1).toISOString(),
+    });
+    const other = setup.db.addUser({ email: 'expired-reservation@example.test' });
+    setup.reservations.set(`${other.id}\0other-stale.enc`, {
+      user_id: other.id,
+      object_key: 'other-stale.enc',
+      reserved_size: 99,
+      created_at: new Date(Date.now() - 3_600_000).toISOString(),
+      expires_at: new Date(Date.now() - 1).toISOString(),
+    });
+    user.bytes_used = TEST_PLAN_QUOTA_BYTES.basic - 1;
+    const afterExpiry = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'new.enc', size: 1 }],
+    });
+    expect(afterExpiry?.status).toBe(200);
+    expect(setup.reservations.get(`${user.id}\0same.enc`)?.reserved_size).toBe(5);
+    expect(setup.reservations.has(`${user.id}\0stale.enc`)).toBe(true);
+    expect(setup.reservations.has(`${other.id}\0other-stale.enc`)).toBe(true);
+    expect(setup.reservations.get(`${user.id}\0new.enc`)?.reserved_size).toBe(1);
+
+    const commit = await requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [], deleted: [] });
+    expect(commit?.status).toBe(200);
+    expect(setup.reservations.has(`${user.id}\0same.enc`)).toBe(true);
+    expect(setup.reservations.has(`${user.id}\0stale.enc`)).toBe(true);
+    expect(setup.reservations.has(`${other.id}\0other-stale.enc`)).toBe(true);
+  });
+
+  it('deletes an expired oversized object before replacing its reservation, with duplicate keys canonicalized', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const objectKey = 'launder.enc';
+    const r2Key = `u/${user.id}/${objectKey}`;
+    const expired = {
+      user_id: user.id,
+      object_key: objectKey,
+      reserved_size: 4,
+      created_at: new Date(Date.now() - 3_600_000).toISOString(),
+      expires_at: new Date(Date.now() - 1).toISOString(),
+    };
+    setup.reservations.set(`${user.id}\0${objectKey}`, expired);
+    setup.bucket.objects.set(r2Key, { size: 5 });
+
+    const originalDelete = setup.bucket.delete.bind(setup.bucket);
+    let reservationAtDelete: typeof expired | undefined;
+    setup.bucket.delete = async (keys: string | string[]) => {
+      reservationAtDelete = { ...setup.reservations.get(`${user.id}\0${objectKey}`)! };
+      await originalDelete(keys);
+    };
+
+    const response = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey, size: 3 }, { objectKey, size: 2 }],
+    });
+
+    expect(response?.status).toBe(200);
+    expect(setup.bucket.heads).toEqual([r2Key]);
+    expect(setup.bucket.deletes).toEqual([r2Key]);
+    expect(reservationAtDelete).toEqual(expired);
+    expect(setup.bucket.objects.has(r2Key)).toBe(false);
+    expect(setup.reservations.get(`${user.id}\0${objectKey}`)?.reserved_size).toBe(2);
+  });
+
+  it('sweeps expired reservations and deletes objects larger than their reservation', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const expiredAt = new Date(Date.now() - 1000).toISOString();
+    const future = new Date(Date.now() + 60_000).toISOString();
+    for (const [objectKey, reservedSize] of [['too-large.enc', 4], ['within.enc', 6], ['missing.enc', 4], ['raced.enc', 4]] as const) {
+      setup.reservations.set(`${user.id}\0${objectKey}`, {
+        user_id: user.id,
+        object_key: objectKey,
+        reserved_size: reservedSize,
+        created_at: expiredAt,
+        expires_at: expiredAt,
+      });
+    }
+    setup.reservations.set(`${user.id}\0future.enc`, {
+      user_id: user.id,
+      object_key: 'future.enc',
+      reserved_size: 10,
+      created_at: new Date().toISOString(),
+      expires_at: future,
+    });
+    setup.bucket.objects.set(`u/${user.id}/too-large.enc`, { size: 5 });
+    setup.bucket.objects.set(`u/${user.id}/within.enc`, { size: 5 });
+    setup.bucket.objects.set(`u/${user.id}/raced.enc`, { size: 5 });
+
+    const originalExecute = setup.db.execute.bind(setup.db);
+    let reReserved = false;
+    setup.db.execute = (sql, values) => {
+      const normalized = sql.replace(/\s+/g, ' ').trim().toLowerCase();
+      if (
+        !reReserved && normalized.startsWith('select reserved_size, created_at, expires_at from upload_reservations') &&
+        values[1] === 'raced.enc'
+      ) {
+        reReserved = true;
+        setup.reservations.set(`${user.id}\0raced.enc`, {
+          user_id: user.id,
+          object_key: 'raced.enc',
+          reserved_size: 10,
+          created_at: new Date().toISOString(),
+          expires_at: future,
+        });
+      }
+      return originalExecute(sql, values);
+    };
+
+    await sweepExpiredReservations(setup.env, new Date());
+
+    expect(setup.bucket.deletes).toEqual([`u/${user.id}/too-large.enc`]);
+    expect(setup.bucket.objects.has(`u/${user.id}/within.enc`)).toBe(true);
+    expect(setup.bucket.objects.has(`u/${user.id}/raced.enc`)).toBe(true);
+    expect(setup.reservations.has(`${user.id}\0too-large.enc`)).toBe(false);
+    expect(setup.reservations.has(`${user.id}\0within.enc`)).toBe(false);
+    expect(setup.reservations.has(`${user.id}\0missing.enc`)).toBe(false);
+    expect(setup.reservations.get(`${user.id}\0raced.enc`)?.reserved_size).toBe(10);
+    expect(setup.reservations.has(`${user.id}\0future.enc`)).toBe(true);
   });
 
   it('caps download batches at 500', async () => {
@@ -166,6 +317,17 @@ describe('storage endpoints', () => {
     const other = setup.db.addUser({ email: 'tenant@example.test' });
     setup.bucket.objects.set(ownKey, { size: 120 });
     setup.bucket.objects.set(`u/${other.id}/file.enc`, { size: 999 });
+    const firstReservation = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'file.enc', size: 120 }],
+    });
+    expect(firstReservation?.status).toBe(200);
+    setup.reservations.set(`${user.id}\0expired-unrelated.enc`, {
+      user_id: user.id,
+      object_key: 'expired-unrelated.enc',
+      reserved_size: 100,
+      created_at: new Date(Date.now() - 3_600_000).toISOString(),
+      expires_at: new Date(Date.now() - 1).toISOString(),
+    });
 
     const first = await requestFor(setup, user.id, '/v1/storage/commit', {
       uploaded: ['file.enc', 'file.enc'],
@@ -175,8 +337,13 @@ describe('storage endpoints', () => {
     expect(await first!.json()).toEqual({ usage: { bytesUsed: 120, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic } });
     expect(setup.bucket.heads).toEqual([ownKey]);
     expect(setup.db.objectUsage.get(`${user.id}\0file.enc`)?.size).toBe(120);
+    expect(setup.reservations.has(`${user.id}\0expired-unrelated.enc`)).toBe(true);
 
     setup.bucket.objects.set(ownKey, { size: 150 });
+    const overwriteReservation = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'file.enc', size: 150 }],
+    });
+    expect(overwriteReservation?.status).toBe(200);
     const overwrite = await requestFor(setup, user.id, '/v1/storage/commit', {
       uploaded: ['file.enc'],
       deleted: [],
@@ -185,6 +352,64 @@ describe('storage endpoints', () => {
     expect(await overwrite!.json()).toEqual({ usage: { bytesUsed: 150, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic } });
     expect(setup.db.objectUsage.get(`${user.id}\0file.enc`)?.size).toBe(150);
     expect(setup.bucket.objects.get(`u/${other.id}/file.enc`)?.size).toBe(999);
+  });
+
+  it('deletes and rejects objects larger than their reservation or without a reservation', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const oversizedKey = `u/${user.id}/oversized.enc`;
+    setup.bucket.objects.set(oversizedKey, { size: 5 });
+    const reserve = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'oversized.enc', size: 4 }],
+    });
+    expect(reserve?.status).toBe(200);
+    const oversized = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: ['oversized.enc'], deleted: [],
+    });
+    expect(oversized?.status).toBe(413);
+    expect(await oversized!.json()).toMatchObject({
+      error: { code: 'quota_exceeded' },
+      rejectedObjectKeys: ['oversized.enc'],
+      usage: { bytesUsed: 0, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+    });
+    expect(setup.bucket.objects.has(oversizedKey)).toBe(false);
+    expect(setup.db.objectUsage.has(`${user.id}\0oversized.enc`)).toBe(false);
+
+    const unreservedKey = `u/${user.id}/unreserved.enc`;
+    setup.bucket.objects.set(unreservedKey, { size: 2 });
+    const unreserved = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: ['unreserved.enc'], deleted: [],
+    });
+    expect(unreserved?.status).toBe(413);
+    expect(await unreserved!.json()).toMatchObject({ rejectedObjectKeys: ['unreserved.enc'] });
+    expect(setup.bucket.objects.has(unreservedKey)).toBe(false);
+    expect(setup.db.objectUsage.has(`${user.id}\0unreserved.enc`)).toBe(false);
+  });
+
+  it('rejects enough uploads to keep projected usage within quota', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const reserve = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'overflow-a.enc', size: 1 }, { objectKey: 'overflow-b.enc', size: 1 }],
+    });
+    expect(reserve?.status).toBe(200);
+    user.bytes_used = TEST_PLAN_QUOTA_BYTES.basic - 1;
+    setup.bucket.objects.set(`u/${user.id}/overflow-a.enc`, { size: 1 });
+    setup.bucket.objects.set(`u/${user.id}/overflow-b.enc`, { size: 1 });
+
+    const response = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: ['overflow-a.enc', 'overflow-b.enc'], deleted: [],
+    });
+
+    expect(response?.status).toBe(413);
+    expect(await response!.json()).toMatchObject({
+      rejectedObjectKeys: ['overflow-a.enc'],
+      usage: { bytesUsed: TEST_PLAN_QUOTA_BYTES.basic, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+    });
+    expect(user.bytes_used).toBe(TEST_PLAN_QUOTA_BYTES.basic);
+    expect(setup.bucket.objects.has(`u/${user.id}/overflow-a.enc`)).toBe(false);
+    expect(setup.bucket.objects.has(`u/${user.id}/overflow-b.enc`)).toBe(true);
+    expect(setup.db.objectUsage.get(`${user.id}\0overflow-b.enc`)?.size).toBe(1);
   });
 
   it('subtracts prior server size on deletion, never goes negative, and deletes only the caller namespace', async () => {
