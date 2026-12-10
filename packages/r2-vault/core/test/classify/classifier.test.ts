@@ -310,7 +310,7 @@ describe('classifier', () => {
     const llm = {
       async classify(request: LlmClassifyRequest): Promise<LlmClassifyResponse> {
         batches.push(request);
-        return { results: request.items.map((item) => ({ path: item.path, verdict: 'keep', confidence: 0.9 })) };
+        return { results: request.items.map((_, index) => ({ index, verdict: 'keep', confidence: 0.9 })) };
       },
     };
     const entries = Array.from({ length: 250 }, (_, index) => entry(`D:\\unknown\\folder-${index}\\file.${index}`, index));
@@ -319,7 +319,8 @@ describe('classifier', () => {
     expect(batches[0]?.items[0]?.parentDir).toBe('D:\\unknown\\folder-0');
     expect(results).toHaveLength(250);
     for (const batch of batches) {
-      for (const item of batch.items) expect(Object.keys(item).sort()).toEqual(['ext', 'parentDir', 'path', 'size']);
+      for (const item of batch.items) expect(Object.keys(item).sort()).toEqual(['ext', 'parentDir', 'size']);
+      expect(JSON.stringify(batch)).not.toContain('file.');
     }
   });
 
@@ -328,7 +329,7 @@ describe('classifier', () => {
     const llm = {
       async classify(request: LlmClassifyRequest): Promise<LlmClassifyResponse> {
         batches.push(request);
-        return { results: [{ path: request.items[0]!.path, verdict: 'skip', confidence: 0.8 }] };
+        return { results: [{ index: 0, verdict: 'skip', confidence: 0.8 }] };
       },
     };
     const results = await createClassifier({ platform: 'darwin', homeDir: '/Users/me', llm }).classify([
@@ -341,6 +342,36 @@ describe('classifier', () => {
     expect(results.map((result) => result.reason)).toEqual(['llm', 'llm']);
   });
 
+  it('maps LLM results by index and reviews duplicate, missing, and out-of-range indices', async () => {
+    const classifier = createClassifier({
+      platform: 'darwin',
+      homeDir: '/Users/me',
+      llm: {
+        async classify() {
+          return {
+            results: [
+              { index: 0, verdict: 'keep', confidence: 0.95 },
+              { index: 1, verdict: 'skip', confidence: 0.95 },
+              { index: 1, verdict: 'skip', confidence: 0.95 },
+              { index: 99, verdict: 'keep', confidence: 0.99 },
+            ],
+          };
+        },
+      },
+    });
+    const results = await classifier.classify([
+      entry('/Volumes/a/first.alpha'),
+      entry('/Volumes/b/second.beta'),
+      entry('/Volumes/c/third.gamma'),
+    ]);
+
+    expect(results.map(({ verdict, reason }) => [verdict, reason])).toEqual([
+      ['keep', 'llm'],
+      ['review', 'low-confidence'],
+      ['review', 'low-confidence'],
+    ]);
+  });
+
   it('uses review for LLM failures, invalid or missing results, and low confidence', async () => {
     const failing = createClassifier({
       platform: 'darwin', homeDir: '/Users/me', llm: { classify: async () => { throw new Error('offline'); } },
@@ -350,14 +381,14 @@ describe('classifier', () => {
 
     const low = createClassifier({
       platform: 'darwin', homeDir: '/Users/me',
-      llm: { classify: async (request) => ({ results: [{ path: request.items[0]!.path, verdict: 'keep', confidence: 0.69 }] }) },
+      llm: { classify: async () => ({ results: [{ index: 0, verdict: 'keep', confidence: 0.69 }] }) },
     });
     const lowResult = await low.classify([entry('/Volumes/data/low.mystery')]);
     expect(lowResult[0]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
 
     const invalid = createClassifier({
       platform: 'darwin', homeDir: '/Users/me',
-      llm: { classify: async (request) => ({ results: [{ path: request.items[0]!.path, verdict: 'keep', confidence: Number.NaN }] }) },
+      llm: { classify: async () => ({ results: [{ index: 0, verdict: 'keep', confidence: Number.NaN }] }) },
     });
     const invalidResult = await invalid.classify([entry('/Volumes/data/nan.mystery')]);
     expect(invalidResult[0]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
@@ -370,7 +401,7 @@ describe('classifier', () => {
 
     const unknown = createClassifier({
       platform: 'darwin', homeDir: '/Users/me',
-      llm: { classify: async () => ({ results: [{ path: '/elsewhere/unknown', verdict: 'keep', confidence: 0.99 }] }) },
+      llm: { classify: async () => ({ results: [{ index: 8, verdict: 'keep', confidence: 0.99 }] }) },
     });
     const unknownResult = await unknown.classify([entry('/Volumes/data/unknown.mystery')]);
     expect(unknownResult[0]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
@@ -378,7 +409,7 @@ describe('classifier', () => {
     const badVerdict = createClassifier({
       platform: 'darwin', homeDir: '/Users/me',
       llm: { classify: async (request) => ({
-        results: [{ path: request.items[0]!.path, verdict: 'maybe', confidence: 0.99 }],
+        results: [{ index: 0, verdict: 'maybe', confidence: 0.99 }],
       } as unknown as LlmClassifyResponse) },
     });
     const badVerdictResult = await badVerdict.classify([entry('/Volumes/data/bad-verdict.mystery')]);
