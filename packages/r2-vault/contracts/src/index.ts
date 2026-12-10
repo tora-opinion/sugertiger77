@@ -96,6 +96,12 @@ export interface CryptoApi {
    * 同じパスなら常に同じキー（差分同期のため）。パス自体はR2に現れない。
    */
   objectKeyForPath(key: MasterKey, path: string): string;
+  /**
+   * encryptStream が出力する暗号文の総バイト数を、平文サイズだけから厳密に計算する（I/Oなし）。
+   * 単発PUTの Content-Length、マルチパートのパート数・パートサイズ決定に使う。
+   * 実際の encryptStream 出力長と必ず一致すること（テストで保証）。
+   */
+  ciphertextSize(plaintextSize: number): number;
 }
 
 // ───────────────────────── C: 同期 ─────────────────────────
@@ -207,6 +213,94 @@ export interface CommitResponse {
   usage: { bytesUsed: number; quotaBytes: number };
 }
 /** DELETE /v1/account : 全データ削除 + アカウント削除（退会） */
+
+// --- storage / multipart（大容量ファイル。D がサーバー側、C がクライアント側） ---
+//
+// 流れ: create → part-urls(必要分ずつ) → 各URLへPUT(ETag控え) → complete → 既存の commit
+// - 暗号文サイズが MULTIPART_THRESHOLD_BYTES 以下なら従来の単発PUT、超えたらマルチパート。
+// - size はすべて「暗号文のバイト数」（CryptoApi.ciphertextSize で計算）。
+// - サーバーは R2 バインディング(createMultipartUpload / resumeMultipartUpload)で
+//   create/complete/abort を行う。署名URLでの UploadPart は R2 公式ドキュメントに明記が無いため
+//   当面は使わず、パートは Worker 経由(プロキシ)で R2 に書く。URLの実体はサーバーが決めるので、
+//   将来R2直の署名URLに切り替えてもクライアントは変更不要。
+// - パートURLは自己完結（短寿命トークン入り）。クライアントは URL に PUT するだけ。
+//   Content-Length 必須。パート本体は partSize ちょうど（最後のパートのみ端数）。
+//   サーバーはパートの実バイト数が期待値と一致しなければ 400 `invalid_request` で拒否する（容量超過対策）。
+//   レスポンスヘッダ `ETag` をクライアントが記録して complete に渡す。
+// - 同じ partNumber への再PUTは上書き（リトライ可）。
+// - 未完了のアップロードは R2 側で7日後に自動破棄される（既定）。クライアントは失敗時に abort を呼ぶ。
+
+const MIB = 1024 * 1024;
+/** 暗号文がこれ以下なら単発PUT。超えたらマルチパート */
+export const MULTIPART_THRESHOLD_BYTES = 64 * MIB;
+/** 単発PUTの絶対上限（R2: 5GiB − 5MiB） */
+export const SINGLE_PUT_MAX_BYTES = 5 * 1024 ** 3 - 5 * MIB;
+/** R2の制約: パートは最後以外すべて同サイズ・5MiB〜5GiB・最大10,000パート */
+export const MULTIPART_MIN_PART_BYTES = 5 * MIB;
+export const MULTIPART_MAX_PARTS = 10_000;
+export const MULTIPART_DEFAULT_PART_BYTES = 64 * MIB;
+/** パートは Worker 経由で送るため、Workerのリクエスト本文上限(100MB)未満に抑える */
+export const MULTIPART_MAX_PART_BYTES = 90 * MIB;
+/** マルチパートで扱える暗号文の最大サイズ（約879GiB。署名URL直送に切り替えれば約4.99TiBまで拡張可能） */
+export const MULTIPART_MAX_OBJECT_BYTES = MULTIPART_MAX_PARTS * MULTIPART_MAX_PART_BYTES;
+
+/**
+ * 暗号文サイズからパートサイズを決める。サーバーとクライアントが同じ関数を使う（決定論的）。
+ * 通常は既定の64MiB。パート数が10,000を超える場合だけMiB単位で切り上げて大きくする。
+ * MULTIPART_MAX_OBJECT_BYTES を超える場合は例外。
+ */
+export function multipartPartSize(ciphertextBytes: number): number {
+  if (!Number.isSafeInteger(ciphertextBytes) || ciphertextBytes < 1) {
+    throw new RangeError('invalid size');
+  }
+  if (ciphertextBytes > MULTIPART_MAX_OBJECT_BYTES) {
+    throw new RangeError('object too large for multipart');
+  }
+  if (Math.ceil(ciphertextBytes / MULTIPART_DEFAULT_PART_BYTES) <= MULTIPART_MAX_PARTS) {
+    return MULTIPART_DEFAULT_PART_BYTES;
+  }
+  return Math.ceil(ciphertextBytes / MULTIPART_MAX_PARTS / MIB) * MIB;
+}
+export function multipartPartCount(ciphertextBytes: number): number {
+  return Math.ceil(ciphertextBytes / multipartPartSize(ciphertextBytes));
+}
+
+// POST /v1/storage/multipart/create
+export interface MultipartCreateRequest {
+  objectKey: string;
+  size: number; // 暗号文バイト数
+}
+export interface MultipartCreateResponse {
+  uploadId: string;
+  partSize: number; //  multipartPartSize(size) と一致
+  partCount: number; // multipartPartCount(size) と一致
+}
+
+// POST /v1/storage/multipart/part-urls（1リクエスト最大500パート。partNumber は 1 始まり）
+export interface MultipartPartUrlsRequest {
+  objectKey: string;
+  uploadId: string;
+  partNumbers: number[];
+}
+export interface MultipartPartUrlsResponse {
+  urls: Array<{ partNumber: number; url: string; expiresAt: string }>;
+}
+
+// POST /v1/storage/multipart/complete（parts は partNumber 昇順・全パート分）
+export interface MultipartCompleteRequest {
+  objectKey: string;
+  uploadId: string;
+  parts: Array<{ partNumber: number; etag: string }>;
+}
+export interface MultipartCompleteResponse {
+  size: number; // R2上の実サイズ（暗号文バイト数）。使用量の確定は従来どおり commit で行う
+}
+
+// POST /v1/storage/multipart/abort
+export interface MultipartAbortRequest {
+  objectKey: string;
+  uploadId: string;
+}
 
 // --- billing（E） ---
 export interface CheckoutRequest {
