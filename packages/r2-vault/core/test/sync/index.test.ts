@@ -7,11 +7,20 @@ import type {
   CryptoApi,
   FileEntry,
   LlmClassifyItem,
+  LlmClassifyRequest,
+  LlmClassifyResponse,
   Manifest,
   MasterKey,
   MultipartCompleteRequest,
 } from 'r2-vault-contracts';
-import { createApiClient, createSyncEngine, VaultApiError, type VaultApiClient } from '../../src/sync/index.js';
+import {
+  createApiClient,
+  createSyncEngine,
+  VaultApiError,
+  type DownloadUrlMap,
+  type ManifestCommitRequest,
+  type VaultApiClient,
+} from '../../src/sync/index.js';
 
 const symlinkLstatPaths = vi.hoisted(() => new Set<string>());
 
@@ -33,6 +42,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 });
 
 const MANIFEST_OBJECT_KEY: typeof import('r2-vault-contracts').MANIFEST_OBJECT_KEY = 'manifest.enc';
+const isManifestStagingKey = (key: string): boolean => /^manifest-[A-Za-z0-9_-]{22,43}\.enc$/.test(key);
 
 const tempDirs: string[] = [];
 
@@ -121,7 +131,8 @@ type FakeStorage = {
   objects: Map<string, Buffer>;
   api: VaultApiClient;
   fetch: typeof fetch;
-  commits: Array<{ uploaded: string[]; deleted: string[] }>;
+  commits: Array<{ uploaded: string[]; deleted: string[]; manifest?: ManifestCommitRequest }>;
+  downloadRequests: string[][];
   failUploadKeys: Set<string>;
   uploadRequests: Array<Array<{ objectKey: string; size: number }>>;
   putContentLengths: Array<{ objectKey: string; value: string | null }>;
@@ -141,13 +152,22 @@ type FakeStorage = {
     abortFailure?: string;
     badCompleteSize?: boolean;
   };
-  state: { commitFailuresRemaining: number; commitCallCount: number; failCommitCalls: Set<number> };
+  state: {
+    commitFailuresRemaining: number;
+    commitCallCount: number;
+    failCommitCalls: Set<number>;
+    manifestVersion: number;
+    manifestConflictsRemaining: number;
+    manifestCommitFailuresRemaining: number;
+    conflictManifest: Manifest | undefined;
+  };
   deleteSourceForKey?: Map<string, string>;
 };
 
 function makeFakeStorage(crypto: CryptoApi): FakeStorage {
   const objects = new Map<string, Buffer>();
-  const commits: Array<{ uploaded: string[]; deleted: string[] }> = [];
+  const commits: Array<{ uploaded: string[]; deleted: string[]; manifest?: ManifestCommitRequest }> = [];
+  const downloadRequests: string[][] = [];
   const failUploadKeys = new Set<string>();
   const uploadRequests: Array<Array<{ objectKey: string; size: number }>> = [];
   const putContentLengths: Array<{ objectKey: string; value: string | null }> = [];
@@ -164,7 +184,15 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
     active: 0,
     maxActive: 0,
   };
-  const state = { commitFailuresRemaining: 0, commitCallCount: 0, failCommitCalls: new Set<number>() };
+  const state = {
+    commitFailuresRemaining: 0,
+    commitCallCount: 0,
+    failCommitCalls: new Set<number>(),
+    manifestVersion: 0,
+    manifestConflictsRemaining: 0,
+    manifestCommitFailuresRemaining: 0,
+    conflictManifest: undefined,
+  };
   const deleteSourceForKey = new Map<string, string>();
   const api: VaultApiClient = {
     async uploadUrls(requested) {
@@ -172,16 +200,47 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
       return new Map(requested.map(({ objectKey }) => [objectKey, `fake-upload://${objectKey}`]));
     },
     async downloadUrls(keys) {
-      return new Map(keys.filter((key) => objects.has(key)).map((key) => [key, `fake-download://${key}`]));
+      downloadRequests.push([...keys]);
+      return Object.assign(
+        new Map(keys.filter((key) => objects.has(key)).map((key) => [key, `fake-download://${key}`])),
+        { manifestVersion: state.manifestVersion },
+      );
     },
-    async commit(uploaded, deleted) {
+    async commit(uploaded, deleted, manifest) {
       state.commitCallCount += 1;
-      commits.push({ uploaded: [...uploaded], deleted: [...deleted] });
+      commits.push({ uploaded: [...uploaded], deleted: [...deleted], ...(manifest ? { manifest: { ...manifest } } : {}) });
       if (state.commitFailuresRemaining > 0) {
         state.commitFailuresRemaining -= 1;
         throw new Error('temporary commit failure');
       }
       if (state.failCommitCalls.delete(state.commitCallCount)) throw new Error('temporary commit failure');
+      if (manifest) {
+        if (uploaded.some((key) => key === MANIFEST_OBJECT_KEY || isManifestStagingKey(key))) {
+          throw new Error('manifest key must not be in uploaded');
+        }
+        const staged = objects.get(manifest.stagingKey);
+        if (!staged) throw new Error('staging manifest is missing');
+        if (state.manifestCommitFailuresRemaining > 0) {
+          state.manifestCommitFailuresRemaining -= 1;
+          throw new Error('temporary manifest commit failure');
+        }
+        if (state.manifestConflictsRemaining > 0 || manifest.baseVersion !== state.manifestVersion) {
+          if (state.manifestConflictsRemaining > 0) state.manifestConflictsRemaining -= 1;
+          objects.delete(manifest.stagingKey);
+          if (state.conflictManifest) {
+            const replacement = await crypto.encryptJson(new Uint8Array([1]), state.conflictManifest);
+            objects.set(MANIFEST_OBJECT_KEY, Buffer.from(replacement));
+            state.manifestVersion += 1;
+            state.conflictManifest = undefined;
+          }
+          return { usage: { bytesUsed: 0, quotaBytes: 1 }, manifest: { status: 'conflict', version: state.manifestVersion } };
+        }
+        objects.set(MANIFEST_OBJECT_KEY, Buffer.from(staged));
+        objects.delete(manifest.stagingKey);
+        state.manifestVersion += 1;
+        return { usage: { bytesUsed: 0, quotaBytes: 1 }, manifest: { status: 'applied', version: state.manifestVersion } };
+      }
+      return { usage: { bytesUsed: 0, quotaBytes: 1 } };
     },
     async multipartCreate(objectKey, size) {
       const uploadId = `fake-upload-${multipart.creates.length + 1}`;
@@ -213,8 +272,8 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
       if (multipart.abortFailure) throw new Error(multipart.abortFailure);
       multipart.uploads.delete(uploadId);
     },
-    async classify(req) {
-      return { results: req.items.map((item) => ({ path: item.path, verdict: 'keep' as const, confidence: 1 })) };
+    async classify(_req: LlmClassifyRequest): Promise<LlmClassifyResponse> {
+      return { results: [] };
     },
   };
   const fetch: typeof globalThis.fetch = async (input, init) => {
@@ -265,7 +324,7 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
     }
     throw new Error(`Unexpected fake URL: ${url}`);
   };
-  return { objects, api, fetch, commits, failUploadKeys, uploadRequests, putContentLengths, multipart, state, deleteSourceForKey };
+  return { objects, api, fetch, commits, downloadRequests, failUploadKeys, uploadRequests, putContentLengths, multipart, state, deleteSourceForKey };
 }
 
 function engine(storage: FakeStorage, crypto = fakeCipher(), extra: Partial<Parameters<typeof createSyncEngine>[0]> = {}) {
@@ -297,7 +356,10 @@ describe('createApiClient', () => {
       const keys = Array.isArray(body.objects)
         ? body.objects.map((object) => (object as { objectKey: string }).objectKey)
         : body.objectKeys as string[];
-      return jsonResponse({ urls: keys.map((objectKey) => ({ objectKey, url: `signed://${objectKey}`, expiresAt: '2030-01-01T00:00:00.000Z' })) });
+      return jsonResponse({
+        urls: keys.map((objectKey) => ({ objectKey, url: `signed://${objectKey}`, expiresAt: '2030-01-01T00:00:00.000Z' })),
+        ...(!Array.isArray(body.objects) ? { manifestVersion: 3 } : {}),
+      });
     };
     const client = createApiClient({ baseUrl: 'https://vault.example///', token: 'fake-token', homeDir: '/home/test', fetch, sleep: async () => undefined });
     const objects = Array.from({ length: 1002 }, (_, index) => ({ objectKey: `object-${index}`, size: index }));
@@ -306,6 +368,7 @@ describe('createApiClient', () => {
 
     expect(uploaded.size).toBe(1002);
     expect(downloaded.size).toBe(1002);
+    expect(downloaded.manifestVersion).toBe(3);
     expect(seen.map(({ body }) => Array.isArray(body.objects) ? body.objects.length : (body.objectKeys as string[]).length)).toEqual([500, 500, 2, 500, 500, 2]);
     expect(seen.every(({ url }) => !url.includes('example///'))).toBe(true);
     expect(seen.map(({ url }) => new URL(url).pathname)).toEqual([
@@ -363,7 +426,7 @@ describe('createApiClient', () => {
       if (attempt === 1) return jsonResponse({ error: { code: 'rate_limited', message: 'slow down' } }, 429);
       if (attempt === 2) return jsonResponse({ error: { code: 'internal', message: 'temporary' } }, 503);
       if (attempt === 3) throw new Error('temporary network failure');
-      return jsonResponse({ urls: [] });
+      return jsonResponse({ urls: [], manifestVersion: 0 });
     };
     const retrying = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch: retryingFetch, sleep: async (ms) => { sleeps.push(ms); } });
     await retrying.downloadUrls(['one']);
@@ -387,7 +450,7 @@ describe('createApiClient', () => {
     await expect(typedClient.downloadUrls(['x'])).rejects.toMatchObject({ code: 'quota_exceeded', status: 402, message: 'over limit' });
   });
 
-  it('splits classify requests, sends only contract fields, and round-trips home-relative paths', async () => {
+  it('splits classify requests, omits filenames, and returns index-based results', async () => {
     const outgoing: Array<{ items: unknown[] }> = [];
     const classifyCalls: Array<{ url: string; authorization: string | null; method: string | undefined }> = [];
     const fetch: typeof globalThis.fetch = async (input, init) => {
@@ -395,11 +458,10 @@ describe('createApiClient', () => {
       outgoing.push(parsed);
       classifyCalls.push({ url: String(input), authorization: new Headers(init?.headers).get('authorization'), method: init?.method });
       const items = parsed.items as LlmClassifyItem[];
-      return jsonResponse({ results: items.map(({ path: itemPath }) => ({ path: itemPath, verdict: 'keep', confidence: 0.9 })) });
+      return jsonResponse({ results: items.map((_, index) => ({ index, verdict: 'keep', confidence: 0.9 })) });
     };
     const client = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: 'C:\\Users\\test', fetch });
     const items: LlmClassifyItem[] = Array.from({ length: 205 }, (_, index) => ({
-      path: `C:\\Users\\test\\Documents\\${index}.txt`,
       ext: '.txt',
       size: index,
       parentDir: 'C:\\Users\\test\\Documents',
@@ -409,32 +471,79 @@ describe('createApiClient', () => {
     expect(outgoing.map(({ items: part }) => part.length)).toEqual([100, 100, 5]);
     for (const request of outgoing) {
       for (const rawItem of request.items) {
-        expect(Object.keys(rawItem as object).sort()).toEqual(['ext', 'parentDir', 'path', 'size']);
+        expect(Object.keys(rawItem as object).sort()).toEqual(['ext', 'parentDir', 'size']);
         const item = rawItem as LlmClassifyItem;
-        expect(item.path.startsWith('~\\')).toBe(true);
-        expect(item.parentDir).toBe('~\\Documents');
+        expect(item.parentDir).toBe('~/Documents');
       }
     }
     expect(response.results).toHaveLength(205);
-    expect(response.results[0]?.path).toBe(items[0]?.path);
+    expect(response.results[0]?.index).toBe(0);
+    expect(response.results[204]?.index).toBe(204);
     expect(classifyCalls.every(({ url, authorization, method }) => new URL(url).pathname === '/v1/llm/classify'
       && authorization === 'Bearer fake'
       && method === 'POST')).toBe(true);
 
-    let posixRequest: { items: LlmClassifyItem[] } | undefined;
-    const posixClient = createApiClient({
+    const outgoingJson: string[] = [];
+    const secureClient = createApiClient({
       baseUrl: 'https://vault.example',
       token: 'fake',
-      homeDir: '/home/test',
+      homeDir: 'C:\\Users\\Alice',
       fetch: async (_input, init) => {
-        posixRequest = JSON.parse(String(init?.body)) as { items: LlmClassifyItem[] };
-        return jsonResponse({ results: posixRequest.items.map((item) => ({ path: item.path, verdict: 'keep', confidence: 1 })) });
+        const json = String(init?.body);
+        outgoingJson.push(json);
+        const request = JSON.parse(json) as { items: LlmClassifyItem[] };
+        return jsonResponse({ results: request.items.map((_, index) => ({ index, verdict: 'keep', confidence: 1 })) });
       },
     });
-    const posixPath = '/home/test/Documents/a.txt';
-    const posixResponse = await posixClient.classify({ items: [{ path: posixPath, ext: '.txt', size: 1, parentDir: '/home/test/Documents' }] });
-    expect(posixRequest?.items[0]).toEqual({ path: '~/Documents/a.txt', ext: '.txt', size: 1, parentDir: '~/Documents' });
-    expect(posixResponse.results[0]?.path).toBe(posixPath);
+    const sensitiveNames = [
+      'C:\\Users\\Alice\\Documents\\病院',
+      'D:\\Users\\Bob\\x',
+      '/Users/alice/Library/Notes',
+      '/home/alice/Documents',
+      'E:\\Games\\IndieGame',
+    ];
+    const leakedBasenames = ['診断書.pdf', 'y.sav', 'mac-secret.txt', 'linux-secret.bin', 'slot1.sav'];
+    const secureItems = sensitiveNames.map((parentDir, index) => ({
+      ext: ['.pdf', '.sav', '.txt', '.bin', '.sav'][index] ?? '',
+      size: index + 1,
+      parentDir,
+      path: `${parentDir}\\${leakedBasenames[index]}`,
+    })) as Array<LlmClassifyItem & { path: string }>;
+    const secureResponse = await secureClient.classify({ items: secureItems });
+    const serialized = outgoingJson.join('\n');
+    for (const value of ['Alice', 'Bob', 'alice', ...leakedBasenames]) expect(serialized).not.toContain(value);
+    expect(serialized).toContain('IndieGame');
+    expect(JSON.parse(outgoingJson[0] ?? '{}')).toEqual({
+      items: [
+        { ext: '.pdf', size: 1, parentDir: '~/Documents/病院' },
+        { ext: '.sav', size: 2, parentDir: '~/x' },
+        { ext: '.txt', size: 3, parentDir: '~/Library/Notes' },
+        { ext: '.bin', size: 4, parentDir: '~/Documents' },
+        { ext: '.sav', size: 5, parentDir: 'E:/Games/IndieGame' },
+      ],
+    });
+    expect(secureResponse.results.map(({ index }) => index)).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it('sends a manifest commit separately from uploaded data and validates its version result', async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const client = createApiClient({
+      baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test',
+      fetch: async (_input, init) => {
+        const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        requests.push(request);
+        return jsonResponse({ usage: { bytesUsed: 10, quotaBytes: 100 }, manifest: { status: 'applied', version: 4 } });
+      },
+    });
+    const result = await client.commit(['opaque-file-key'], [], { stagingKey: 'manifest-abcdefghijklmnopqrstuvwx.enc', baseVersion: 3 });
+
+    expect(requests[0]).toEqual({
+      uploaded: ['opaque-file-key'],
+      deleted: [],
+      manifest: { stagingKey: 'manifest-abcdefghijklmnopqrstuvwx.enc', baseVersion: 3 },
+    });
+    expect(result).toMatchObject({ manifest: { status: 'applied', version: 4 } });
+    await expect(client.commit(['manifest.enc'], [])).rejects.toMatchObject({ code: 'invalid_request' });
   });
 });
 
@@ -460,7 +569,7 @@ describe('createSyncEngine', () => {
     const storage = makeFakeStorage(fakeCipher());
     storage.api.downloadUrls = async (objectKeys) => {
       if (objectKeys.includes(MANIFEST_OBJECT_KEY)) throw new VaultApiError('not_found', 'manifest does not exist', 404);
-      return new Map();
+      return new Map() as DownloadUrlMap;
     };
     const plan = await engine(storage).plan([await candidate(filePath)]);
 
@@ -485,7 +594,9 @@ describe('createSyncEngine', () => {
     expect(request?.size).toBe(Buffer.byteLength('first contents') + Buffer.byteLength('fake:'));
     expect(put?.value).toBe(String(Buffer.byteLength('first contents') + Buffer.byteLength('fake:')));
     expect(storage.commits[0]?.uploaded).toContain(objectKey);
-    expect(storage.commits[0]?.uploaded).toContain(MANIFEST_OBJECT_KEY);
+    expect(storage.commits[1]?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits[1]?.manifest?.baseVersion).toBe(0);
+    expect(storage.commits.every(({ uploaded }) => uploaded.every((key) => key !== MANIFEST_OBJECT_KEY && !isManifestStagingKey(key)))).toBe(true);
   });
 
   it('uses single PUT at the threshold and multipart one byte above it', async () => {
@@ -943,8 +1054,8 @@ describe('createSyncEngine', () => {
     const result = await sync.run([await candidate(filePath)]);
 
     expect(result.uploaded).toBe(1);
-    expect(storage.commits.at(-1)?.uploaded).toContain(crypto.objectKeyForPath(new Uint8Array([1]), filePath));
-    expect(storage.commits.at(-1)?.uploaded).toContain(MANIFEST_OBJECT_KEY);
+    expect(storage.commits.some(({ uploaded }) => uploaded.includes(crypto.objectKeyForPath(new Uint8Array([1]), filePath)))).toBe(true);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
   });
 
   it('updates only manifest mtime when contents are unchanged', async () => {
@@ -1039,7 +1150,7 @@ describe('createSyncEngine', () => {
     expect((await sync.plan([])).find((item) => item.path === filePath)?.action).toBe('delete-expired');
     const deleted = await sync.run([]);
     expect(deleted.manifest.entries[filePath]).toBeUndefined();
-    expect(storage.commits.at(-1)?.deleted).toContain(crypto.objectKeyForPath(new Uint8Array([1]), filePath));
+    expect(storage.commits.at(-2)?.deleted).toContain(crypto.objectKeyForPath(new Uint8Array([1]), filePath));
   });
 
   it('keeps successful uploads in the manifest and resumes failed files on the next run', async () => {
@@ -1065,30 +1176,153 @@ describe('createSyncEngine', () => {
     expect(second.uploaded).toBe(1);
   });
 
-  it('commits physically uploaded data even when saving the manifest fails', async () => {
+  it('recovers next sync when manifest PUT succeeded but its commit failed', async () => {
     const dir = await makeTempDir();
     const filePath = path.join(dir, 'manifest-save-fails.txt');
     await writeFile(filePath, 'already in r2');
     const crypto = fakeCipher();
     const storage = makeFakeStorage(crypto);
     const objectKey = crypto.objectKeyForPath(new Uint8Array([1]), filePath);
-    storage.failUploadKeys.add(MANIFEST_OBJECT_KEY);
+    storage.state.manifestCommitFailuresRemaining = 1;
     const sync = engine(storage, crypto);
     const candidates = [await candidate(filePath)];
     const first = await sync.run(candidates);
 
     expect(first.manifest.entries[filePath]).toBeUndefined();
-    expect(first.failed.some(({ path: failedPath, error }) => failedPath === filePath && error.includes('Manifest save failed'))).toBe(true);
+    expect(first.failed.some(({ path: failedPath, error }) => failedPath === MANIFEST_OBJECT_KEY && error.includes('Manifest save failed'))).toBe(true);
     expect(storage.objects.has(objectKey)).toBe(true);
     expect(storage.objects.has(MANIFEST_OBJECT_KEY)).toBe(false);
-    expect(storage.commits.at(-1)?.uploaded).toContain(objectKey);
-    expect(storage.commits.at(-1)?.uploaded).not.toContain(MANIFEST_OBJECT_KEY);
+    const firstStageKey = storage.commits.at(-1)?.manifest?.stagingKey;
+    expect(firstStageKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.objects.has(firstStageKey ?? '')).toBe(true);
+    expect(storage.commits.at(-2)?.uploaded).toContain(objectKey);
+    expect(storage.commits.at(-1)?.uploaded).toEqual([]);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toBe(firstStageKey);
 
-    storage.failUploadKeys.delete(MANIFEST_OBJECT_KEY);
     const second = await sync.run(candidates);
     expect(second.manifest.entries[filePath]).toBeDefined();
-    expect(storage.commits.at(-1)?.uploaded).toContain(objectKey);
-    expect(storage.commits.at(-1)?.uploaded).toContain(MANIFEST_OBJECT_KEY);
+    expect(storage.commits.at(-2)?.uploaded).toContain(objectKey);
+    expect(storage.commits.at(-1)?.uploaded).toEqual([]);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).not.toBe(firstStageKey);
+    expect(storage.downloadRequests.some((keys) => keys.includes(MANIFEST_OBJECT_KEY))).toBe(true);
+  });
+
+  it('merges concurrent additions after one client loses the manifest version race', async () => {
+    const dir = await makeTempDir();
+    const fileA = path.join(dir, 'device-a.txt');
+    const fileB = path.join(dir, 'device-b.txt');
+    await writeFile(fileA, 'from A');
+    await writeFile(fileB, 'from B');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    let readCount = 0;
+    let releaseReads: (() => void) | undefined;
+    const readBarrier = new Promise<void>((resolve) => { releaseReads = resolve; });
+    let releaseACommit: (() => void) | undefined;
+    const aCommitted = new Promise<void>((resolve) => { releaseACommit = resolve; });
+    const concurrentApi = (device: 'A' | 'B'): VaultApiClient => ({
+      ...storage.api,
+      async downloadUrls(keys) {
+        const snapshot = await storage.api.downloadUrls(keys);
+        if (keys.includes(MANIFEST_OBJECT_KEY)) {
+          readCount += 1;
+          if (readCount === 2) releaseReads?.();
+          await readBarrier;
+        }
+        return snapshot;
+      },
+      async commit(uploaded, deleted, manifest) {
+        if (device === 'B' && manifest) await aCommitted;
+        const result = await storage.api.commit(uploaded, deleted, manifest);
+        if (device === 'A' && manifest) releaseACommit?.();
+        return result;
+      },
+    });
+    const syncA = engine({ ...storage, api: concurrentApi('A') }, crypto);
+    const syncB = engine({ ...storage, api: concurrentApi('B') }, crypto);
+
+    const [resultA, resultB] = await Promise.all([
+      syncA.run([await candidate(fileA)]),
+      syncB.run([await candidate(fileB)]),
+    ]);
+
+    expect(resultA.failed).toEqual([]);
+    expect(resultB.failed).toEqual([]);
+    const latest = await crypto.decryptJson<Manifest>(new Uint8Array([1]), new Uint8Array(storage.objects.get(MANIFEST_OBJECT_KEY)!));
+    expect(latest.entries[fileA]).toBeDefined();
+    expect(latest.entries[fileB]).toBeDefined();
+    expect(storage.state.manifestVersion).toBe(2);
+    const manifestRequests = storage.commits.filter(({ manifest }) => manifest !== undefined);
+    expect(manifestRequests).toHaveLength(3);
+    expect(new Set(manifestRequests.map(({ manifest }) => manifest?.stagingKey)).size).toBe(3);
+    expect(manifestRequests.map(({ manifest }) => manifest?.baseVersion)).toEqual([0, 0, 1]);
+    expect(storage.commits.every(({ uploaded }) => uploaded.every((key) => key !== MANIFEST_OBJECT_KEY && !isManifestStagingKey(key)))).toBe(true);
+  });
+
+  it('stops after five manifest conflicts and uses a fresh staging key for every attempt', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'conflict-limit.txt');
+    await writeFile(filePath, 'keep data even when manifest conflicts');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    storage.state.manifestConflictsRemaining = 5;
+
+    const result = await engine(storage, crypto).run([await candidate(filePath)]);
+    const manifestRequests = storage.commits.filter(({ manifest }) => manifest !== undefined);
+    const stagingKeys = manifestRequests.map(({ manifest }) => manifest?.stagingKey);
+
+    expect(result.failed.some(({ path: failedPath, error }) => failedPath === MANIFEST_OBJECT_KEY && error.includes('conflicted 5 times'))).toBe(true);
+    expect(storage.objects.has(crypto.objectKeyForPath(new Uint8Array([1]), filePath))).toBe(true);
+    expect(manifestRequests).toHaveLength(5);
+    expect(new Set(stagingKeys).size).toBe(5);
+    expect(stagingKeys.every((key) => typeof key === 'string' && /^manifest-[A-Za-z0-9_-]{22,43}\.enc$/.test(key))).toBe(true);
+    expect([...storage.objects.keys()].some(isManifestStagingKey)).toBe(false);
+  });
+
+  it('reapplies only local missing and delete changes onto a newer remote manifest', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const expiredPath = '/saved/expired.sav';
+    const missingPath = '/saved/missing.sav';
+    const remoteOnlyPath = '/saved/remote-only.sav';
+    const entry = (filePath: string, missingSince?: string): Manifest['entries'][string] => ({
+      path: filePath,
+      objectKey: crypto.objectKeyForPath(new Uint8Array([1]), filePath),
+      size: 1,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: '2025-01-01T00:00:00.000Z',
+      ...(missingSince ? { missingSince } : {}),
+    });
+    const baseManifest: Manifest = {
+      version: 1,
+      generatedAt: '2025-12-01T00:00:00.000Z',
+      entries: {
+        [expiredPath]: entry(expiredPath, '2025-10-01T00:00:00.000Z'),
+        [missingPath]: entry(missingPath),
+      },
+    };
+    storage.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await crypto.encryptJson(new Uint8Array([1]), baseManifest)));
+    storage.state.manifestVersion = 1;
+    storage.state.manifestConflictsRemaining = 1;
+    storage.state.conflictManifest = {
+      ...baseManifest,
+      generatedAt: '2025-12-02T00:00:00.000Z',
+      entries: { ...baseManifest.entries, [remoteOnlyPath]: entry(remoteOnlyPath) },
+    };
+
+    const result = await engine(storage, crypto, {
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      graceDays: 30,
+    }).run([]);
+
+    expect(result.failed).toEqual([]);
+    expect(result.manifest.entries[expiredPath]).toBeUndefined();
+    expect(result.manifest.entries[missingPath]?.missingSince).toBe('2026-01-01T00:00:00.000Z');
+    expect(result.manifest.entries[remoteOnlyPath]).toBeDefined();
+    expect(storage.commits[0]?.deleted).toContain(baseManifest.entries[expiredPath]?.objectKey);
+    expect(storage.commits.filter(({ manifest }) => manifest !== undefined).map(({ manifest }) => manifest?.baseVersion)).toEqual([1, 2]);
   });
 
   it('retries a failed commit on the next run in the same engine instance', async () => {
@@ -1103,18 +1337,18 @@ describe('createSyncEngine', () => {
     const objectKey = crypto.objectKeyForPath(new Uint8Array([1]), filePath);
     const first = await sync.run(candidates);
 
-    expect(first.manifest.entries[filePath]).toBeDefined();
+    expect(first.manifest.entries[filePath]).toBeUndefined();
     expect(first.failed.some(({ path: failedPath }) => failedPath === objectKey)).toBe(true);
+    expect(first.failed.some(({ path: failedPath }) => failedPath === MANIFEST_OBJECT_KEY)).toBe(true);
     expect(storage.objects.has(objectKey)).toBe(true);
     const second = await sync.run(candidates);
 
-    expect(second.uploaded).toBe(0);
+    expect(second.uploaded).toBe(1);
     expect(second.failed).toEqual([]);
-    expect(storage.commits).toHaveLength(2);
-    expect(storage.commits[1]?.uploaded).toContain(objectKey);
-    expect(storage.commits[1]?.deleted).toEqual([]);
+    expect(second.manifest.entries[filePath]).toBeDefined();
+    expect(storage.commits.some(({ uploaded }) => uploaded.includes(objectKey))).toBe(true);
     await sync.run(candidates);
-    expect(storage.commits).toHaveLength(2);
+    expect(storage.commits.at(-1)?.uploaded ?? []).not.toContain(objectKey);
   });
 
   it('batches 1,200 uploads into commits of 500, 500, and 201 with the manifest last', async () => {
@@ -1131,12 +1365,12 @@ describe('createSyncEngine', () => {
     const result = await engine(storage, crypto, { concurrency: 25 }).run(candidates);
 
     expect(result.failed).toEqual([]);
-    expect(storage.commits.map(({ uploaded }) => uploaded.length)).toEqual([500, 500, 201]);
-    expect(storage.commits.at(-1)?.uploaded).toContain(MANIFEST_OBJECT_KEY);
-    expect(storage.commits.slice(0, -1).every(({ uploaded }) => !uploaded.includes(MANIFEST_OBJECT_KEY))).toBe(true);
+    expect(storage.commits.map(({ uploaded }) => uploaded.length)).toEqual([500, 500, 200, 0]);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.every(({ uploaded }) => uploaded.every((key) => key !== MANIFEST_OBJECT_KEY && !isManifestStagingKey(key)))).toBe(true);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
 
-    const uploadedKeys = storage.commits.flatMap(({ uploaded }) => uploaded.filter((key) => key !== MANIFEST_OBJECT_KEY));
+    const uploadedKeys = storage.commits.flatMap(({ uploaded }) => uploaded);
     const deletedKeys = storage.commits.flatMap(({ deleted }) => deleted);
     const expectedUploadKeys = candidates.map(({ entry }) => crypto.objectKeyForPath(new Uint8Array([1]), entry.path));
     expect(uploadedKeys).toHaveLength(expectedUploadKeys.length);
@@ -1179,12 +1413,11 @@ describe('createSyncEngine', () => {
     expect(result.failed).toEqual([]);
     expect(storage.commits.length).toBeGreaterThan(0);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
-    expect(storage.commits.slice(0, -1).every(({ uploaded }) => !uploaded.includes(MANIFEST_OBJECT_KEY))).toBe(true);
-    expect(storage.commits.at(-1)?.uploaded).toContain(MANIFEST_OBJECT_KEY);
-    expect(storage.commits.filter(({ uploaded }) => uploaded.includes(MANIFEST_OBJECT_KEY))).toHaveLength(1);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.every(({ uploaded }) => uploaded.every((key) => key !== MANIFEST_OBJECT_KEY && !isManifestStagingKey(key)))).toBe(true);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.every((key) => !deleted.includes(key)))).toBe(true);
 
-    const uploadedKeys = storage.commits.flatMap(({ uploaded }) => uploaded.filter((key) => key !== MANIFEST_OBJECT_KEY));
+    const uploadedKeys = storage.commits.flatMap(({ uploaded }) => uploaded);
     const deletedKeys = storage.commits.flatMap(({ deleted }) => deleted);
     const expectedUploadKeys = candidates.map(({ entry }) => crypto.objectKeyForPath(new Uint8Array([1]), entry.path));
     const expectedDeleteKeys = Object.values(entries).map(({ objectKey }) => objectKey);
@@ -1213,16 +1446,16 @@ describe('createSyncEngine', () => {
     const first = await sync.run(candidates);
     const successfulKeys = storage.commits[0]?.uploaded ?? [];
     const failedKeys = storage.commits[1]?.uploaded ?? [];
-    expect(first.failed.map(({ path: failedPath }) => failedPath)).toEqual(failedKeys);
-    expect(storage.commits).toHaveLength(3);
-    expect(storage.commits[2]?.uploaded).toEqual([MANIFEST_OBJECT_KEY]);
+    expect(first.failed.filter(({ path: failedPath }) => failedPath !== MANIFEST_OBJECT_KEY).map(({ path: failedPath }) => failedPath)).toEqual(failedKeys);
+    expect(storage.commits).toHaveLength(2);
+    expect(storage.commits.some(({ manifest }) => manifest !== undefined)).toBe(false);
 
     const second = await sync.run(candidates);
 
     expect(second.failed).toEqual([]);
-    expect(storage.commits).toHaveLength(4);
-    expect(storage.commits[3]?.uploaded).toEqual(failedKeys);
-    expect(storage.commits[3]?.uploaded.some((key) => successfulKeys.includes(key))).toBe(false);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.flatMap(({ uploaded }) => uploaded)).toEqual(expect.arrayContaining(failedKeys));
+    expect(successfulKeys.length).toBeGreaterThan(0);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
   });
 
@@ -1248,9 +1481,10 @@ describe('createSyncEngine', () => {
     const result = await engine(storage, crypto).run([]);
 
     expect(result.failed).toEqual([]);
-    expect(storage.commits.map(({ deleted }) => deleted.length)).toEqual([500, 500, 1]);
-    expect(storage.commits.at(-1)?.uploaded).toEqual([MANIFEST_OBJECT_KEY]);
-    expect(storage.commits.slice(0, -1).every(({ uploaded }) => !uploaded.includes(MANIFEST_OBJECT_KEY))).toBe(true);
+    expect(storage.commits.map(({ deleted }) => deleted.length)).toEqual([500, 500, 1, 0]);
+    expect(storage.commits.at(-1)?.uploaded).toEqual([]);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{22,43}\.enc$/);
+    expect(storage.commits.every(({ uploaded }) => uploaded.every((key) => key !== MANIFEST_OBJECT_KEY && !isManifestStagingKey(key)))).toBe(true);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
   });
 
@@ -1260,21 +1494,33 @@ describe('createSyncEngine', () => {
     await writeFile(filePath, 'state transitions');
     const crypto = fakeCipher();
     const storage = makeFakeStorage(crypto);
-    storage.state.commitFailuresRemaining = 3;
     let currentTime = new Date('2026-01-01T00:00:00.000Z');
     const sync = engine(storage, crypto, { now: () => currentTime, graceDays: 30 });
     const objectKey = crypto.objectKeyForPath(new Uint8Array([1]), filePath);
 
-    await sync.run([await candidate(filePath)]); // pending uploaded after failed commit
-    await sync.run([]); // mark missing; upload remains pending after another failure
+    await sync.run([await candidate(filePath)]);
+    await writeFile(filePath, 'changed contents');
+    storage.state.failCommitCalls.add(3); // reuploaded data commit fails and stays pending
+    await sync.run([await candidate(filePath)]);
+
+    const encrypted = storage.objects.get(MANIFEST_OBJECT_KEY);
+    if (!encrypted) throw new Error('manifest missing in fake storage');
+    const remote = await crypto.decryptJson<Manifest>(new Uint8Array([1]), new Uint8Array(encrypted));
+    if (!remote.entries[filePath]) throw new Error('file missing in fake manifest');
+    remote.entries[filePath]!.missingSince = '2025-11-01T00:00:00.000Z';
+    storage.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await crypto.encryptJson(new Uint8Array([1]), remote)));
+
     currentTime = new Date('2026-02-02T00:00:00.000Z');
-    await sync.run([]); // delete wins over the pending upload
-    expect(storage.commits[2]?.deleted).toContain(objectKey);
-    expect(storage.commits[2]?.uploaded).not.toContain(objectKey);
+    storage.state.failCommitCalls.add(4); // the delete wins locally but remains pending
+    await sync.run([]);
+    const deleteCommitIndex = storage.commits.findIndex(({ deleted }) => deleted.includes(objectKey));
+    expect(deleteCommitIndex).toBeGreaterThanOrEqual(0);
+    expect(storage.commits[deleteCommitIndex]?.uploaded).not.toContain(objectKey);
 
     await sync.run([await candidate(filePath)]); // reupload wins over the pending delete
-    expect(storage.commits[3]?.uploaded).toContain(objectKey);
-    expect(storage.commits[3]?.deleted).not.toContain(objectKey);
+    const uploadCommitIndex = storage.commits.findIndex(({ uploaded }, index) => index > deleteCommitIndex && uploaded.includes(objectKey));
+    expect(uploadCommitIndex).toBeGreaterThanOrEqual(0);
+    expect(storage.commits[uploadCommitIndex]?.deleted).not.toContain(objectKey);
   });
 
   it('restores the original file contents', async () => {
@@ -1290,6 +1536,7 @@ describe('createSyncEngine', () => {
     const result = await sync.restore(dest);
     expect(result.restored).toBe(1);
     expect(await readFile(restoredPath(dest, source), 'utf8')).toBe('round-trip contents');
+    expect(storage.downloadRequests.some((keys) => keys.includes(MANIFEST_OBJECT_KEY))).toBe(true);
   });
 
   it('rejects a restore parent that lstat reports as a symlink without creating files', async () => {

@@ -1,5 +1,5 @@
 // 担当C: 同期エンジン + APIクライアント。このファイルとサブディレクトリ sync/ 配下だけ編集してよい。
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, rename, rm, lstat, open, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -25,10 +25,11 @@ import type {
   DownloadUrlsRequest,
   DownloadUrlsResponse,
   FileEntry,
+  LlmClassifyItem,
   LlmClassifyRequest,
   LlmClassifyResponse,
+  LlmClassifyResult,
   LlmClient,
-  LlmClassifyItem,
   Manifest,
   ManifestEntry,
   MasterKey,
@@ -48,6 +49,13 @@ import type {
 const API_URL_CHUNK_SIZE = 500;
 const LLM_CHUNK_SIZE = 100;
 const MAX_RETRIES = 3;
+const MAX_MANIFEST_CONFLICT_ATTEMPTS = 5;
+
+export type DownloadUrlMap = Map<string, string> & { manifestVersion: number };
+export type ManifestCommitRequest = NonNullable<CommitRequest['manifest']>;
+interface DownloadApiResponse extends DownloadUrlsResponse {
+  manifestVersion: number;
+}
 
 /** APIエラーを契約コードとHTTPステータス付きで表す。 */
 export class VaultApiError extends Error {
@@ -62,11 +70,11 @@ export class VaultApiError extends Error {
   }
 }
 
-/** サーバーAPI(D/E)のクライアント。LlmClient も実装する（A に注入するため） */
+/** サーバーAPI(D/E)のクライアント。 */
 export interface VaultApiClient extends LlmClient {
   uploadUrls(objects: Array<{ objectKey: string; size: number }>): Promise<Map<string, string>>;
-  downloadUrls(objectKeys: string[]): Promise<Map<string, string>>;
-  commit(uploaded: string[], deleted: string[]): Promise<void>;
+  downloadUrls(objectKeys: string[]): Promise<DownloadUrlMap>;
+  commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest): Promise<CommitResponse>;
   multipartCreate(objectKey: string, size: number): Promise<MultipartCreateResponse>;
   multipartPartUrls(objectKey: string, uploadId: string, partNumbers: number[]): Promise<Map<number, string>>;
   multipartComplete(objectKey: string, uploadId: string, parts: MultipartCompleteRequest['parts']): Promise<MultipartCompleteResponse>;
@@ -119,6 +127,16 @@ function assertApiResponse<T>(value: unknown, label: string): T {
 
 function validObjectKey(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}(?:\.enc)?$/.test(value);
+}
+
+function isManifestStagingKey(value: string): boolean {
+  return /^manifest-[A-Za-z0-9_-]{22,43}\.enc$/.test(value);
+}
+
+function isSafeExtension(value: unknown): value is string {
+  return typeof value === 'string'
+    && value === value.toLowerCase()
+    && (value === '' || /^\.[\p{L}\p{N}_+-]{1,32}$/u.test(value));
 }
 
 function validUploadId(value: unknown): value is string {
@@ -190,41 +208,32 @@ function validateUrlResponse(value: unknown, label: string): Array<{ objectKey: 
   return result;
 }
 
-function pathFlavor(value: string): typeof path.win32 | typeof path.posix {
-  return /^[A-Za-z]:[\\/]/.test(value) || value.includes('\\') ? path.win32 : path.posix;
-}
+function sanitizeParentDir(value: string, homeDir: string): string {
+  const normalized = path.posix.normalize(value.replace(/\\/g, '/')).replace(/\/$/, '');
+  const home = path.posix.normalize(homeDir.replace(/\\/g, '/')).replace(/\/$/, '');
+  const lowerValue = normalized.toLowerCase();
+  const lowerHome = home.toLowerCase();
+  if (lowerHome && lowerValue === lowerHome) return '~';
+  if (lowerHome && lowerValue.startsWith(`${lowerHome}/`)) return `~/${normalized.slice(home.length + 1)}`;
 
-function toHomeRelative(value: string, homeDir: string): string {
-  const flavor = pathFlavor(homeDir);
-  if (pathFlavor(value) !== flavor) return value;
-  const absoluteHome = flavor.resolve(homeDir);
-  const absoluteValue = flavor.resolve(value);
-  const relative = flavor.relative(absoluteHome, absoluteValue);
-  if (relative === '' || (relative !== '..' && !relative.startsWith(`..${flavor.sep}`) && !flavor.isAbsolute(relative))) {
-    if (relative === '') return '~';
-    return `~${flavor.sep}${relative}`;
+  const segments = normalized.split('/');
+  const userRoot = segments.findIndex((segment, index) =>
+    (segment.toLowerCase() === 'users' || segment.toLowerCase() === 'home')
+    && index + 1 < segments.length && (segments[index + 1] ?? '').length > 0);
+  if (userRoot >= 0) {
+    const suffix = segments.slice(userRoot + 2).join('/');
+    return suffix ? `~/${suffix}` : '~';
   }
-  return value;
-}
-
-function fromHomeRelative(value: string, homeDir: string): string {
-  if (value !== '~' && !value.startsWith('~/') && !value.startsWith('~\\')) return value;
-  const flavor = pathFlavor(homeDir);
-  const suffix = value === '~' ? '' : value.slice(2).replace(/[\\/]/g, flavor.sep);
-  return suffix ? flavor.resolve(homeDir, suffix) : flavor.resolve(homeDir);
-}
-
-function homeDirPath(value: string, homeDir: string): string {
-  return toHomeRelative(value, homeDir);
+  return normalized || '.';
 }
 
 function validateLlmResponse(value: unknown): LlmClassifyResponse {
   if (!isRecord(value) || !Array.isArray(value.results)) {
     throw new VaultApiError('internal', 'Malformed classify response');
   }
-  const results = value.results.map((result): LlmClassifyResponse['results'][number] => {
+  const results = value.results.map((result): LlmClassifyResult => {
     if (!isRecord(result)
-      || typeof result.path !== 'string'
+      || !Number.isSafeInteger(result.index)
       || (result.verdict !== 'keep' && result.verdict !== 'skip')
       || typeof result.confidence !== 'number'
       || !Number.isFinite(result.confidence)
@@ -232,7 +241,7 @@ function validateLlmResponse(value: unknown): LlmClassifyResponse {
       || result.confidence > 1) {
       throw new VaultApiError('internal', 'Malformed classify response');
     }
-    return { path: result.path, verdict: result.verdict, confidence: result.confidence };
+    return { index: result.index as number, verdict: result.verdict, confidence: result.confidence };
   });
   return { results };
 }
@@ -310,7 +319,9 @@ export function createApiClient(opts: {
     }
     const merged = new Map<string, string>();
     for (let start = 0; start < objects.length; start += API_URL_CHUNK_SIZE) {
-      const request: UploadUrlsRequest = { objects: objects.slice(start, start + API_URL_CHUNK_SIZE) };
+      const request: UploadUrlsRequest = {
+        objects: objects.slice(start, start + API_URL_CHUNK_SIZE).map(({ objectKey, size }) => ({ objectKey, size })),
+      };
       const raw = await requestJson('/v1/storage/upload-urls', request);
       const response = assertApiResponse<UploadUrlsResponse>(raw, 'upload-urls');
       for (const result of validateUrlResponse(response, 'upload-urls')) merged.set(result.objectKey, result.url);
@@ -318,35 +329,60 @@ export function createApiClient(opts: {
     return merged;
   }
 
-  async function downloadUrls(objectKeys: string[]): Promise<Map<string, string>> {
+  async function downloadUrls(objectKeys: string[]): Promise<DownloadUrlMap> {
     if (!Array.isArray(objectKeys) || objectKeys.some((objectKey) => typeof objectKey !== 'string' || objectKey.length === 0)) {
       throw new VaultApiError('invalid_request', 'Invalid download URL request');
     }
     const merged = new Map<string, string>();
+    let manifestVersion = 0;
     for (let start = 0; start < objectKeys.length; start += API_URL_CHUNK_SIZE) {
       const request: DownloadUrlsRequest = { objectKeys: objectKeys.slice(start, start + API_URL_CHUNK_SIZE) };
       const raw = await requestJson('/v1/storage/download-urls', request);
-      const response = assertApiResponse<DownloadUrlsResponse>(raw, 'download-urls');
+      const response = assertApiResponse<DownloadApiResponse>(raw, 'download-urls');
+      if (!Number.isSafeInteger(response.manifestVersion) || response.manifestVersion < 0) {
+        throw new VaultApiError('internal', 'Malformed download-urls response');
+      }
+      manifestVersion = response.manifestVersion;
       for (const result of validateUrlResponse(response, 'download-urls')) merged.set(result.objectKey, result.url);
     }
-    return merged;
+    const result = merged as DownloadUrlMap;
+    result.manifestVersion = manifestVersion;
+    return result;
   }
 
-  async function commit(uploaded: string[], deleted: string[]): Promise<void> {
+  async function commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest): Promise<CommitResponse> {
     if (!Array.isArray(uploaded)
       || !Array.isArray(deleted)
-      || uploaded.some((objectKey) => typeof objectKey !== 'string' || objectKey.length === 0)
-      || deleted.some((objectKey) => typeof objectKey !== 'string' || objectKey.length === 0)) {
+      || uploaded.length > API_URL_CHUNK_SIZE
+      || deleted.length > API_URL_CHUNK_SIZE
+      || uploaded.some((objectKey) => !validObjectKey(objectKey) || objectKey === MANIFEST_OBJECT_KEY || isManifestStagingKey(objectKey))
+      || deleted.some((objectKey) => !validObjectKey(objectKey) || objectKey === MANIFEST_OBJECT_KEY || isManifestStagingKey(objectKey))
+      || (manifest !== undefined && (!isRecord(manifest)
+        || typeof manifest.stagingKey !== 'string'
+        || !isManifestStagingKey(manifest.stagingKey)
+        || !Number.isSafeInteger(manifest.baseVersion)
+        || manifest.baseVersion < 0))) {
       throw new VaultApiError('invalid_request', 'Invalid commit request');
     }
-    const request: CommitRequest = { uploaded, deleted };
+    const request: CommitRequest = manifest === undefined ? { uploaded, deleted } : { uploaded, deleted, manifest };
     const raw = await requestJson('/v1/storage/commit', request);
     const response = assertApiResponse<CommitResponse>(raw, 'commit');
     if (!isRecord(response.usage)
       || typeof response.usage.bytesUsed !== 'number'
-      || typeof response.usage.quotaBytes !== 'number') {
+      || !Number.isFinite(response.usage.bytesUsed)
+      || response.usage.bytesUsed < 0
+      || typeof response.usage.quotaBytes !== 'number'
+      || !Number.isFinite(response.usage.quotaBytes)
+      || response.usage.quotaBytes < 0) {
       throw new VaultApiError('internal', 'Malformed commit response');
     }
+    if (manifest !== undefined && (!isRecord(response.manifest)
+      || (response.manifest.status !== 'applied' && response.manifest.status !== 'conflict')
+      || !Number.isSafeInteger(response.manifest.version)
+      || response.manifest.version < 0)) {
+      throw new VaultApiError('internal', 'Malformed commit response');
+    }
+    return response;
   }
 
   async function multipartCreate(objectKey: string, size: number): Promise<MultipartCreateResponse> {
@@ -420,29 +456,28 @@ export function createApiClient(opts: {
 
   async function classify(req: LlmClassifyRequest): Promise<LlmClassifyResponse> {
     if (!isRecord(req) || !Array.isArray(req.items) || req.items.some((item) => !isRecord(item)
-      || typeof item.path !== 'string'
-      || typeof item.ext !== 'string'
+      || !isSafeExtension(item.ext)
       || typeof item.size !== 'number'
-      || !Number.isFinite(item.size)
+      || !Number.isSafeInteger(item.size)
       || item.size < 0
-      || typeof item.parentDir !== 'string')) {
+      || typeof item.parentDir !== 'string'
+      || item.parentDir.length > 2048
+      || /[\u0000-\u001f\u007f]/u.test(item.parentDir))) {
       throw new VaultApiError('invalid_request', 'Invalid classify request');
     }
     const results: LlmClassifyResponse['results'] = [];
     for (let start = 0; start < req.items.length; start += LLM_CHUNK_SIZE) {
       const sourceChunk = req.items.slice(start, start + LLM_CHUNK_SIZE);
       const items: LlmClassifyItem[] = sourceChunk.map((item) => ({
-        path: homeDirPath(item.path, opts.homeDir),
         ext: item.ext,
         size: item.size,
-        parentDir: homeDirPath(item.parentDir, opts.homeDir),
+        parentDir: sanitizeParentDir(item.parentDir, opts.homeDir),
       }));
       const raw = await requestJson('/v1/llm/classify', { items });
       const response = validateLlmResponse(raw);
-      results.push(...response.results.map((result) => ({
-        ...result,
-        path: fromHomeRelative(result.path, opts.homeDir),
-      })));
+      results.push(...response.results
+        .filter((result) => result.index >= 0 && result.index < sourceChunk.length)
+        .map((result) => ({ ...result, index: result.index + start })));
     }
     return { results };
   }
@@ -476,6 +511,9 @@ type FileSnapshot = { size: number; mtimeMs: number; ctimeMs: number; ino: numbe
 type HashedFile = { sha256: string; size: number; mtimeMs: number; cipherSize: number; snapshot: FileSnapshot };
 type InternalPlan = { items: SyncPlanItem[]; hashes: Map<string, HashedFile>; hashErrors: Map<string, string> };
 type SyncFailure = { path: string; error: string };
+type LoadedManifest = { manifest: Manifest; version: number };
+type ManifestChanges = { manifest: Manifest; baseVersion: number; changedPaths: Set<string> };
+type ManifestCommitOutcome = { manifest: Manifest; applied: boolean };
 
 function emptyManifest(now: Date): Manifest {
   return { version: 1, generatedAt: now.toISOString(), entries: {} };
@@ -701,39 +739,22 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     for (const objectKey of keys) pendingCommits.set(objectKey, 'deleted');
   }
 
-  async function flushPendingCommits(failures: SyncFailure[]): Promise<void> {
-    if (pendingCommits.size === 0) return;
+  async function flushPendingCommits(
+    failures: SyncFailure[],
+    manifestChanges?: ManifestChanges,
+  ): Promise<ManifestCommitOutcome | undefined> {
     const snapshot = [...pendingCommits.entries()];
     const snapshotStates = new Map(snapshot);
-    const nonManifestUploads = snapshot
-      .filter(([objectKey, state]) => state === 'uploaded' && objectKey !== MANIFEST_OBJECT_KEY)
-      .map(([objectKey]) => objectKey);
-    const hasManifest = pendingCommits.get(MANIFEST_OBJECT_KEY) === 'uploaded';
+    const uploadedKeys = snapshot.filter(([, state]) => state === 'uploaded').map(([objectKey]) => objectKey);
     const deletedKeys = snapshot.filter(([, state]) => state === 'deleted').map(([objectKey]) => objectKey);
-    const uploadBatches = chunk(nonManifestUploads, API_URL_CHUNK_SIZE);
-    if (hasManifest) {
-      const lastUploadBatch = uploadBatches.at(-1);
-      if (lastUploadBatch && lastUploadBatch.length < API_URL_CHUNK_SIZE) lastUploadBatch.push(MANIFEST_OBJECT_KEY);
-      else uploadBatches.push([MANIFEST_OBJECT_KEY]);
-    }
+    const uploadBatches = chunk(uploadedKeys, API_URL_CHUNK_SIZE);
     const deleteBatches = chunk(deletedKeys, API_URL_CHUNK_SIZE);
     const batches: Array<{ uploaded: string[]; deleted: string[] }> = [];
-
-    if (hasManifest) {
-      const ordinaryUploadBatches = uploadBatches.slice(0, -1);
-      for (let index = 0; index < ordinaryUploadBatches.length; index += 1) {
-        batches.push({ uploaded: ordinaryUploadBatches[index] ?? [], deleted: deleteBatches[index] ?? [] });
-      }
-      const remainingDeletes = deleteBatches.slice(ordinaryUploadBatches.length);
-      for (const batch of remainingDeletes.slice(0, -1)) batches.push({ uploaded: [], deleted: batch });
-      batches.push({ uploaded: uploadBatches.at(-1) ?? [], deleted: remainingDeletes.at(-1) ?? [] });
-    } else {
-      const batchCount = Math.max(uploadBatches.length, deleteBatches.length);
-      for (let index = 0; index < batchCount; index += 1) {
-        batches.push({ uploaded: uploadBatches[index] ?? [], deleted: deleteBatches[index] ?? [] });
-      }
+    let dataCommitFailed = false;
+    const batchCount = Math.max(uploadBatches.length, deleteBatches.length);
+    for (let index = 0; index < batchCount; index += 1) {
+      batches.push({ uploaded: uploadBatches[index] ?? [], deleted: deleteBatches[index] ?? [] });
     }
-
     for (const batch of batches) {
       try {
         await opts.api.commit(batch.uploaded, batch.deleted);
@@ -742,24 +763,44 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           if (state && pendingCommits.get(objectKey) === state) pendingCommits.delete(objectKey);
         }
       } catch (error) {
+        dataCommitFailed = true;
         const message = `Commit failed: ${errorText(error)}`;
         for (const objectKey of [...batch.uploaded, ...batch.deleted]) failures.push({ path: objectKey, error: message });
       }
     }
+
+    if (!manifestChanges) return undefined;
+    if (dataCommitFailed) {
+      failures.push({ path: MANIFEST_OBJECT_KEY, error: 'Manifest update deferred because a data commit failed' });
+      return { manifest: manifestChanges.manifest, applied: false };
+    }
+    let committedManifest = manifestChanges.manifest;
+    try {
+      const stagingKey = await stageManifest(manifestChanges.manifest);
+      const result = await opts.api.commit([], [], { stagingKey, baseVersion: manifestChanges.baseVersion });
+      if (!result || !result.manifest) throw new Error('Manifest commit result is missing');
+      if (result.manifest.status === 'applied') return { manifest: committedManifest, applied: true };
+      committedManifest = await retryManifestMerge(manifestChanges, 1);
+      return { manifest: committedManifest, applied: true };
+    } catch (error) {
+      failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
+      return { manifest: committedManifest, applied: false };
+    }
   }
 
-  async function readManifest(): Promise<Manifest> {
-    let urls: Map<string, string>;
+  async function readManifest(): Promise<LoadedManifest> {
+    let download: DownloadUrlMap;
     try {
-      urls = await opts.api.downloadUrls([MANIFEST_OBJECT_KEY]);
+      download = await opts.api.downloadUrls([MANIFEST_OBJECT_KEY]);
     } catch (error) {
-      if (error instanceof VaultApiError && error.code === 'not_found') return emptyManifest(now());
+      if (error instanceof VaultApiError && error.code === 'not_found') return { manifest: emptyManifest(now()), version: 0 };
       throw error;
     }
-    const url = urls.get(MANIFEST_OBJECT_KEY);
-    if (!url) return emptyManifest(now());
+    const manifestVersion = download.manifestVersion;
+    const url = download.get(MANIFEST_OBJECT_KEY);
+    if (!url) return { manifest: emptyManifest(now()), version: manifestVersion };
     const response = await fetchImpl(url, { method: 'GET' });
-    if (response.status === 404) return emptyManifest(now());
+    if (response.status === 404) return { manifest: emptyManifest(now()), version: manifestVersion };
     if (!response.ok) throw new Error(`Manifest download failed with HTTP ${response.status}`);
     const encrypted = new Uint8Array(await response.arrayBuffer());
     const decrypted = await opts.crypto.decryptJson<unknown>(opts.key, encrypted);
@@ -769,14 +810,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         throw new Error(`Remote manifest object key for ${filePath} is invalid`);
       }
     }
-    return manifest;
+    return { manifest, version: manifestVersion };
   }
 
-  async function writeManifest(manifest: Manifest): Promise<void> {
+  async function stageManifest(manifest: Manifest): Promise<string> {
     manifest.generatedAt = now().toISOString();
     const encrypted = await opts.crypto.encryptJson(opts.key, manifest);
-    const urls = await opts.api.uploadUrls([{ objectKey: MANIFEST_OBJECT_KEY, size: encrypted.byteLength }]);
-    const url = urls.get(MANIFEST_OBJECT_KEY);
+    const stagingKey = `manifest-${randomBytes(18).toString('base64url')}.enc`;
+    const urls = await opts.api.uploadUrls([{ objectKey: stagingKey, size: encrypted.byteLength }]);
+    const url = urls.get(stagingKey);
     if (!url) throw new Error('Manifest upload URL is missing');
     const response = await fetchImpl(url, {
       method: 'PUT',
@@ -787,6 +829,25 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       body: Buffer.from(encrypted) as unknown as BodyInit,
     });
     if (!response.ok) throw new Error(`Manifest upload failed with HTTP ${response.status}`);
+    return stagingKey;
+  }
+
+  async function retryManifestMerge(changes: ManifestChanges, attemptsMade: number): Promise<Manifest> {
+    for (let attempt = attemptsMade + 1; attempt <= MAX_MANIFEST_CONFLICT_ATTEMPTS; attempt += 1) {
+      const latest = await readManifest();
+      const merged = cloneManifest(latest.manifest);
+      for (const filePath of changes.changedPaths) {
+        const localEntry = changes.manifest.entries[filePath];
+        if (localEntry === undefined) delete merged.entries[filePath];
+        else merged.entries[filePath] = { ...localEntry };
+      }
+      merged.generatedAt = now().toISOString();
+      const stagingKey = await stageManifest(merged);
+      const result = await opts.api.commit([], [], { stagingKey, baseVersion: latest.version });
+      if (!result || !result.manifest) throw new Error('Manifest commit result is missing');
+      if (result.manifest.status === 'applied') return merged;
+    }
+    throw new Error(`Manifest update conflicted ${MAX_MANIFEST_CONFLICT_ATTEMPTS} times`);
   }
 
   async function uploadMultipartFile(
@@ -1038,8 +1099,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   }
 
   async function plan(candidates: Candidate[]): Promise<SyncPlanItem[]> {
-    const manifest = await readManifest();
-    return (await calculatePlan(candidates, manifest)).items;
+    const loaded = await readManifest();
+    return (await calculatePlan(candidates, loaded.manifest)).items;
   }
 
   async function run(
@@ -1047,7 +1108,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     onProgress?: (done: number, total: number, path: string) => void,
   ): Promise<{ manifest: Manifest; uploaded: number; failed: SyncFailure[] }> {
     const failures: SyncFailure[] = [];
-    let manifest = await readManifest();
+    const loaded = await readManifest();
+    const baseManifest = loaded.manifest;
+    let manifest = baseManifest;
     const internal = await calculatePlan(candidates, manifest);
     const total = internal.items.length;
     let done = 0;
@@ -1059,49 +1122,39 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const targets = targetCandidates(candidates);
     const stagedBase = cloneManifest(manifest);
     const removedObjectKeys: string[] = [];
+    const changedPaths = new Set<string>();
+    const changedUploadPaths = new Set<string>();
 
     for (const item of internal.items) {
       if (item.action === 'mark-missing') {
         const entry = stagedBase.entries[item.path];
-        if (entry && !entry.missingSince) entry.missingSince = now().toISOString();
+        if (entry && !entry.missingSince) {
+          entry.missingSince = now().toISOString();
+          changedPaths.add(item.path);
+        }
       } else if (item.action === 'delete-expired') {
         const entry = stagedBase.entries[item.path];
         if (entry) {
           removedObjectKeys.push(entry.objectKey);
           delete stagedBase.entries[item.path];
+          changedPaths.add(item.path);
         }
       } else if (item.action === 'unchanged') {
         const entry = stagedBase.entries[item.path];
         const candidate = targets.get(item.path);
         if (entry && candidate) {
+          const before = JSON.stringify(entry);
           const hash = internal.hashes.get(item.path);
           entry.size = hash?.size ?? candidate.size;
           entry.mtimeMs = hash?.mtimeMs ?? candidate.mtimeMs;
           delete entry.missingSince;
+          if (JSON.stringify(entry) !== before) changedPaths.add(item.path);
         }
       }
     }
 
-    const baseChanged = JSON.stringify(stagedBase.entries) !== JSON.stringify(manifest.entries);
-    if (baseChanged) {
-      try {
-        await writeManifest(stagedBase);
-        manifest = stagedBase;
-        queueUploaded([MANIFEST_OBJECT_KEY]);
-        queueDeleted(removedObjectKeys);
-      } catch (error) {
-        failures.push({ path: MANIFEST_OBJECT_KEY, error: errorText(error) });
-        for (const item of internal.items) {
-          if (item.action !== 'upload') progress(item.path);
-        }
-        for (const item of internal.items.filter((candidate) => candidate.action === 'upload')) {
-          failures.push({ path: item.path, error: 'Manifest changes could not be saved' });
-          progress(item.path);
-        }
-        await flushPendingCommits(failures);
-        return { manifest, uploaded, failed: failures };
-      }
-    }
+    manifest = stagedBase;
+    queueDeleted(removedObjectKeys);
 
     const uploadItems = internal.items.filter((item) => item.action === 'upload');
     for (const batch of chunk(uploadItems, concurrency)) {
@@ -1218,7 +1271,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         }),
       ]);
 
-      const stagedBatch = cloneManifest(manifest);
       const batchUploadedKeys: string[] = [];
       const successfulPaths: string[] = [];
       for (const result of batchResults) {
@@ -1226,7 +1278,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         if (result.error || !('hash' in result) || !result.hash) {
           failures.push({ path: result.file.item.path, error: result.error ?? 'Upload failed' });
         } else {
-          stagedBatch.entries[result.file.item.path] = {
+          manifest.entries[result.file.item.path] = {
             path: result.file.item.path,
             objectKey: result.objectKey,
             size: result.hash.size,
@@ -1236,24 +1288,27 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           };
           batchUploadedKeys.push(result.objectKey);
           successfulPaths.push(result.file.item.path);
+          changedPaths.add(result.file.item.path);
+          changedUploadPaths.add(result.file.item.path);
         }
         progress(result.file.item.path);
       }
 
       if (successfulPaths.length > 0) {
         queueUploaded(batchUploadedKeys);
-        try {
-          await writeManifest(stagedBatch);
-          manifest = stagedBatch;
-          uploaded += successfulPaths.length;
-          queueUploaded([MANIFEST_OBJECT_KEY]);
-        } catch (error) {
-          for (const filePath of successfulPaths) failures.push({ path: filePath, error: `Manifest save failed: ${errorText(error)}` });
-        }
+        uploaded += successfulPaths.length;
       }
     }
 
-    await flushPendingCommits(failures);
+    const manifestChanges: ManifestChanges | undefined = changedPaths.size > 0
+      ? { manifest, baseVersion: loaded.version, changedPaths }
+      : undefined;
+    const commitOutcome = await flushPendingCommits(failures, manifestChanges);
+    if (commitOutcome?.applied) {
+      manifest = commitOutcome.manifest;
+    } else if (manifestChanges) {
+      manifest = baseManifest;
+    }
     for (const item of internal.items) {
       if (item.action !== 'upload') progress(item.path);
     }
@@ -1261,7 +1316,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   }
 
   async function restore(destDir: string, filter?: (filePath: string) => boolean): Promise<{ restored: number; errors?: SyncFailure[] }> {
-    const manifest = await readManifest();
+    const loaded = await readManifest();
+    const manifest = loaded.manifest;
     const entries = Object.values(manifest.entries).filter((entry) => !filter || filter(entry.path));
     const errors: SyncFailure[] = [];
     let restored = 0;
@@ -1269,16 +1325,16 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const destRoot = await realpath(destDir);
 
     for (const batch of chunk(entries, API_URL_CHUNK_SIZE)) {
-      let urls: Map<string, string>;
+      let download: DownloadUrlMap;
       try {
-        urls = await opts.api.downloadUrls(batch.map((entry) => entry.objectKey));
+        download = await opts.api.downloadUrls(batch.map((entry) => entry.objectKey));
       } catch (error) {
         for (const entry of batch) errors.push({ path: entry.path, error: errorText(error) });
         continue;
       }
 
       for (const entry of batch) {
-        const url = urls.get(entry.objectKey);
+        const url = download.get(entry.objectKey);
         if (!url) {
           errors.push({ path: entry.path, error: 'Download URL is missing' });
           continue;

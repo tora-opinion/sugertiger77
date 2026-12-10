@@ -2,8 +2,7 @@ import { stat } from 'node:fs/promises';
 import type {
   Classification,
   FileEntry,
-  LlmClassifyItem,
-  LlmClassifyResponse,
+  LlmClient,
   Platform,
   UserRules,
   Verdict,
@@ -80,7 +79,6 @@ const BROWSER_PROFILE_MARKERS = [
 
 interface LlmGroup {
   key: string;
-  path: string;
   ext: string;
   parentDir: string;
   indices: number[];
@@ -221,8 +219,8 @@ export function createClassifierImpl(opts: ClassifierOptions): Classifier {
         for (let offset = 0; offset < undecidedGroups.length; offset += LLM_BATCH_SIZE) {
           const batch = undecidedGroups.slice(offset, offset + LLM_BATCH_SIZE);
           const outcomes = await classifyBatch(opts.llm, batch);
-          for (const group of batch) {
-            const outcome = outcomes.get(group.key) ?? fallbackLlmOutcome();
+          for (const [batchIndex, group] of batch.entries()) {
+            const outcome = outcomes.get(batchIndex) ?? fallbackLlmOutcome();
             for (const index of group.indices) {
               decisions[index] = makeClassification(entries[index]!.path, outcome.verdict, outcome.reason, outcome.detail, outcome.confidence, false);
             }
@@ -457,7 +455,10 @@ function groupUndecided(
     const path = normalizedPaths[index] ?? '';
     const ext = fileExtension(path);
     const normalizedParentDir = parentPath(path);
-    const key = JSON.stringify([ext, normalizedParentDir]);
+    const sourceSize = entries[index]!.size;
+    const size = Number.isSafeInteger(sourceSize) && sourceSize >= 0 ? sourceSize : 0;
+    const sizeBand = Math.floor(Math.log2(Math.max(1, size)));
+    const key = JSON.stringify([ext, normalizedParentDir, sizeBand]);
     const existing = groups.get(key);
     if (existing !== undefined) {
       existing.indices.push(index);
@@ -465,9 +466,8 @@ function groupUndecided(
     }
     groups.set(key, {
       key,
-      path: entries[index]!.path,
       ext,
-      size: entries[index]!.size,
+      size,
       parentDir: originalParentDir(entries[index]!.path),
       indices: [index],
     });
@@ -486,14 +486,13 @@ function originalParentDir(path: string): string {
 }
 
 async function classifyBatch(
-  llm: { classify(request: { items: LlmClassifyItem[] }): Promise<LlmClassifyResponse> },
+  llm: LlmClient,
   batch: readonly LlmGroup[],
-): Promise<Map<string, LlmOutcome>> {
+): Promise<Map<number, LlmOutcome>> {
   const fallback = fallbackLlmOutcome();
-  const fallbackAll = (): Map<string, LlmOutcome> => new Map(batch.map((group) => [group.key, fallback]));
-  const representatives = new Map(batch.map((group) => [group.path, group]));
+  const fallbackAll = (): Map<number, LlmOutcome> => new Map(batch.map((_, index) => [index, fallback]));
   const request = {
-    items: batch.map((group) => ({ path: group.path, ext: group.ext, size: group.size, parentDir: group.parentDir })),
+    items: batch.map((group) => ({ ext: group.ext, size: group.size, parentDir: group.parentDir })),
   };
   let response: unknown;
   try {
@@ -503,24 +502,24 @@ async function classifyBatch(
   }
   if (!isRecord(response) || !Array.isArray(response.results)) return fallbackAll();
 
-  const expectedPaths = new Set(representatives.keys());
-  const seen = new Map<string, LlmOutcome | null>();
+  const outcomes = new Map<number, LlmOutcome>();
+  const seen = new Set<number>();
   for (const rawResult of response.results) {
-    if (!isRecord(rawResult) || typeof rawResult.path !== 'string') return fallbackAll();
-    if (!expectedPaths.has(rawResult.path)) return fallbackAll();
-    const group = representatives.get(rawResult.path);
-    if (group === undefined) return fallbackAll();
-    if (seen.has(rawResult.path)) {
-      seen.set(rawResult.path, null);
+    if (!isRecord(rawResult) || !Number.isSafeInteger(rawResult.index)) continue;
+    const index = rawResult.index as number;
+    if (index < 0 || index >= batch.length) continue;
+    if (seen.has(index)) {
+      outcomes.set(index, fallback);
       continue;
     }
+    seen.add(index);
     if ((rawResult.verdict !== 'keep' && rawResult.verdict !== 'skip') || typeof rawResult.confidence !== 'number' ||
       !Number.isFinite(rawResult.confidence) || rawResult.confidence < 0 || rawResult.confidence > 1) {
-      seen.set(rawResult.path, null);
+      outcomes.set(index, fallback);
       continue;
     }
     const confident = rawResult.confidence >= 0.7;
-    seen.set(rawResult.path, {
+    outcomes.set(index, {
       verdict: confident ? rawResult.verdict : 'review',
       confidence: rawResult.confidence,
       reason: confident ? 'llm' : 'low-confidence',
@@ -528,10 +527,8 @@ async function classifyBatch(
     });
   }
 
-  const outcomes = new Map<string, LlmOutcome>();
-  for (const group of batch) {
-    const result = seen.get(group.path);
-    outcomes.set(group.key, result ?? fallback);
+  for (let index = 0; index < batch.length; index += 1) {
+    if (!outcomes.has(index)) outcomes.set(index, fallback);
   }
   return outcomes;
 }
