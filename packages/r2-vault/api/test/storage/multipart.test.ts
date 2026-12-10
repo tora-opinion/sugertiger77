@@ -8,6 +8,7 @@ const TEST_PART_SIZE = 4;
 vi.mock('r2-vault-contracts', () => {
   const partSize = (size: number) => Math.max(4, Math.ceil(size / 100) * 4);
   return {
+    MANIFEST_OBJECT_KEY: 'manifest.enc',
     SINGLE_PUT_MAX_BYTES: 5 * 1024 ** 3 - 5 * 1024 ** 2,
     MULTIPART_MAX_OBJECT_BYTES: 10_000 * 90 * 1024 ** 2,
     multipartPartSize: partSize,

@@ -15,9 +15,16 @@ export interface FakeUploadReservation {
   expires_at: string;
 }
 
+export interface FakeManifestState {
+  user_id: string;
+  version: number;
+  object_key: string | null;
+}
+
 export function makeStorageEnv() {
   const setup = makeAuthEnv();
   const reservations = new Map<string, FakeUploadReservation>();
+  const manifestStates = new Map<string, FakeManifestState>();
   const originalExecute = setup.db.execute.bind(setup.db);
   setup.db.execute = ((sql: string, values: unknown[]) => {
     const normalized = sql.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -108,6 +115,58 @@ export function makeStorageEnv() {
       return result([...setup.db.objectUsage.values()]
         .filter((usage) => usage.user_id === userId && keys.has(usage.object_key))
         .map(({ object_key, size }) => ({ object_key, size })));
+    }
+
+    if (normalized.startsWith('select version, object_key from manifest_state where user_id = ?')) {
+      const state = manifestStates.get(String(values[0]));
+      return result(state ? [{ version: state.version, object_key: state.object_key }] : []);
+    }
+
+    if (normalized.startsWith('update manifest_state set version = version + 1, object_key = ?')) {
+      const [objectKey, userIdValue, versionValue] = values;
+      const userId = String(userIdValue);
+      const state = manifestStates.get(userId);
+      if (!state || state.version !== Number(versionValue)) return result();
+      state.version += 1;
+      state.object_key = String(objectKey);
+      return result([], 1);
+    }
+
+    if (normalized.startsWith('insert or ignore into manifest_state (user_id, version, object_key) select ?, 1, ? where ? = 0')) {
+      const [userIdValue, objectKeyValue, baseVersionValue] = values;
+      const userId = String(userIdValue);
+      if (Number(baseVersionValue) !== 0 || !setup.db.users.has(userId) || manifestStates.has(userId)) return result();
+      manifestStates.set(userId, { user_id: userId, version: 1, object_key: String(objectKeyValue) });
+      return result([], 1);
+    }
+
+    if (normalized.startsWith('update users set bytes_used = max(0, bytes_used + ?) where id = ? and (')) {
+      const [deltaValue, userIdValue, baseVersionValue, noRowUserIdValue, versionUserIdValue, versionValue] = values;
+      const userId = String(userIdValue);
+      const user = setup.db.users.get(userId);
+      if (!user) return result();
+      const state = manifestStates.get(userId);
+      const canApply = (Number(baseVersionValue) === 0 && !state && String(noRowUserIdValue) === userId)
+        || (state?.version === Number(versionValue) && String(versionUserIdValue) === userId);
+      if (!canApply) return result();
+      user.bytes_used = Math.max(0, user.bytes_used + Number(deltaValue));
+      return result([], 1);
+    }
+
+    if (normalized.startsWith('select reserved_size from upload_reservations where user_id = ? and object_key = ? and expires_at > ?')) {
+      const [userIdValue, objectKeyValue, expiresAtValue] = values;
+      const reservation = reservations.get(`${String(userIdValue)}\0${String(objectKeyValue)}`);
+      return result(reservation && reservation.expires_at > String(expiresAtValue)
+        ? [{ reserved_size: reservation.reserved_size }]
+        : []);
+    }
+
+    if (normalized.startsWith('update users set bytes_used = max(0, bytes_used + ?)')) {
+      const [deltaValue, userIdValue] = values;
+      const user = setup.db.users.get(String(userIdValue));
+      if (!user) return result();
+      user.bytes_used = Math.max(0, user.bytes_used + Number(deltaValue));
+      return result([], 1);
     }
 
     if (normalized.startsWith('select user_id, object_key, reserved_size, created_at, expires_at from upload_reservations where expires_at <=')) {
@@ -202,6 +261,18 @@ export function makeStorageEnv() {
       return result([], 1);
     }
 
+    if (normalized.startsWith('delete from users where id')) {
+      const userId = String(values[0]);
+      const deleted = originalExecute(sql, values);
+      if (deleted.meta.changes > 0) {
+        manifestStates.delete(userId);
+        for (const [key, reservation] of reservations) {
+          if (reservation.user_id === userId) reservations.delete(key);
+        }
+      }
+      return deleted;
+    }
+
     if (normalized.startsWith('select upload_id, user_id, object_key, size, part_size, part_count, status, created_at from multipart_uploads where upload_id = ? and user_id = ? and object_key = ?')) {
       const [uploadId, userId, objectKey] = values;
       const upload = setup.db.multipartUploads.get(String(uploadId));
@@ -213,5 +284,5 @@ export function makeStorageEnv() {
     return originalExecute(sql, values);
   }) as typeof setup.db.execute;
 
-  return { ...setup, reservations };
+  return { ...setup, reservations, manifestStates };
 }

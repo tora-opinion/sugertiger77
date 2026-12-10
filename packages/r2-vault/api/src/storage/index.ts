@@ -1,6 +1,7 @@
 import { AwsClient } from 'aws4fetch';
 import {
   MULTIPART_MAX_OBJECT_BYTES,
+  MANIFEST_OBJECT_KEY,
   PLAN_QUOTA_BYTES,
   SINGLE_PUT_MAX_BYTES,
   isSubscriptionUsable,
@@ -19,6 +20,7 @@ const MAX_PENDING_MULTIPARTS = 10;
 const MAX_MULTIPART_ETAG_LENGTH = 1024;
 const MULTIPART_PART_DOMAIN = 'r2-vault/multipart-part/v1';
 const OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}(?:\.enc)?$/;
+const MANIFEST_STAGING_KEY_PATTERN = /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const encoder = new TextEncoder();
 
@@ -66,6 +68,11 @@ interface UploadReservationRow {
 interface ObjectSizeRow {
   object_key: string;
   size: number;
+}
+
+interface ManifestStateRow {
+  version: number;
+  object_key: string | null;
 }
 
 interface ExpiredUploadReservationRow extends UploadReservationRow {
@@ -196,6 +203,15 @@ function parseUploadRequest(value: unknown): UploadUrlsRequest {
 async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
   const { userId } = await requireUser(req, env);
   const request = parseUploadRequest(await readJson(req));
+  if (request.objects.some(({ objectKey }) => objectKey === MANIFEST_OBJECT_KEY)) {
+    throw new StorageError(400, 'invalid_request', 'manifest must be uploaded with a staging key');
+  }
+  const activeManifest = request.objects.some(({ objectKey }) => MANIFEST_STAGING_KEY_PATTERN.test(objectKey))
+    ? await getManifestState(env, userId)
+    : null;
+  if (activeManifest?.object_key && request.objects.some(({ objectKey }) => objectKey === activeManifest.object_key)) {
+    throw new StorageError(400, 'invalid_request', 'active manifest cannot be reused as a staging key');
+  }
   const user = await env.DB.prepare(
     'SELECT id, plan, subscription_status, bytes_used FROM users WHERE id = ?',
   )
@@ -293,30 +309,145 @@ async function handleDownloadUrls(req: Request, env: Env): Promise<Response> {
   const value = await readJson(req);
   if (!isRecord(value)) throw new StorageError(400, 'invalid_request', 'invalid request');
   const objectKeys = requireObjectKeys(value.objectKeys, 'object keys');
+  const manifestState = await env.DB.prepare(
+    'SELECT version, object_key FROM manifest_state WHERE user_id = ?',
+  ).bind(userId).first<ManifestStateRow>();
   const client = awsClient(env);
   const expiresAt = new Date(Date.now() + URL_TTL_SECONDS * 1000).toISOString();
-  const urls = await Promise.all(objectKeys.map(async (objectKey) => ({
-    objectKey,
-    url: await presign(client, env, userId, objectKey, 'GET'),
-    expiresAt,
-  })));
-  return Response.json({ urls });
+  const resolved = await Promise.all(objectKeys.map(async (objectKey) => {
+    if (objectKey === MANIFEST_OBJECT_KEY) {
+      const actualKey = manifestState?.object_key;
+      if (!actualKey || !OBJECT_KEY_PATTERN.test(actualKey)) return null;
+      const object = await env.BUCKET.head(`u/${userId}/${actualKey}`);
+      if (!object) return null;
+      return {
+        objectKey: MANIFEST_OBJECT_KEY,
+        url: await presign(client, env, userId, actualKey, 'GET'),
+        expiresAt,
+      };
+    }
+    return {
+      objectKey,
+      url: await presign(client, env, userId, objectKey, 'GET'),
+      expiresAt,
+    };
+  }));
+  return Response.json({
+    urls: resolved.filter((item): item is NonNullable<typeof item> => item !== null),
+    manifestVersion: manifestState?.version ?? 0,
+  });
 }
 
-function parseCommitRequest(value: unknown): { uploaded: string[]; deleted: string[] } {
+interface CommitRequest {
+  uploaded: string[];
+  deleted: string[];
+  manifest?: { stagingKey: string; baseVersion: number };
+}
+
+function parseCommitRequest(value: unknown): CommitRequest {
   if (!isRecord(value)) throw new StorageError(400, 'invalid_request', 'invalid request');
   const uploaded = Array.from(new Set(requireObjectKeys(value.uploaded, 'uploaded keys')));
   const deleted = Array.from(new Set(requireObjectKeys(value.deleted, 'deleted keys')));
+  if (uploaded.some((key) => key === MANIFEST_OBJECT_KEY || MANIFEST_STAGING_KEY_PATTERN.test(key))) {
+    throw new StorageError(400, 'invalid_request', 'manifest keys must use the manifest field');
+  }
   const deletedSet = new Set(deleted);
   if (uploaded.some((key) => deletedSet.has(key))) {
     throw new StorageError(400, 'invalid_request', 'uploaded and deleted keys must not overlap');
   }
-  return { uploaded, deleted };
+  if (value.manifest === undefined) return { uploaded, deleted };
+  if (
+    !isRecord(value.manifest) ||
+    typeof value.manifest.stagingKey !== 'string' ||
+    !MANIFEST_STAGING_KEY_PATTERN.test(value.manifest.stagingKey) ||
+    typeof value.manifest.baseVersion !== 'number' ||
+    !Number.isSafeInteger(value.manifest.baseVersion) ||
+    value.manifest.baseVersion < 0
+  ) {
+    throw new StorageError(400, 'invalid_request', 'invalid manifest update');
+  }
+  return {
+    uploaded,
+    deleted,
+    manifest: { stagingKey: value.manifest.stagingKey, baseVersion: value.manifest.baseVersion },
+  };
+}
+
+async function getManifestState(env: Env, userId: string): Promise<ManifestStateRow | null> {
+  return env.DB.prepare(
+    'SELECT version, object_key FROM manifest_state WHERE user_id = ?',
+  ).bind(userId).first<ManifestStateRow>();
+}
+
+async function processManifestCommit(
+  env: Env,
+  userId: string,
+  manifest: NonNullable<CommitRequest['manifest']>,
+  actualSize: number,
+  state: ManifestStateRow | null,
+  priorSize: number,
+): Promise<{ status: 'applied' | 'conflict'; version: number }> {
+  const targetVersion = manifest.baseVersion + 1;
+  const delta = actualSize - priorSize;
+  const reservationKeys = JSON.stringify([manifest.stagingKey]);
+
+  // D1 batches run in one SQLite transaction. The usage write is guarded by the
+  // same preconditions as the compare-and-set statements below it, so either the
+  // whole winner transaction commits or the loser leaves usage unchanged.
+  const usageUpdate = env.DB.prepare(
+    `UPDATE users
+     SET bytes_used = MAX(0, bytes_used + ?)
+     WHERE id = ?
+       AND (
+         (? = 0 AND NOT EXISTS (
+           SELECT 1 FROM manifest_state WHERE user_id = ?
+         ))
+         OR EXISTS (
+           SELECT 1 FROM manifest_state WHERE user_id = ? AND version = ?
+         )
+       )`,
+  ).bind(
+    delta,
+    userId,
+    manifest.baseVersion,
+    userId,
+    userId,
+    manifest.baseVersion,
+  );
+  const updateExisting = env.DB.prepare(
+    `UPDATE manifest_state SET version = version + 1, object_key = ?
+     WHERE user_id = ? AND version = ?`,
+  ).bind(manifest.stagingKey, userId, manifest.baseVersion);
+  const insertInitial = env.DB.prepare(
+    `INSERT OR IGNORE INTO manifest_state (user_id, version, object_key)
+     SELECT ?, 1, ?
+     WHERE ? = 0`,
+  ).bind(userId, manifest.stagingKey, manifest.baseVersion);
+  const removeReservation = env.DB.prepare(
+    'DELETE FROM upload_reservations WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))',
+  ).bind(userId, reservationKeys);
+
+  const results = await env.DB.batch([usageUpdate, updateExisting, insertInitial, removeReservation]);
+  const applied = results[1]?.meta.changes === 1 || results[2]?.meta.changes === 1;
+
+  if (applied) {
+    if (state?.object_key) await env.BUCKET.delete(`u/${userId}/${state.object_key}`);
+    return { status: 'applied', version: targetVersion };
+  }
+
+  const current = await getManifestState(env, userId);
+  const version = current?.version ?? 0;
+  // An identical concurrent retry may have won with this exact object. Keep the
+  // now-active object and remove only a losing, unreferenced staging object.
+  if (current?.object_key !== manifest.stagingKey) {
+    await env.BUCKET.delete(`u/${userId}/${manifest.stagingKey}`);
+  }
+  return { status: 'conflict', version };
 }
 
 async function handleCommit(req: Request, env: Env): Promise<Response> {
   const { userId } = await requireUser(req, env);
-  const { uploaded, deleted } = parseCommitRequest(await readJson(req));
+  const { uploaded, deleted, manifest } = parseCommitRequest(await readJson(req));
 
   // Signed PUT URLs cannot enforce a size limit, so commit checks every R2 HEAD against its reservation.
   const nowIso = new Date().toISOString();
@@ -324,6 +455,55 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     'SELECT id, plan, subscription_status, bytes_used FROM users WHERE id = ?',
   ).bind(userId).first<UserStorageRow>();
   if (!user) throw new StorageError(404, 'not_found', 'account not found');
+
+  let manifestActualSize: number | undefined;
+  let manifestState: ManifestStateRow | null = null;
+  let priorManifestSize = 0;
+  if (manifest) {
+    const [stagedObject, reservation, state] = await Promise.all([
+      env.BUCKET.head(`u/${userId}/${manifest.stagingKey}`),
+      env.DB.prepare(
+        `SELECT reserved_size FROM upload_reservations
+         WHERE user_id = ? AND object_key = ? AND expires_at > ?`,
+      ).bind(userId, manifest.stagingKey, nowIso).first<{ reserved_size: number }>(),
+      getManifestState(env, userId),
+    ]);
+    if (
+      !stagedObject ||
+      !Number.isSafeInteger(stagedObject.size) ||
+      stagedObject.size < 0 ||
+      !reservation ||
+      !Number.isSafeInteger(reservation.reserved_size) ||
+      reservation.reserved_size < 0 ||
+      stagedObject.size > reservation.reserved_size
+    ) {
+      throw new StorageError(400, 'invalid_request', 'manifest staging object is invalid');
+    }
+    if (state?.object_key === manifest.stagingKey) {
+      throw new StorageError(400, 'invalid_request', 'manifest staging key is already active');
+    }
+    if (state?.object_key) {
+      if (!OBJECT_KEY_PATTERN.test(state.object_key)) throw new Error('invalid manifest object key');
+      const prior = await env.BUCKET.head(`u/${userId}/${state.object_key}`);
+      if (prior) {
+        if (!Number.isSafeInteger(prior.size) || prior.size < 0) throw new Error('invalid R2 object size');
+        priorManifestSize = prior.size;
+      }
+    }
+    manifestState = state;
+    manifestActualSize = stagedObject.size;
+  }
+
+  const deletedKeySet = new Set(deleted);
+  if (manifest && deletedKeySet.has(manifest.stagingKey)) {
+    throw new StorageError(400, 'invalid_request', 'manifest staging key cannot be deleted in the same commit');
+  }
+  if (deleted.some((key) => MANIFEST_STAGING_KEY_PATTERN.test(key))) {
+    const stateForDeletion = manifest ? manifestState : await getManifestState(env, userId);
+    if (stateForDeletion?.object_key && deletedKeySet.has(stateForDeletion.object_key)) {
+      throw new StorageError(400, 'invalid_request', 'active manifest object cannot be deleted as a data object');
+    }
+  }
 
   const actualSizes: Array<{ objectKey: string; size: number }> = [];
   for (let offset = 0; offset < uploaded.length; offset += 20) {
@@ -419,16 +599,38 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   const results = await env.DB.batch([usageUpdate, upsertObjects, removeObjects, removeReservations]);
   const postCommit = results[0]?.results?.[0] as { bytes_used: number; plan: PlanId | null } | undefined;
   if (!postCommit) throw new StorageError(404, 'not_found', 'account not found');
+
+  let manifestResult: { status: 'applied' | 'conflict'; version: number } | undefined;
+  if (manifest && manifestActualSize !== undefined) {
+    manifestResult = await processManifestCommit(
+      env,
+      userId,
+      manifest,
+      manifestActualSize,
+      manifestState,
+      priorManifestSize,
+    );
+  }
+
+  const finalUser = manifestResult?.status === 'applied'
+    ? await env.DB.prepare(
+      'SELECT id, plan, subscription_status, bytes_used FROM users WHERE id = ?',
+    ).bind(userId).first<UserStorageRow>()
+    : postCommit;
+  if (!finalUser) throw new StorageError(404, 'not_found', 'account not found');
+  const manifestResponse = manifestResult ? { manifest: manifestResult } : {};
   const rejectedObjectKeys = uploaded.filter((objectKey) => rejected.has(objectKey));
   if (rejectedObjectKeys.length > 0) {
     return Response.json({
       error: { code: 'quota_exceeded', message: 'storage quota exceeded' },
       rejectedObjectKeys,
-      usage: { bytesUsed: postCommit.bytes_used, quotaBytes: quotaFor(postCommit.plan) },
+      usage: { bytesUsed: finalUser.bytes_used, quotaBytes: quotaFor(finalUser.plan) },
+      ...manifestResponse,
     }, { status: 413 });
   }
   return Response.json({
-    usage: { bytesUsed: postCommit.bytes_used, quotaBytes: quotaFor(postCommit.plan) },
+    usage: { bytesUsed: finalUser.bytes_used, quotaBytes: quotaFor(finalUser.plan) },
+    ...manifestResponse,
   });
 }
 
