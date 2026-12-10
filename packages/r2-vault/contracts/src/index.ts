@@ -43,16 +43,22 @@ export interface Classification {
 
 /** LLMに送ってよいのは「メタ情報のみ」。ファイルの中身は絶対に送らない */
 export interface LlmClassifyItem {
-  path: string; //     ホームディレクトリ以下は相対化してから送る（実装は C 側 ApiClient で担保）
+  /** 拡張子（小文字、先頭ドット付き。無ければ空文字） */
   ext: string;
   size: number;
+  /**
+   * フォルダーパスのみ。**ファイル名(basename)は絶対に送らない**。
+   * ホームディレクトリ配下は `~` に置換し、ホーム外でもユーザー名の区間（Users/<name>, home/<name> 等）は `~` に置換して送る。
+   * （実装は C 側 ApiClient で担保。サーバーも絶対パスのユーザー名らしき区間・長すぎる値を拒否する）
+   */
   parentDir: string;
 }
 export interface LlmClassifyRequest {
   items: LlmClassifyItem[]; // 1リクエスト最大 100 件
 }
 export interface LlmClassifyResult {
-  path: string;
+  /** リクエスト `items` の添字（0始まり）。パスでは対応づけない */
+  index: number;
   verdict: 'keep' | 'skip';
   confidence: number; // 0..1
 }
@@ -202,15 +208,34 @@ export interface DownloadUrlsRequest {
   objectKeys: string[];
 }
 export interface DownloadUrlsResponse {
+  /**
+   * `objectKeys` に MANIFEST_OBJECT_KEY を含めると、サーバーは「現在のマニフェスト実体」のURLをその名前で返す
+   * （実体は版ごとの別オブジェクト。クライアントは名前の違いを意識しない）。マニフェスト未作成なら urls に含めない。
+   */
   urls: Array<{ objectKey: string; url: string; expiresAt: string }>;
+  /** 現在のマニフェスト版数。未作成は 0。マニフェストを更新するときは「読んだ時点のこの値」を commit の baseVersion に使う */
+  manifestVersion: number;
 }
 /** アップロード完了/削除の確定。サーバーはR2にHEADして実サイズで使用量を更新する（クライアント申告を信用しない） */
 export interface CommitRequest {
-  uploaded: string[]; // objectKey
+  /** データオブジェクトの objectKey。**マニフェストはここに入れず `manifest` で渡す**（500件上限は各配列ごと） */
+  uploaded: string[];
   deleted: string[]; //  objectKey
+  /**
+   * マニフェスト更新（任意）。クライアントは `manifest-<ランダム16〜64文字>.enc`（objectKey規則に合う名前）で
+   * 先に暗号化マニフェストをアップロードしておき、ここで採用を申請する。
+   * サーバーは baseVersion が現在の版数と一致したときだけ原子的に採用し、版数を+1する（古い実体は削除）。
+   * 不一致なら採用せず、アップロード済みのステージング実体を削除して `manifest.status:'conflict'` を返す。
+   * データオブジェクトの commit は、マニフェストの成否と無関係に常に処理される。
+   */
+  manifest?: { stagingKey: string; baseVersion: number };
 }
 export interface CommitResponse {
   usage: { bytesUsed: number; quotaBytes: number };
+  /** 容量超過で拒否されて削除されたキー（F1。無ければ空配列または省略） */
+  rejectedObjectKeys?: string[];
+  /** `request.manifest` を送ったときだけ入る */
+  manifest?: { status: 'applied' | 'conflict'; version: number };
 }
 /** DELETE /v1/account : 全データ削除 + アカウント削除（退会） */
 
