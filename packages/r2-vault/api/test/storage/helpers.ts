@@ -19,6 +19,7 @@ export interface FakeManifestState {
   user_id: string;
   version: number;
   object_key: string | null;
+  object_size?: number | null;
 }
 
 export function makeStorageEnv() {
@@ -117,34 +118,77 @@ export function makeStorageEnv() {
         .map(({ object_key, size }) => ({ object_key, size })));
     }
 
-    if (normalized.startsWith('select version, object_key from manifest_state where user_id = ?')) {
-      const state = manifestStates.get(String(values[0]));
-      return result(state ? [{ version: state.version, object_key: state.object_key }] : []);
+    if (normalized.startsWith('select object_key from object_usage where user_id = ? and object_key in')) {
+      const [userIdValue, keysJson] = values;
+      const userId = String(userIdValue);
+      const keys = new Set(JSON.parse(String(keysJson)) as string[]);
+      return result([...setup.db.objectUsage.values()]
+        .filter((usage) => usage.user_id === userId && keys.has(usage.object_key))
+        .map(({ object_key }) => ({ object_key })));
     }
 
-    if (normalized.startsWith('update manifest_state set version = version + 1, object_key = ?')) {
-      const [objectKey, userIdValue, versionValue] = values;
+    if (normalized.startsWith('select object_key from upload_reservations where user_id = ? and expires_at > ?')) {
+      const [userIdValue, activeAtValue, keysJson] = values;
+      const userId = String(userIdValue);
+      const keys = new Set(JSON.parse(String(keysJson)) as string[]);
+      return result([...reservations.values()]
+        .filter((reservation) => reservation.user_id === userId && reservation.expires_at > String(activeAtValue)
+          && keys.has(reservation.object_key))
+        .map(({ object_key }) => ({ object_key })));
+    }
+
+    if (normalized.startsWith("select object_key from multipart_uploads where user_id = ? and status = 'pending' and object_key in")) {
+      const [userIdValue, keysJson] = values;
+      const userId = String(userIdValue);
+      const keys = new Set(JSON.parse(String(keysJson)) as string[]);
+      return result([...setup.db.multipartUploads.values()]
+        .filter((upload) => upload.user_id === userId && upload.status === 'pending' && keys.has(upload.object_key))
+        .map(({ object_key }) => ({ object_key })));
+    }
+
+    if (normalized.startsWith('select version, object_key, object_size from manifest_state where user_id = ?')) {
+      const state = manifestStates.get(String(values[0]));
+      return result(state ? [{ version: state.version, object_key: state.object_key, object_size: state.object_size ?? null }] : []);
+    }
+
+    if (normalized.startsWith('select object_key from manifest_state where user_id = ?')) {
+      const state = manifestStates.get(String(values[0]));
+      return result(state ? [{ object_key: state.object_key }] : []);
+    }
+
+    if (normalized.startsWith('update manifest_state set version = version + 1, object_key = ?, object_size = ?')) {
+      const [objectKey, objectSize, userIdValue, versionValue, activeUserId] = values;
       const userId = String(userIdValue);
       const state = manifestStates.get(userId);
-      if (!state || state.version !== Number(versionValue)) return result();
+      const user = setup.db.users.get(userId);
+      if (!state || state.version !== Number(versionValue) || !user || userId !== activeUserId
+        || user.deletion_started_at !== null || (user.subscription_status !== 'active' && user.subscription_status !== 'trialing')) return result();
       state.version += 1;
       state.object_key = String(objectKey);
+      state.object_size = Number(objectSize);
       return result([], 1);
     }
 
-    if (normalized.startsWith('insert or ignore into manifest_state (user_id, version, object_key) select ?, 1, ? where ? = 0')) {
-      const [userIdValue, objectKeyValue, baseVersionValue] = values;
+    if (normalized.startsWith('insert or ignore into manifest_state (user_id, version, object_key, object_size) select ?, 1, ?, ? where ? = 0')) {
+      const [userIdValue, objectKeyValue, objectSizeValue, baseVersionValue, activeUserId] = values;
       const userId = String(userIdValue);
-      if (Number(baseVersionValue) !== 0 || !setup.db.users.has(userId) || manifestStates.has(userId)) return result();
-      manifestStates.set(userId, { user_id: userId, version: 1, object_key: String(objectKeyValue) });
+      const user = setup.db.users.get(userId);
+      if (Number(baseVersionValue) !== 0 || !user || userId !== activeUserId || user.deletion_started_at !== null
+        || (user.subscription_status !== 'active' && user.subscription_status !== 'trialing') || manifestStates.has(userId)) return result();
+      manifestStates.set(userId, {
+        user_id: userId,
+        version: 1,
+        object_key: String(objectKeyValue),
+        object_size: Number(objectSizeValue),
+      });
       return result([], 1);
     }
 
-    if (normalized.startsWith('update users set bytes_used = max(0, bytes_used + ?) where id = ? and (')) {
+    if (normalized.startsWith("update users set bytes_used = max(0, bytes_used + ?) where id = ? and deletion_started_at is null and subscription_status in ('active', 'trialing') and (")) {
       const [deltaValue, userIdValue, baseVersionValue, noRowUserIdValue, versionUserIdValue, versionValue] = values;
       const userId = String(userIdValue);
       const user = setup.db.users.get(userId);
-      if (!user) return result();
+      if (!user || user.deletion_started_at !== null || (user.subscription_status !== 'active' && user.subscription_status !== 'trialing')) return result();
       const state = manifestStates.get(userId);
       const canApply = (Number(baseVersionValue) === 0 && !state && String(noRowUserIdValue) === userId)
         || (state?.version === Number(versionValue) && String(versionUserIdValue) === userId);
@@ -164,7 +208,7 @@ export function makeStorageEnv() {
     if (normalized.startsWith('update users set bytes_used = max(0, bytes_used + ?)')) {
       const [deltaValue, userIdValue] = values;
       const user = setup.db.users.get(String(userIdValue));
-      if (!user) return result();
+      if (!user || user.deletion_started_at !== null) return result();
       user.bytes_used = Math.max(0, user.bytes_used + Number(deltaValue));
       return result([], 1);
     }
@@ -204,6 +248,12 @@ export function makeStorageEnv() {
     if (normalized.startsWith('delete from upload_reservations') && normalized.includes('object_key in')) {
       const [userIdValue, keysJson] = values;
       const userId = String(userIdValue);
+      const guardUser = setup.db.users.get(String(values[2]));
+      const allowInactive = Number(values[3]) === 1;
+      if (normalized.includes('deletion_started_at is null') && (!guardUser || guardUser.deletion_started_at !== null
+        || (guardUser.subscription_status !== 'active' && guardUser.subscription_status !== 'trialing' && !allowInactive))) {
+        return result();
+      }
       const keys = new Set(JSON.parse(String(keysJson)) as string[]);
       let changes = 0;
       for (const [key, reservation] of reservations) {
@@ -244,7 +294,7 @@ export function makeStorageEnv() {
       const activeCount = [...setup.db.multipartUploads.values()].filter((upload) =>
         upload.user_id === String(countUserIdValue) && upload.status === 'pending' && upload.created_at >= String(countCutoffValue),
       ).length;
-      if (!user || user.bytes_used + Number(addedSizeValue) + pending.reduce((sum, upload) => sum + upload.size, 0)
+      if (!user || user.deletion_started_at !== null || user.bytes_used + Number(addedSizeValue) + pending.reduce((sum, upload) => sum + upload.size, 0)
         + singlePutBytes > Number(quotaValue) || activeCount >= Number(maxPendingValue)) return result();
       const id = String(uploadIdValue);
       if (setup.db.multipartUploads.has(id)) throw new Error('UNIQUE constraint failed: multipart_uploads.upload_id');

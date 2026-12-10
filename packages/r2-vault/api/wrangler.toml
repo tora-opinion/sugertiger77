@@ -2,6 +2,9 @@ name = "r2-vault-api"
 main = "src/index.ts"
 compatibility_date = "2026-12-01"
 
+[triggers]
+crons = ["17 * * * *"]
+
 # 本番のIDはデプロイ時にユーザーが設定する。ここはローカル開発用のプレースホルダ。
 [[d1_databases]]
 binding = "DB"

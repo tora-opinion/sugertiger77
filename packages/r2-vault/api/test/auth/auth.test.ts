@@ -201,7 +201,7 @@ describe('auth endpoints', () => {
     expect((await noPlan!.json() as { usage: { quotaBytes: number } }).usage.quotaBytes).toBe(0);
   });
 
-  it('strictly validates JWT signature, expiry, algorithm, claims, and deleted users', async () => {
+  it('strictly validates JWT signature, expiry, algorithm, and claims while leaving account state to handlers', async () => {
     const user = setup.db.addUser();
     const now = Math.floor(Date.now() / 1000);
     const good = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256', typ: 'JWT' }, { sub: user.id, iat: now, exp: now + 3600 });
@@ -222,7 +222,7 @@ describe('auth endpoints', () => {
     expect(await authenticate(request(missingClaims), setup.env)).toBeNull();
 
     setup.db.users.delete(user.id);
-    expect(await authenticate(request(good), setup.env)).toBeNull();
+    expect(await authenticate(request(good), setup.env)).toEqual({ userId: user.id });
   });
 
   it('deletes every own R2 page and account row while preserving another tenant', async () => {
@@ -314,6 +314,7 @@ describe('auth endpoints', () => {
     );
     expect(failed?.status).toBe(502);
     expect(setup.db.users.has(preserved.id)).toBe(true);
+    expect(preserved.deletion_started_at).not.toBeNull();
     expect(setup.db.llmUsage.has(preserved.id)).toBe(true);
     expect(setup.bucket.objects.has(`u/${preserved.id}/keep`)).toBe(true);
     expect(setup.bucket.listPrefixes).not.toContain(`u/${preserved.id}/`);
