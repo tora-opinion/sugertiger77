@@ -55,6 +55,29 @@ interface MultipartUploadRow {
 interface MultipartReservationRow {
   pending_count: number;
   pending_bytes: number;
+  single_put_bytes: number;
+}
+
+interface UploadReservationRow {
+  object_key: string;
+  reserved_size: number;
+}
+
+interface ObjectSizeRow {
+  object_key: string;
+  size: number;
+}
+
+interface ExpiredUploadReservationRow extends UploadReservationRow {
+  user_id: string;
+  created_at: string;
+  expires_at: string;
+}
+
+interface CurrentUploadReservationRow {
+  reserved_size: number;
+  created_at: string;
+  expires_at: string;
 }
 
 function jsonError(status: number, code: StorageErrorCode, message: string): Response {
@@ -125,6 +148,31 @@ async function presign(
   return signed.url;
 }
 
+async function deleteExpiredOversizedObjects(env: Env, reservations: ExpiredUploadReservationRow[]): Promise<void> {
+  for (let offset = 0; offset < reservations.length; offset += 20) {
+    const chunk = reservations.slice(offset, offset + 20);
+    const objects = await Promise.all(chunk.map(async (reservation) => ({
+      reservation,
+      object: await env.BUCKET.head(`u/${reservation.user_id}/${reservation.object_key}`),
+    })));
+    for (const { reservation, object } of objects) {
+      if (!object || (Number.isSafeInteger(object.size) && object.size >= 0 && object.size <= reservation.reserved_size)) continue;
+
+      const current = await env.DB.prepare(
+        `SELECT reserved_size, created_at, expires_at FROM upload_reservations
+         WHERE user_id = ? AND object_key = ?`,
+      ).bind(reservation.user_id, reservation.object_key).first<CurrentUploadReservationRow>();
+      if (
+        !current || current.reserved_size !== reservation.reserved_size ||
+        current.created_at !== reservation.created_at || current.expires_at !== reservation.expires_at
+      ) continue;
+
+      // R2 deletion cannot be transactional with D1, so this generation check is best-effort.
+      await env.BUCKET.delete(`u/${reservation.user_id}/${reservation.object_key}`);
+    }
+  }
+}
+
 function parseUploadRequest(value: unknown): UploadUrlsRequest {
   if (!isRecord(value) || !Array.isArray(value.objects) || value.objects.length > MAX_BATCH_SIZE) {
     throw new StorageError(400, 'invalid_request', 'invalid request');
@@ -135,7 +183,7 @@ function parseUploadRequest(value: unknown): UploadUrlsRequest {
     if (
       typeof item.size !== 'number' ||
       !Number.isSafeInteger(item.size) ||
-      item.size < 0 ||
+      item.size < 1 ||
       item.size > SINGLE_PUT_MAX_BYTES
     ) {
       throw new StorageError(400, 'invalid_request', 'invalid object size; use multipart upload for larger objects');
@@ -158,9 +206,75 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
     throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
   }
 
-  const requestedBytes = request.objects.reduce((sum, object) => sum + object.size, 0);
   const quotaBytes = quotaFor(user.plan);
-  if (user.bytes_used + requestedBytes > quotaBytes) {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const reservationExpiresAt = new Date(now.getTime() + 60 * 60 * 1000).toISOString();
+  const multipartCutoff = new Date(now.getTime() - MULTIPART_PENDING_WINDOW_MS).toISOString();
+  const canonicalObjectKeys = [...new Set(request.objects.map((object) => object.objectKey))];
+  const expiredReservations = await env.DB.prepare(
+    `SELECT user_id, object_key, reserved_size, created_at, expires_at
+     FROM upload_reservations
+     WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND expires_at <= ?`,
+  ).bind(userId, JSON.stringify(canonicalObjectKeys), nowIso).all<ExpiredUploadReservationRow>();
+  // D1 and R2 cannot be updated transactionally; inspect only rows this request may replace.
+  await deleteExpiredOversizedObjects(env, expiredReservations.results);
+
+  const reservation = await env.DB.prepare(
+    `WITH input AS (
+       SELECT json_extract(value, '$.objectKey') AS object_key,
+              CAST(json_extract(value, '$.size') AS INTEGER) AS reserved_size,
+              CAST(key AS INTEGER) AS position
+       FROM json_each(?)
+     ), canonical AS (
+       SELECT current.object_key, current.reserved_size
+       FROM input AS current
+       WHERE NOT EXISTS (
+         SELECT 1 FROM input AS later
+         WHERE later.object_key = current.object_key AND later.position > current.position
+       )
+     )
+     INSERT INTO upload_reservations (user_id, object_key, reserved_size, created_at, expires_at)
+     SELECT ?, canonical.object_key, canonical.reserved_size, ?, ?
+     FROM canonical
+     WHERE EXISTS (
+       SELECT 1 FROM users
+       WHERE id = ?
+         AND bytes_used
+           + COALESCE((
+             SELECT SUM(active.reserved_size)
+             FROM upload_reservations AS active
+             WHERE active.user_id = ? AND active.expires_at > ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM canonical
+                 WHERE canonical.object_key = active.object_key
+               )
+           ), 0)
+           + COALESCE((
+             SELECT SUM(pending.size) FROM multipart_uploads AS pending
+             WHERE pending.user_id = ? AND pending.status = 'pending' AND pending.created_at >= ?
+           ), 0)
+           + COALESCE((SELECT SUM(reserved_size) FROM canonical), 0)
+           <= ?
+     )
+     ON CONFLICT(user_id, object_key) DO UPDATE SET
+       reserved_size = excluded.reserved_size,
+       created_at = excluded.created_at,
+       expires_at = excluded.expires_at`,
+  ).bind(
+    JSON.stringify(request.objects),
+    userId,
+    nowIso,
+    reservationExpiresAt,
+    userId,
+    userId,
+    nowIso,
+    userId,
+    multipartCutoff,
+    quotaBytes,
+  ).run();
+  const uniqueObjectCount = new Set(request.objects.map((object) => object.objectKey)).size;
+  if (reservation.meta.changes !== uniqueObjectCount) {
     throw new StorageError(413, 'quota_exceeded', 'storage quota exceeded');
   }
 
@@ -204,6 +318,13 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   const { userId } = await requireUser(req, env);
   const { uploaded, deleted } = parseCommitRequest(await readJson(req));
 
+  // Signed PUT URLs cannot enforce a size limit, so commit checks every R2 HEAD against its reservation.
+  const nowIso = new Date().toISOString();
+  const user = await env.DB.prepare(
+    'SELECT id, plan, subscription_status, bytes_used FROM users WHERE id = ?',
+  ).bind(userId).first<UserStorageRow>();
+  if (!user) throw new StorageError(404, 'not_found', 'account not found');
+
   const actualSizes: Array<{ objectKey: string; size: number }> = [];
   for (let offset = 0; offset < uploaded.length; offset += 20) {
     const chunk = uploaded.slice(offset, offset + 20);
@@ -215,7 +336,44 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     })));
   }
 
-  const deleteKeys = deleted.map((objectKey) => `u/${userId}/${objectKey}`);
+  const uploadedJson = JSON.stringify(uploaded);
+  const [singleReservations, priorObjects] = await Promise.all([
+    env.DB.prepare(
+      `SELECT object_key, reserved_size FROM upload_reservations
+       WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND expires_at > ?`,
+    ).bind(userId, uploadedJson, nowIso).all<UploadReservationRow>(),
+    env.DB.prepare(
+      `SELECT object_key, size FROM object_usage
+       WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))`,
+    ).bind(userId, JSON.stringify([...new Set([...uploaded, ...deleted])])).all<ObjectSizeRow>(),
+  ]);
+
+  const reservationSizes = new Map<string, number>();
+  for (const row of singleReservations.results) reservationSizes.set(row.object_key, row.reserved_size);
+  const priorSizes = new Map(priorObjects.results.map((row) => [row.object_key, row.size]));
+  const rejected = new Set<string>();
+  for (const object of actualSizes) {
+    const reservedSize = reservationSizes.get(object.objectKey);
+    if (reservedSize === undefined || object.size > reservedSize) rejected.add(object.objectKey);
+  }
+
+  const accepted = actualSizes.filter((object) => !rejected.has(object.objectKey));
+  const removedKeys = new Set([...deleted, ...rejected]);
+  const quotaBytes = quotaFor(user.plan);
+  const projectedUsage = (): number => Math.max(0,
+    user.bytes_used
+      + accepted.reduce((sum, object) => sum + object.size - (priorSizes.get(object.objectKey) ?? 0), 0)
+      - [...removedKeys].reduce((sum, objectKey) => sum + (priorSizes.get(objectKey) ?? 0), 0),
+  );
+  const overflowCandidates = accepted.slice().sort((a, b) => b.size - a.size);
+  while (projectedUsage() > quotaBytes && overflowCandidates.length > 0) {
+    const overflow = overflowCandidates.shift()!;
+    rejected.add(overflow.objectKey);
+    removedKeys.add(overflow.objectKey);
+    accepted.splice(accepted.findIndex((object) => object.objectKey === overflow.objectKey), 1);
+  }
+
+  const deleteKeys = [...removedKeys].map((objectKey) => `u/${userId}/${objectKey}`);
   for (let offset = 0; offset < deleteKeys.length; offset += 1000) {
     const batch = deleteKeys.slice(offset, offset + 1000);
     if (batch.length) await env.BUCKET.delete(batch);
@@ -239,7 +397,7 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
        ), 0))
      WHERE id = ?
      RETURNING bytes_used, plan`,
-  ).bind(JSON.stringify(actualSizes), JSON.stringify(deleted), userId);
+  ).bind(JSON.stringify(accepted), JSON.stringify([...removedKeys]), userId);
   const upsertObjects = env.DB.prepare(
     `INSERT INTO object_usage (user_id, object_key, size, updated_at)
      SELECT ?, json_extract(items.value, '$.objectKey'), CAST(json_extract(items.value, '$.size') AS INTEGER), ?
@@ -248,15 +406,27 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
      ON CONFLICT(user_id, object_key) DO UPDATE SET
        size = excluded.size,
        updated_at = excluded.updated_at`,
-  ).bind(userId, now, JSON.stringify(actualSizes));
+  ).bind(userId, now, JSON.stringify(accepted));
   const removeObjects = env.DB.prepare(
     `DELETE FROM object_usage
      WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))`,
-  ).bind(userId, JSON.stringify(deleted));
+  ).bind(userId, JSON.stringify([...removedKeys]));
+  const removeReservations = env.DB.prepare(
+    `DELETE FROM upload_reservations
+     WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))`,
+  ).bind(userId, uploadedJson);
 
-  const results = await env.DB.batch([usageUpdate, upsertObjects, removeObjects]);
+  const results = await env.DB.batch([usageUpdate, upsertObjects, removeObjects, removeReservations]);
   const postCommit = results[0]?.results?.[0] as { bytes_used: number; plan: PlanId | null } | undefined;
   if (!postCommit) throw new StorageError(404, 'not_found', 'account not found');
+  const rejectedObjectKeys = uploaded.filter((objectKey) => rejected.has(objectKey));
+  if (rejectedObjectKeys.length > 0) {
+    return Response.json({
+      error: { code: 'quota_exceeded', message: 'storage quota exceeded' },
+      rejectedObjectKeys,
+      usage: { bytesUsed: postCommit.bytes_used, quotaBytes: quotaFor(postCommit.plan) },
+    }, { status: 413 });
+  }
   return Response.json({
     usage: { bytesUsed: postCommit.bytes_used, quotaBytes: quotaFor(postCommit.plan) },
   });
@@ -285,24 +455,23 @@ function pendingCutoff(): string {
   return new Date(Date.now() - MULTIPART_PENDING_WINDOW_MS).toISOString();
 }
 
-async function getMultipartReservation(env: Env, userId: string, cutoff: string): Promise<MultipartReservationRow> {
+async function getMultipartReservation(env: Env, userId: string, cutoff: string, now: string): Promise<MultipartReservationRow> {
   const row = await env.DB.prepare(
     `SELECT
        (SELECT COUNT(*) FROM multipart_uploads WHERE user_id = ? AND status = 'pending' AND created_at >= ?) AS pending_count,
-       COALESCE(SUM(size), 0) AS pending_bytes
-     FROM multipart_uploads
-     WHERE user_id = ? AND status = 'pending' AND created_at >= ?`,
+       (SELECT COALESCE(SUM(size), 0) FROM multipart_uploads WHERE user_id = ? AND status = 'pending' AND created_at >= ?) AS pending_bytes,
+       COALESCE((SELECT SUM(reserved_size) FROM upload_reservations WHERE user_id = ? AND expires_at > ?), 0) AS single_put_bytes`,
   )
-    .bind(userId, cutoff, userId, cutoff)
+    .bind(userId, cutoff, userId, cutoff, userId, now)
     .first<MultipartReservationRow>();
-  return row ?? { pending_count: 0, pending_bytes: 0 };
+  return row ?? { pending_count: 0, pending_bytes: 0, single_put_bytes: 0 };
 }
 
 function checkMultipartCapacity(user: UserStorageRow, reservation: MultipartReservationRow, size: number): void {
   if (reservation.pending_count >= MAX_PENDING_MULTIPARTS) {
     throw new StorageError(429, 'rate_limited', 'too many pending multipart uploads');
   }
-  if (user.bytes_used + reservation.pending_bytes + size > quotaFor(user.plan)) {
+  if (user.bytes_used + reservation.single_put_bytes + reservation.pending_bytes + size > quotaFor(user.plan)) {
     throw new StorageError(413, 'quota_exceeded', 'storage quota exceeded');
   }
 }
@@ -343,7 +512,8 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
   }
 
   const cutoff = pendingCutoff();
-  const reservation = await getMultipartReservation(env, userId, cutoff);
+  const reservationNow = new Date().toISOString();
+  const reservation = await getMultipartReservation(env, userId, cutoff, reservationNow);
   checkMultipartCapacity(user, reservation, size);
 
   const r2Key = `u/${userId}/${objectKey}`;
@@ -360,7 +530,10 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
            AND bytes_used + ? + COALESCE((
              SELECT SUM(size) FROM multipart_uploads
              WHERE user_id = ? AND status = 'pending' AND created_at >= ?
-           ), 0) <= ?
+            ), 0) + COALESCE((
+              SELECT SUM(reserved_size) FROM upload_reservations
+              WHERE user_id = ? AND expires_at > ?
+            ), 0) <= ?
        )
          AND (SELECT COUNT(*) FROM multipart_uploads
               WHERE user_id = ? AND status = 'pending' AND created_at >= ?) < ?`,
@@ -377,6 +550,8 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
         size,
         userId,
         cutoff,
+        userId,
+        reservationNow,
         quotaFor(user.plan),
         userId,
         cutoff,
@@ -388,7 +563,7 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
         'SELECT id, plan, subscription_status, bytes_used FROM users WHERE id = ?',
       ).bind(userId).first<UserStorageRow>();
       if (!latestUser) throw new StorageError(404, 'not_found', 'account not found');
-      const latest = await getMultipartReservation(env, userId, cutoff);
+      const latest = await getMultipartReservation(env, userId, cutoff, new Date().toISOString());
       checkMultipartCapacity(latestUser, latest, size);
       throw new StorageError(404, 'not_found', 'account not found');
     }
@@ -478,21 +653,44 @@ async function verifyMultipartPart(env: Env, message: string, signature: string)
   }
 }
 
+async function findOwnedMultipartUpload(
+  env: Env,
+  userId: string,
+  objectKey: string,
+  uploadId: string,
+): Promise<MultipartUploadRow | null> {
+  return env.DB.prepare(
+    `SELECT upload_id, user_id, object_key, size, part_size, part_count, status, created_at
+     FROM multipart_uploads
+     WHERE upload_id = ? AND user_id = ? AND object_key = ?`,
+  )
+    .bind(uploadId, userId, objectKey)
+    .first<MultipartUploadRow>();
+}
+
 async function requireOwnedPendingUpload(
   env: Env,
   userId: string,
   objectKey: string,
   uploadId: string,
 ): Promise<MultipartUploadRow> {
-  const upload = await env.DB.prepare(
-    `SELECT upload_id, user_id, object_key, size, part_size, part_count, status, created_at
-     FROM multipart_uploads
-     WHERE upload_id = ? AND user_id = ? AND object_key = ? AND status = 'pending'`,
-  )
-    .bind(uploadId, userId, objectKey)
-    .first<MultipartUploadRow>();
-  if (!upload) throw new StorageError(404, 'not_found', 'upload not found');
+  const upload = await findOwnedMultipartUpload(env, userId, objectKey, uploadId);
+  if (!upload || upload.status !== 'pending') throw new StorageError(404, 'not_found', 'upload not found');
   return upload;
+}
+
+async function requireMultipartAccess(env: Env, userId: string, upload: MultipartUploadRow): Promise<void> {
+  const user = await env.DB.prepare(
+    'SELECT id, plan, subscription_status, bytes_used FROM users WHERE id = ?',
+  ).bind(userId).first<UserStorageRow>();
+  if (!user) throw new StorageError(401, 'unauthorized', 'unauthorized');
+  if (!isSubscriptionUsable(user.subscription_status)) {
+    throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
+  }
+  const createdAt = Date.parse(upload.created_at);
+  if (!Number.isFinite(createdAt) || Date.now() - createdAt > MULTIPART_PENDING_WINDOW_MS) {
+    throw new StorageError(400, 'invalid_request', 'multipart upload has expired');
+  }
 }
 
 async function handleMultipartPartUrls(req: Request, env: Env): Promise<Response> {
@@ -502,6 +700,7 @@ async function handleMultipartPartUrls(req: Request, env: Env): Promise<Response
   const objectKey = requireObjectKey(value.objectKey);
   const uploadId = requireUploadId(value.uploadId);
   const upload = await requireOwnedPendingUpload(env, userId, objectKey, uploadId);
+  await requireMultipartAccess(env, userId, upload);
   const partNumbers = requirePartNumbers(value.partNumbers, upload.part_count);
   const exp = Math.floor(Date.now() / 1000) + MULTIPART_URL_TTL_SECONDS;
   const requestUrl = new URL(req.url);
@@ -595,21 +794,37 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
   if (!isRecord(value)) throw new StorageError(400, 'invalid_request', 'invalid request');
   const objectKey = requireObjectKey(value.objectKey);
   const uploadId = requireUploadId(value.uploadId);
-  const upload = await requireOwnedPendingUpload(env, userId, objectKey, uploadId);
-  const parts = parseMultipartCompleteParts(value.parts, upload.part_count);
+  const upload = await findOwnedMultipartUpload(env, userId, objectKey, uploadId);
+  if (!upload || upload.status === 'aborted') throw new StorageError(404, 'not_found', 'upload not found');
+  await requireMultipartAccess(env, userId, upload);
 
-  try {
-    await env.BUCKET.resumeMultipartUpload(`u/${userId}/${objectKey}`, uploadId).complete(parts);
-  } catch {
-    throw new StorageError(400, 'invalid_request', 'multipart upload could not be completed');
+  const r2Key = `u/${userId}/${objectKey}`;
+  if (upload.status === 'completed') {
+    const completedObject = await env.BUCKET.head(r2Key);
+    if (!completedObject) throw new StorageError(404, 'not_found', 'completed object not found');
+    if (!Number.isSafeInteger(completedObject.size) || completedObject.size < 0) throw new Error('invalid R2 object size');
+    return Response.json({ size: completedObject.size });
   }
 
-  const object = await env.BUCKET.head(`u/${userId}/${objectKey}`);
+  const parts = parseMultipartCompleteParts(value.parts, upload.part_count);
+
+  let object: { size: number } | null | undefined;
+  try {
+    await env.BUCKET.resumeMultipartUpload(r2Key, uploadId).complete(parts);
+  } catch (error) {
+    if (!isMissingR2MultipartUpload(error)) {
+      throw new StorageError(400, 'invalid_request', 'multipart upload could not be completed');
+    }
+    object = await env.BUCKET.head(r2Key);
+    if (!object) throw new StorageError(400, 'invalid_request', 'multipart upload could not be completed');
+  }
+
+  object ??= await env.BUCKET.head(r2Key);
   const actualSize = object?.size ?? -1;
   if (!Number.isSafeInteger(actualSize) || actualSize !== upload.size) {
     let cleanupFailed = false;
     try {
-      await env.BUCKET.delete(`u/${userId}/${objectKey}`);
+      await env.BUCKET.delete(r2Key);
     } catch {
       cleanupFailed = true;
     }
@@ -624,10 +839,35 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
     if (cleanupFailed) throw new Error('multipart cleanup failed');
     throw new StorageError(400, 'invalid_request', 'completed object size did not match');
   }
-  const updated = await env.DB.prepare(
-    "UPDATE multipart_uploads SET status = 'completed' WHERE upload_id = ? AND user_id = ? AND status = 'pending'",
-  ).bind(uploadId, userId).run();
-  if (updated.meta.changes === 0) throw new StorageError(404, 'not_found', 'upload not found');
+  const completedAt = new Date().toISOString();
+  const reservationExpiresAt = new Date(Date.parse(completedAt) + 60 * 60 * 1000).toISOString();
+  const finalized = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO upload_reservations (user_id, object_key, reserved_size, created_at, expires_at)
+       SELECT ?, ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM multipart_uploads
+         WHERE upload_id = ? AND user_id = ? AND status = 'pending'
+       )
+       ON CONFLICT(user_id, object_key) DO UPDATE SET
+         reserved_size = excluded.reserved_size,
+         created_at = excluded.created_at,
+         expires_at = excluded.expires_at`,
+    ).bind(userId, objectKey, actualSize, completedAt, reservationExpiresAt, uploadId, userId),
+    env.DB.prepare(
+      "UPDATE multipart_uploads SET status = 'completed' WHERE upload_id = ? AND user_id = ? AND status = 'pending'",
+    ).bind(uploadId, userId),
+  ]);
+  if (finalized[1]?.meta.changes !== 1) {
+    const current = await findOwnedMultipartUpload(env, userId, objectKey, uploadId);
+    if (current?.status === 'completed') {
+      const completedObject = await env.BUCKET.head(r2Key);
+      if (!completedObject) throw new StorageError(404, 'not_found', 'completed object not found');
+      if (!Number.isSafeInteger(completedObject.size) || completedObject.size < 0) throw new Error('invalid R2 object size');
+      return Response.json({ size: completedObject.size });
+    }
+    throw new StorageError(404, 'not_found', 'upload not found');
+  }
   return Response.json({ size: actualSize });
 }
 
@@ -656,6 +896,16 @@ async function handleMultipartAbort(req: Request, env: Env): Promise<Response> {
     "UPDATE multipart_uploads SET status = 'aborted' WHERE upload_id = ? AND user_id = ? AND status = 'pending'",
   ).bind(uploadId, userId).run();
   return new Response(null, { status: 200 });
+}
+
+export async function sweepExpiredReservations(env: Env, now: Date): Promise<void> {
+  const cutoff = now.toISOString();
+  const expired = await env.DB.prepare(
+    `SELECT user_id, object_key, reserved_size, created_at, expires_at
+     FROM upload_reservations WHERE expires_at <= ?`,
+  ).bind(cutoff).all<ExpiredUploadReservationRow>();
+  await deleteExpiredOversizedObjects(env, expired.results);
+  await env.DB.prepare('DELETE FROM upload_reservations WHERE expires_at <= ?').bind(cutoff).run();
 }
 
 export async function handleStorage(req: Request, env: Env, _ctx: ExecutionContext): Promise<Response | null> {
