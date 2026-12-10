@@ -1,4 +1,5 @@
 import {
+  PLAN_QUOTA_BYTES,
   isSubscriptionUsable,
   type ApiErrorCode,
   type AuthedUser,
@@ -17,6 +18,9 @@ const UPSTREAM_TIMEOUT_MS = 15_000;
 const MAX_TOKENS = 2_048;
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 export const MAX_REQUEST_BODY_BYTES = 1_024 * 1_024;
+export const MAX_REQUEST_INPUT_CHARS = 60_000;
+export const MONTHLY_INPUT_CHAR_BUDGET = 20_000_000;
+export const LLM_PROMPT_VERSION = 'backup-classifier-v1';
 
 /** Fixed invocation limit because Env has no minute-limit variable. */
 export const DEFAULT_MINUTE_CALL_LIMIT = 10;
@@ -38,15 +42,17 @@ export interface LlmCacheStore {
   put(cacheKey: string, entry: LlmCacheEntry): Promise<void>;
 }
 
-export type UsageReservation = 'ok' | 'monthly' | 'minute';
+export type UsageReservation = 'ok' | 'monthly' | 'input_budget' | 'minute';
 
 export interface LlmUsageStore {
-  /** Reserve one upstream invocation, atomically at the store boundary. */
+  /** Reserve one upstream invocation and its input characters atomically at the store boundary. */
   reserve(input: {
     userId: string;
     monthKey: string;
     minuteKey: string;
     monthlyLimit: number;
+    inputChars: number;
+    monthlyInputBudget: number;
     minuteLimit: number;
     now: number;
   }): Promise<UsageReservation>;
@@ -118,7 +124,11 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
     } catch {
       return errorResponse('internal', 'Internal error', 500);
     }
-    if (!subscription || !isSubscriptionUsable(subscription.status)) {
+    if (
+      !subscription ||
+      !isSubscriptionUsable(subscription.status) ||
+      !isPlanId(subscription.plan)
+    ) {
       return errorResponse('subscription_inactive', 'Subscription inactive', 402);
     }
 
@@ -146,7 +156,12 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
     try {
       const cacheLookups = await Promise.all(
         validation.value.items.map(async (item, index): Promise<CacheHit | null> => {
-          const cacheKey = await hash(buildCacheMaterial(item));
+          const cacheKey = await buildCacheKey(
+            item,
+            user.userId,
+            env.LLM_MODEL,
+            hash,
+          );
           const cached = await deps.cacheStore.get(cacheKey, now);
           if (!cached || !isValidCacheEntry(cached, now)) {
             return null;
@@ -173,6 +188,8 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
       return errorResponse('llm_budget_exceeded', 'LLM budget exceeded', 429);
     }
 
+    const inputChars = inputCharacterCount(uncachedItems);
+
     let reservation: UsageReservation;
     try {
       reservation = await reserveUsage(
@@ -181,11 +198,15 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
         now,
         monthlyLimit,
         minuteLimit,
+        inputChars,
       );
     } catch {
       return errorResponse('internal', 'Internal error', 500);
     }
     if (reservation === 'monthly') {
+      return errorResponse('llm_budget_exceeded', 'LLM budget exceeded', 429);
+    }
+    if (reservation === 'input_budget') {
       return errorResponse('llm_budget_exceeded', 'LLM budget exceeded', 429);
     }
     if (reservation === 'minute') {
@@ -203,6 +224,8 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
         await cacheValidatedResults(
           deps.cacheStore,
           hash,
+          user.userId,
+          env.LLM_MODEL,
           validation.value.items,
           uncachedItems,
           upstreamResults,
@@ -314,16 +337,25 @@ export class D1LlmUsageStore implements LlmUsageStore {
     monthKey: string;
     minuteKey: string;
     monthlyLimit: number;
+    inputChars: number;
+    monthlyInputBudget: number;
     minuteLimit: number;
     now: number;
   }): Promise<UsageReservation> {
+    if (!Number.isSafeInteger(input.inputChars) || input.inputChars < 0) {
+      throw new RangeError('invalid LLM input character count');
+    }
+    if (input.inputChars > input.monthlyInputBudget) return 'input_budget';
+    if (!Number.isSafeInteger(input.monthlyLimit) || input.monthlyLimit < 1) return 'monthly';
+    if (!Number.isSafeInteger(input.minuteLimit) || input.minuteLimit < 1) return 'minute';
     const row = await this.db
       .prepare(
         `INSERT INTO llm_usage
-           (user_id, month_key, month_count, minute_key, minute_count, updated_at)
-         VALUES (?1, ?2, 1, ?3, 1, ?4)
+           (user_id, month_key, month_count, monthly_input_chars, minute_key, minute_count, updated_at)
+         VALUES (?1, ?2, 1, ?3, ?4, 1, ?5)
          ON CONFLICT(user_id, month_key) DO UPDATE SET
            month_count = llm_usage.month_count + 1,
+           monthly_input_chars = llm_usage.monthly_input_chars + excluded.monthly_input_chars,
            minute_key = excluded.minute_key,
            minute_count = CASE
              WHEN llm_usage.minute_key = excluded.minute_key
@@ -331,35 +363,42 @@ export class D1LlmUsageStore implements LlmUsageStore {
              ELSE 1
            END,
            updated_at = excluded.updated_at
-         WHERE llm_usage.month_count < ?5
+         WHERE llm_usage.month_count < ?6
+           AND llm_usage.monthly_input_chars + excluded.monthly_input_chars <= ?7
            AND (
              llm_usage.minute_key <> excluded.minute_key
-             OR llm_usage.minute_count < ?6
+             OR llm_usage.minute_count < ?8
            )
-         RETURNING month_count, minute_count`,
+         RETURNING month_count, monthly_input_chars, minute_count`,
       )
       .bind(
         input.userId,
         input.monthKey,
+        input.inputChars,
         input.minuteKey,
         input.now,
         input.monthlyLimit,
+        input.monthlyInputBudget,
         input.minuteLimit,
       )
-      .first<{ month_count: number; minute_count: number }>();
+      .first<{ month_count: number; monthly_input_chars: number; minute_count: number }>();
     if (row) return 'ok';
 
     // The failed reservation did not mutate either counter. This read only
     // classifies the already-rejected request for the contract response.
     const current = await this.db
       .prepare(
-        `SELECT month_count, minute_key, minute_count
+        `SELECT month_count, monthly_input_chars, minute_key, minute_count
          FROM llm_usage
          WHERE user_id = ?1 AND month_key = ?2`,
       )
       .bind(input.userId, input.monthKey)
-      .first<{ month_count: number; minute_key: string; minute_count: number }>();
-    return current && current.month_count >= input.monthlyLimit ? 'monthly' : 'minute';
+      .first<{ month_count: number; monthly_input_chars: number; minute_key: string; minute_count: number }>();
+    if (current && current.month_count >= input.monthlyLimit) return 'monthly';
+    if (current && current.monthly_input_chars + input.inputChars > input.monthlyInputBudget) {
+      return 'input_budget';
+    }
+    return 'minute';
   }
 }
 
@@ -412,6 +451,7 @@ function validateRequest(
   }
 
   const items: LlmClassifyItem[] = [];
+  let inputChars = 0;
   for (const rawItem of value.items) {
     if (!isRecord(rawItem)) {
       return { ok: false };
@@ -432,6 +472,8 @@ function validateRequest(
     ) {
       return { ok: false };
     }
+    inputChars += path.length + ext.length + parentDir.length;
+    if (inputChars > MAX_REQUEST_INPUT_CHARS) return { ok: false };
     items.push({ path, ext, size, parentDir });
   }
   return { ok: true, value: { items } };
@@ -443,6 +485,7 @@ async function reserveUsage(
   now: number,
   monthlyLimit: number,
   minuteLimit: number,
+  inputChars: number,
 ): Promise<UsageReservation> {
   const date = new Date(now);
   return usageStore.reserve({
@@ -452,6 +495,8 @@ async function reserveUsage(
       date.getUTCDate(),
     )}T${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}Z`,
     monthlyLimit,
+    inputChars,
+    monthlyInputBudget: MONTHLY_INPUT_CHAR_BUDGET,
     minuteLimit,
     now,
   });
@@ -510,6 +555,8 @@ async function classifyWithAnthropic(
 async function cacheValidatedResults(
   cacheStore: LlmCacheStore,
   hash: HashFunction,
+  userId: string,
+  model: string,
   items: LlmClassifyItem[],
   uncachedItems: Array<LlmClassifyItem & { index: number }>,
   results: ValidatedModelResult[],
@@ -521,7 +568,7 @@ async function cacheValidatedResults(
       .filter((result) => uncachedIndexes.has(result.index))
       .map(async (result) => {
         const item = items[result.index];
-        const cacheKey = await hash(buildCacheMaterial(item));
+        const cacheKey = await buildCacheKey(item, userId, model, hash);
         await cacheStore.put(cacheKey, {
           verdict: result.verdict,
           confidence: result.confidence,
@@ -612,12 +659,32 @@ function buildResponse(
   return { results };
 }
 
-function buildCacheMaterial(item: LlmClassifyItem): string {
-  return [
-    item.ext.toLowerCase(),
-    normalizeParentDirectory(item.parentDir),
-    sizeBand(item.size),
-  ].join('\u001f');
+async function buildCacheKey(
+  item: LlmClassifyItem,
+  userId: string,
+  model: string,
+  hash: HashFunction,
+): Promise<string> {
+  const basenameHash = await hash(normalizeBasename(item.path));
+  const material = JSON.stringify({
+    userId,
+    basenameHash,
+    ext: item.ext.trim().toLowerCase(),
+    parentDir: normalizeParentDirectory(item.parentDir),
+    sizeBand: sizeBand(item.size),
+    model,
+    promptVersion: LLM_PROMPT_VERSION,
+  });
+  return `u:${userId}:${await hash(material)}`;
+}
+
+function normalizeBasename(path: string): string {
+  const segments = path.replaceAll('\\', '/').split('/');
+  return (segments.at(-1) ?? '').trim().normalize('NFKC').toLowerCase();
+}
+
+function inputCharacterCount(items: readonly LlmClassifyItem[]): number {
+  return items.reduce((total, item) => total + item.path.length + item.parentDir.length + item.ext.length, 0);
 }
 
 function normalizeParentDirectory(parentDir: string): string {
@@ -665,6 +732,10 @@ function isAnthropicTextBlock(value: unknown): value is AnthropicTextBlock {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isPlanId(value: unknown): value is keyof typeof PLAN_QUOTA_BYTES {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(PLAN_QUOTA_BYTES, value);
 }
 
 function parsePositiveInteger(value: unknown): number | null {

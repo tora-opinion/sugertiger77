@@ -9,6 +9,7 @@ export interface FakeUser {
   plan: 'basic' | 'plus' | 'pro' | null;
   subscription_status: 'none' | 'trialing' | 'active' | 'past_due' | 'canceled';
   stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
   current_period_end: string | null;
   bytes_used: number;
 }
@@ -100,6 +101,8 @@ export class FakeD1 {
   readonly attempts = new Map<string, FakeAttempt>();
   readonly objectUsage = new Map<string, FakeObjectUsage>();
   readonly multipartUploads = new Map<string, FakeMultipartUploadRow>();
+  readonly llmUsage = new Map<string, { month_count: number; monthly_input_chars: number }>();
+  readonly llmCache = new Set<string>();
   readonly executed: Array<{ sql: string; values: unknown[] }> = [];
 
   prepare(sql: string): FakeStatement {
@@ -111,6 +114,7 @@ export class FakeD1 {
     const attempts = copy(this.attempts);
     const objectUsage = copy(this.objectUsage);
     const multipartUploads = copy(this.multipartUploads);
+    const llmUsage = copy(this.llmUsage);
     try {
       return statements.map((statement) => this.execute(statement.boundSql, statement.boundValues));
     } catch (error) {
@@ -118,6 +122,7 @@ export class FakeD1 {
       this.replaceMap(this.attempts, attempts);
       this.replaceMap(this.objectUsage, objectUsage);
       this.replaceMap(this.multipartUploads, multipartUploads);
+      this.replaceMap(this.llmUsage, llmUsage);
       throw error;
     }
   }
@@ -132,6 +137,7 @@ export class FakeD1 {
       plan: 'basic',
       subscription_status: 'active',
       stripe_customer_id: null,
+      stripe_subscription_id: null,
       current_period_end: null,
       bytes_used: 0,
       ...overrides,
@@ -152,6 +158,9 @@ export class FakeD1 {
     if (normalized.startsWith('select count, window_started_at from login_attempts')) {
       const attempt = this.attempts.get(String(values[0]));
       return result(attempt ? [{ count: attempt.count, window_started_at: attempt.window_started_at }] : []);
+    }
+    if (normalized.startsWith('select key from login_attempts')) {
+      return result([...this.attempts.keys()].map((key) => ({ key })));
     }
     if (normalized.startsWith('select id, password_hash, password_salt from users where email')) {
       const user = [...this.users.values()].find((item) => item.email === values[0]);
@@ -191,6 +200,17 @@ export class FakeD1 {
     if (normalized.startsWith('select email from users where id')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{ email: user.email }] : []);
+    }
+    if (normalized.startsWith('select stripe_customer_id, stripe_subscription_id from users where id')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{
+        stripe_customer_id: user.stripe_customer_id,
+        stripe_subscription_id: user.stripe_subscription_id,
+      }] : []);
+    }
+    if (normalized.startsWith('select stripe_subscription_id from users where id')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{ stripe_subscription_id: user.stripe_subscription_id }] : []);
     }
     if (normalized.startsWith('select id from users where id')) {
       const user = this.users.get(String(values[0]));
@@ -286,6 +306,7 @@ export class FakeD1 {
         plan: null,
         subscription_status: 'none',
         stripe_customer_id: null,
+        stripe_subscription_id: null,
         current_period_end: null,
         bytes_used: 0,
       });
@@ -311,6 +332,20 @@ export class FakeD1 {
       for (const [key, attempt] of this.attempts) {
         if (attempt.window_started_at <= cutoff) {
           this.attempts.delete(key);
+          changes += 1;
+        }
+      }
+      return result([], changes);
+    }
+    if (normalized.startsWith('delete from llm_usage where user_id')) {
+      return result([], Number(this.llmUsage.delete(String(values[0]))));
+    }
+    if (normalized.startsWith('delete from llm_cache where cache_key like')) {
+      const prefix = String(values[0]).replace(/%$/, '');
+      let changes = 0;
+      for (const key of this.llmCache) {
+        if (key.startsWith(prefix)) {
+          this.llmCache.delete(key);
           changes += 1;
         }
       }
@@ -371,6 +406,14 @@ export class FakeD1 {
       }
       return result([], Number(changed));
     }
+    if (normalized.startsWith('update users set password_hash')) {
+      const [passwordHash, passwordSalt, userId] = values.map(String);
+      const user = this.users.get(userId);
+      if (!user) return result();
+      user.password_hash = passwordHash;
+      user.password_salt = passwordSalt;
+      return result([], 1);
+    }
     if (normalized.startsWith('update users set ')) {
       const match = normalized.match(/^update users set (.+) where id = \?$/);
       if (!match) throw new Error(`unsupported fake SQL: ${normalized}`);
@@ -382,6 +425,7 @@ export class FakeD1 {
         plan: 'plan',
         subscription_status: 'subscription_status',
         stripe_customer_id: 'stripe_customer_id',
+        stripe_subscription_id: 'stripe_subscription_id',
         current_period_end: 'current_period_end',
       };
       assignments.forEach((assignment, index) => {
@@ -391,7 +435,6 @@ export class FakeD1 {
       });
       return result([], 1);
     }
-
     throw new Error(`unsupported fake SQL: ${normalized}`);
   }
 

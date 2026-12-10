@@ -3,6 +3,7 @@ import type Stripe from 'stripe';
 import type { SubscriptionRecord, SubscriptionStore } from 'r2-vault-contracts';
 import type { Env } from '../../src/env.js';
 import {
+  cancelStripeSubscriptionsForAccount,
   createBillingHandler,
   createMemoryStripeEventStore,
   type BillingClock,
@@ -51,6 +52,7 @@ function makeRecord(
 
 class MemorySubscriptionStore implements SubscriptionStore {
   private readonly records = new Map<string, SubscriptionRecord>();
+  readonly stripeSubscriptionIds = new Map<string, string | null>();
   readonly updates: Array<{
     userId: string;
     patch: Partial<Omit<SubscriptionRecord, 'userId'>>;
@@ -86,6 +88,10 @@ class MemorySubscriptionStore implements SubscriptionStore {
     return userId === TEST_USER_ID ? 'buyer@example.test' : null;
   }
 
+  async updateStripeSubscriptionId(userId: string, subscriptionId: string | null): Promise<void> {
+    this.stripeSubscriptionIds.set(userId, subscriptionId);
+  }
+
   async current(): Promise<SubscriptionRecord> {
     const record = await this.get(TEST_USER_ID);
     if (!record) throw new Error('missing test user');
@@ -103,12 +109,19 @@ interface StripeCalls {
   webhookSecret: string | null;
   webhookTolerance: number | undefined;
   webhookCryptoProvider: Stripe.CryptoProvider | undefined;
+  retrievedSubscriptionIds: string[];
+  canceledSubscriptionIds: string[];
+  subscriptionListParams: Array<{ customer: string; status: 'all'; limit: number; starting_after?: string }>;
 }
 
 function makeStripeFixture(): {
   stripe: StripeLikeClient;
   calls: StripeCalls;
   setEvent: (event: Stripe.Event) => void;
+  setSubscription: (id: string, response: unknown) => void;
+  setRetrieveError: (id: string, error: unknown) => void;
+  setListedSubscriptions: (subscriptions: unknown[]) => void;
+  setCancelError: (error: unknown) => void;
   rejectWebhook: () => void;
 } {
   const calls: StripeCalls = {
@@ -121,9 +134,15 @@ function makeStripeFixture(): {
     webhookSecret: null,
     webhookTolerance: undefined,
     webhookCryptoProvider: undefined,
+    retrievedSubscriptionIds: [],
+    canceledSubscriptionIds: [],
+    subscriptionListParams: [],
   };
   let event: Stripe.Event | null = null;
   let reject = false;
+  let listedSubscriptions: unknown[] = [];
+  let cancelError: unknown = null;
+  const subscriptions = new Map<string, { response?: unknown; error?: unknown }>();
   const stripe: StripeLikeClient = {
     customers: {
       create: async (params, options) => {
@@ -148,6 +167,24 @@ function makeStripeFixture(): {
         },
       },
     },
+    subscriptions: {
+      retrieve: async (subscriptionId) => {
+        calls.retrievedSubscriptionIds.push(subscriptionId);
+        const stored = subscriptions.get(subscriptionId);
+        if (stored?.error !== undefined) throw stored.error;
+        if (stored?.response !== undefined) return structuredClone(stored.response);
+        throw Object.assign(new Error('No such subscription'), { statusCode: 404, code: 'resource_missing' });
+      },
+      cancel: async (subscriptionId) => {
+        if (cancelError !== null) throw cancelError;
+        calls.canceledSubscriptionIds.push(subscriptionId);
+        return {};
+      },
+      list: async (params) => {
+        calls.subscriptionListParams.push(params);
+        return { data: structuredClone(listedSubscriptions), has_more: false };
+      },
+    },
     webhooks: {
       constructEventAsync: async (payload, signature, secret, tolerance, cryptoProvider) => {
         calls.webhookBody = payload;
@@ -167,6 +204,27 @@ function makeStripeFixture(): {
     setEvent: (nextEvent) => {
       event = nextEvent;
       reject = false;
+      const raw: unknown = nextEvent.data.object;
+      if (
+        raw !== null && typeof raw === 'object' &&
+        typeof (raw as Record<string, unknown>).id === 'string' &&
+        Array.isArray(((raw as Record<string, unknown>).items as Record<string, unknown> | undefined)?.data)
+      ) {
+        const id = (raw as Record<string, unknown>).id as string;
+        subscriptions.set(id, { response: raw });
+      }
+    },
+    setSubscription: (id, response) => {
+      subscriptions.set(id, { response });
+    },
+    setRetrieveError: (id, error) => {
+      subscriptions.set(id, { error });
+    },
+    setListedSubscriptions: (nextSubscriptions) => {
+      listedSubscriptions = structuredClone(nextSubscriptions);
+    },
+    setCancelError: (error) => {
+      cancelError = error;
     },
     rejectWebhook: () => {
       reject = true;
@@ -234,10 +292,13 @@ function subscriptionObject(
   status: string,
   price: string,
   currentPeriodEnd = 1_800_000_000,
+  id = 'sub_123',
 ): Record<string, unknown> {
   return {
+    id,
     customer,
     status,
+    current_period_end: currentPeriodEnd,
     items: {
       data: [{ price: { id: price }, current_period_end: currentPeriodEnd }],
     },
@@ -252,6 +313,20 @@ async function billingResponse(
   const response = await handler(req, env, {} as ExecutionContext);
   if (response === null) throw new Error('expected billing response');
   return response;
+}
+
+function makeDeletionEnv(customerId: string, subscriptionId: string | null): Env {
+  const DB = {
+    prepare: (_sql: string) => ({
+      bind: (..._values: unknown[]) => ({
+        first: async <T>() => ({
+          stripe_customer_id: customerId,
+          stripe_subscription_id: subscriptionId,
+        } as T),
+      }),
+    }),
+  } as unknown as D1Database;
+  return makeEnv({ DB });
 }
 
 describe('billing checkout and portal', () => {
@@ -343,6 +418,29 @@ describe('billing checkout and portal', () => {
     const failure = await billingResponse(noCustomer, request('/v1/billing/portal'));
     expect(failure.status).toBe(400);
     expect(await json(failure)).toMatchObject({ error: { code: 'invalid_request' } });
+  });
+});
+
+describe('account subscription cancellation', () => {
+  it('cancels the stored subscription and lists legacy customer subscriptions when no id is stored', async () => {
+    const fixture = makeStripeFixture();
+    fixture.setSubscription('sub_stored', subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_basic', 1_800_000_000, 'sub_stored'));
+    await cancelStripeSubscriptionsForAccount(TEST_USER_ID, makeDeletionEnv(TEST_CUSTOMER_ID, 'sub_stored'), fixture.stripe);
+    expect(fixture.calls.canceledSubscriptionIds).toEqual(['sub_stored']);
+    expect(fixture.calls.subscriptionListParams).toEqual([
+      { customer: TEST_CUSTOMER_ID, status: 'all', limit: 100 },
+    ]);
+
+    const legacy = makeStripeFixture();
+    legacy.setListedSubscriptions([
+      subscriptionObject(TEST_CUSTOMER_ID, 'trialing', 'price_plus', 1_800_000_000, 'sub_legacy_active'),
+      subscriptionObject(TEST_CUSTOMER_ID, 'canceled', 'price_basic', 1_800_000_000, 'sub_legacy_canceled'),
+    ]);
+    await cancelStripeSubscriptionsForAccount(TEST_USER_ID, makeDeletionEnv(TEST_CUSTOMER_ID, null), legacy.stripe);
+    expect(legacy.calls.subscriptionListParams).toEqual([
+      { customer: TEST_CUSTOMER_ID, status: 'all', limit: 100 },
+    ]);
+    expect(legacy.calls.canceledSubscriptionIds).toEqual(['sub_legacy_active']);
   });
 });
 
@@ -512,21 +610,108 @@ describe('billing webhook', () => {
     fixture.setEvent(
       webhookEvent(
         'customer.subscription.deleted',
-        { customer: { id: TEST_CUSTOMER_ID } },
+        subscriptionObject(TEST_CUSTOMER_ID, 'canceled', 'price_plus', 1_810_000_000),
         'evt_deleted',
         300,
       ),
     );
     expect((await billingResponse(handler, request('/v1/billing/webhook', 'deleted', { 'Stripe-Signature': 'ok' }))).status).toBe(200);
-    expect(await store.current()).toMatchObject({ plan: null, status: 'canceled', currentPeriodEnd: null });
+    expect(await store.current()).toMatchObject({ plan: 'plus', status: 'canceled', currentPeriodEnd: '2027-05-11T01:46:40.000Z' });
     expect(store.updates.map((item) => item.patch)).toEqual([
-      { plan: 'basic', status: 'active', currentPeriodEnd: '2027-01-15T08:00:00.000Z' },
-      { plan: 'plus', status: 'past_due', currentPeriodEnd: '2027-05-11T01:46:40.000Z' },
-      { plan: null, status: 'canceled', currentPeriodEnd: null },
+      { plan: 'basic', status: 'active', currentPeriodEnd: '2027-01-15T08:00:00.000Z', stripeCustomerId: TEST_CUSTOMER_ID },
+      { plan: 'plus', status: 'past_due', currentPeriodEnd: '2027-05-11T01:46:40.000Z', stripeCustomerId: TEST_CUSTOMER_ID },
+      { plan: 'plus', status: 'canceled', currentPeriodEnd: '2027-05-11T01:46:40.000Z', stripeCustomerId: TEST_CUSTOMER_ID },
     ]);
   });
 
-  it('sets invoice.payment_failed to past_due while preserving plan and period', async () => {
+  it('uses the latest retrieved state for out-of-order events created in the same second', async () => {
+    const fixture = makeStripeFixture();
+    const store = new MemorySubscriptionStore([makeRecord({ stripeCustomerId: TEST_CUSTOMER_ID })]);
+    const handler = createBillingHandler(makeDependencies(store, fixture));
+    const latest = subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_pro', 1_893_456_000);
+    const oldPayload = subscriptionObject(TEST_CUSTOMER_ID, 'past_due', 'price_basic', 1_800_000_000);
+
+    fixture.setEvent(webhookEvent('customer.subscription.updated', oldPayload, 'evt_same_second_a', 900));
+    fixture.setSubscription('sub_123', latest);
+    expect((await billingResponse(handler, request('/v1/billing/webhook', 'first', { 'Stripe-Signature': 'ok' }))).status).toBe(200);
+
+    fixture.setEvent(webhookEvent('customer.subscription.updated', oldPayload, 'evt_same_second_b', 900));
+    fixture.setSubscription('sub_123', latest);
+    expect((await billingResponse(handler, request('/v1/billing/webhook', 'second', { 'Stripe-Signature': 'ok' }))).status).toBe(200);
+
+    expect(await store.current()).toMatchObject({
+      plan: 'pro',
+      status: 'active',
+      currentPeriodEnd: '2030-01-01T00:00:00.000Z',
+    });
+    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123', 'sub_123']);
+    expect(store.stripeSubscriptionIds.get(TEST_USER_ID)).toBe('sub_123');
+  });
+
+  it('stores a null plan when the retrieved Stripe price is unknown', async () => {
+    const fixture = makeStripeFixture();
+    const store = new MemorySubscriptionStore([makeRecord({ stripeCustomerId: TEST_CUSTOMER_ID })]);
+    const handler = createBillingHandler(makeDependencies(store, fixture));
+    fixture.setEvent(webhookEvent(
+      'customer.subscription.updated',
+      subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_unrecognized'),
+      'evt_unknown_price',
+      350,
+    ));
+
+    const response = await billingResponse(handler, request('/v1/billing/webhook', 'unknown-price', { 'Stripe-Signature': 'ok' }));
+
+    expect(response.status).toBe(200);
+    expect(await store.current()).toMatchObject({ plan: null, status: 'active' });
+  });
+
+  it('maps a missing retrieved subscription to canceled', async () => {
+    const fixture = makeStripeFixture();
+    const store = new MemorySubscriptionStore([makeRecord({
+      stripeCustomerId: TEST_CUSTOMER_ID,
+      plan: 'plus',
+      status: 'active',
+    })]);
+    const handler = createBillingHandler(makeDependencies(store, fixture));
+    fixture.setEvent(webhookEvent(
+      'customer.subscription.deleted',
+      { id: 'sub_missing', customer: TEST_CUSTOMER_ID },
+      'evt_deleted_missing',
+      351,
+    ));
+
+    const response = await billingResponse(handler, request('/v1/billing/webhook', 'missing', { 'Stripe-Signature': 'ok' }));
+
+    expect(response.status).toBe(200);
+    expect(await store.current()).toMatchObject({ plan: null, status: 'canceled', currentPeriodEnd: null });
+    expect(store.stripeSubscriptionIds.get(TEST_USER_ID)).toBe('sub_missing');
+  });
+
+  it('retries non-missing retrieve failures instead of completing the event', async () => {
+    const fixture = makeStripeFixture();
+    const store = new MemorySubscriptionStore([makeRecord({ stripeCustomerId: TEST_CUSTOMER_ID })]);
+    const handler = createBillingHandler(makeDependencies(store, fixture));
+    const event = webhookEvent(
+      'customer.subscription.updated',
+      subscriptionObject(TEST_CUSTOMER_ID, 'past_due', 'price_basic', 1_800_000_000, 'sub_retry'),
+      'evt_retrieve_retry',
+      352,
+    );
+    fixture.setEvent(event);
+    fixture.setRetrieveError('sub_retry', new Error('Stripe unavailable'));
+    const failed = await billingResponse(handler, request('/v1/billing/webhook', 'retry-1', { 'Stripe-Signature': 'ok' }));
+    expect(failed.status).toBe(500);
+    expect(store.updates).toHaveLength(0);
+
+    fixture.setEvent(event);
+    fixture.setSubscription('sub_retry', subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_pro', 1_893_456_000, 'sub_retry'));
+    const retried = await billingResponse(handler, request('/v1/billing/webhook', 'retry-2', { 'Stripe-Signature': 'ok' }));
+    expect(retried.status).toBe(200);
+    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_retry', 'sub_retry']);
+    expect(await store.current()).toMatchObject({ plan: 'pro', status: 'active' });
+  });
+
+  it('retrieves the invoice subscription instead of trusting the event as final state', async () => {
     const fixture = makeStripeFixture();
     const store = new MemorySubscriptionStore([
       makeRecord({
@@ -545,6 +730,7 @@ describe('billing webhook', () => {
         400,
       ),
     );
+    fixture.setSubscription('sub_123', subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_pro', 1_893_456_000));
 
     const response = await billingResponse(
       handler,
@@ -554,9 +740,24 @@ describe('billing webhook', () => {
     expect(response.status).toBe(200);
     expect(await store.current()).toMatchObject({
       plan: 'pro',
-      status: 'past_due',
+      status: 'active',
       currentPeriodEnd: '2030-01-01T00:00:00.000Z',
     });
+    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123']);
+  });
+
+  it('ignores invoice.payment_failed when it has no subscription id', async () => {
+    const fixture = makeStripeFixture();
+    const store = new MemorySubscriptionStore([makeRecord({ stripeCustomerId: TEST_CUSTOMER_ID, status: 'active' })]);
+    const handler = createBillingHandler(makeDependencies(store, fixture));
+    fixture.setEvent(webhookEvent('invoice.payment_failed', { customer: TEST_CUSTOMER_ID }, 'evt_no_sub', 401));
+
+    const response = await billingResponse(handler, request('/v1/billing/webhook', 'invoice-no-sub', { 'Stripe-Signature': 'ok' }));
+
+    expect(response.status).toBe(200);
+    expect(await store.current()).toMatchObject({ status: 'active' });
+    expect(fixture.calls.retrievedSubscriptionIds).toHaveLength(0);
+    expect(store.updates).toHaveLength(0);
   });
 
   it('is idempotent for the same event id', async () => {

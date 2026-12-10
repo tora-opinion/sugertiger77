@@ -2,17 +2,19 @@ import { PLAN_QUOTA_BYTES } from 'r2-vault-contracts';
 import type { AuthedUser, PlanId, SubscriptionRecord, SubscriptionStore } from 'r2-vault-contracts';
 import type { Env } from '../env.js';
 
+// Cloudflare Workers reject Web Crypto PBKDF2 calls above 100,000 iterations.
 const PBKDF2_ITERATIONS = 100_000;
 const PASSWORD_BYTES = 32;
 const SALT_BYTES = 16;
 const JWT_TTL_SECONDS = 30 * 24 * 60 * 60;
 const LOGIN_WINDOW_SECONDS = 15 * 60;
-const MAX_LOGIN_FAILURES = 5;
+const MAX_PAIR_LOGIN_FAILURES = 5;
+const MAX_EMAIL_LOGIN_FAILURES = 10;
+const MAX_IP_LOGIN_FAILURES = 30;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const EMAIL_PATTERN = /^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+$/i;
 const encoder = new TextEncoder();
 const DUMMY_SALT = new Uint8Array(SALT_BYTES);
-const DUMMY_HASH = new Uint8Array(PASSWORD_BYTES);
 
 type AuthErrorCode = 'invalid_request' | 'unauthorized' | 'rate_limited' | 'not_found' | 'internal';
 
@@ -115,14 +117,51 @@ function fromHex(value: string): Uint8Array | null {
   return bytes;
 }
 
-async function hashPassword(password: string, salt: Uint8Array): Promise<Uint8Array> {
+async function hashPassword(
+  password: string,
+  salt: Uint8Array,
+  iterations = PBKDF2_ITERATIONS,
+): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt: ownedBuffer(salt), iterations: PBKDF2_ITERATIONS },
+    { name: 'PBKDF2', hash: 'SHA-256', salt: ownedBuffer(salt), iterations },
     key,
     PASSWORD_BYTES * 8,
   );
   return new Uint8Array(bits);
+}
+
+interface ParsedPasswordHash {
+  salt: Uint8Array;
+  hash: Uint8Array;
+  iterations: number;
+  needsRehash: boolean;
+}
+
+function encodePasswordHash(salt: Uint8Array, hash: Uint8Array): string {
+  return `pbkdf2-sha256$${PBKDF2_ITERATIONS}$${toHex(salt)}$${toHex(hash)}`;
+}
+
+function parsePasswordHash(passwordHash: string, passwordSalt: string): ParsedPasswordHash | null {
+  if (passwordHash.startsWith('pbkdf2-sha256$')) {
+    const parts = passwordHash.split('$');
+    if (parts.length !== 4 || !/^[1-9][0-9]*$/.test(parts[1])) return null;
+    const iterations = Number(parts[1]);
+    const salt = fromHex(parts[2]);
+    const hash = fromHex(parts[3]);
+    if (
+      !Number.isSafeInteger(iterations) ||
+      iterations > PBKDF2_ITERATIONS ||
+      !salt || salt.length !== SALT_BYTES ||
+      !hash || hash.length !== PASSWORD_BYTES
+    ) return null;
+    return { salt, hash, iterations, needsRehash: iterations !== PBKDF2_ITERATIONS };
+  }
+
+  const salt = fromHex(passwordSalt);
+  const hash = fromHex(passwordHash);
+  if (!salt || salt.length !== SALT_BYTES || !hash || hash.length !== PASSWORD_BYTES) return null;
+  return { salt, hash, iterations: PBKDF2_ITERATIONS, needsRehash: true };
 }
 
 function ownedBuffer(bytes: Uint8Array): ArrayBuffer {
@@ -241,6 +280,14 @@ function emailIpKey(email: string, ip: string): string {
   return JSON.stringify([email, ip]);
 }
 
+function loginAttemptKeys(email: string, ip: string): Array<{ key: string; limit: number }> {
+  return [
+    { key: emailIpKey(email, ip), limit: MAX_PAIR_LOGIN_FAILURES },
+    { key: `email:${email}`, limit: MAX_EMAIL_LOGIN_FAILURES },
+    { key: `ip:${ip}`, limit: MAX_IP_LOGIN_FAILURES },
+  ];
+}
+
 function quotaFor(plan: PlanId | null): number {
   return plan && Object.prototype.hasOwnProperty.call(PLAN_QUOTA_BYTES, plan) ? PLAN_QUOTA_BYTES[plan] : 0;
 }
@@ -256,7 +303,7 @@ async function handleRegister(req: Request, env: Env): Promise<Response> {
     await env.DB.prepare(
       'INSERT INTO users (id, email, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)',
     )
-      .bind(userId, email, toHex(passwordHash), toHex(salt), createdAt)
+      .bind(userId, email, encodePasswordHash(salt, passwordHash), toHex(salt), createdAt)
       .run();
   } catch (error) {
     if (String(error).toLowerCase().includes('unique constraint failed: users.email')) {
@@ -270,16 +317,21 @@ async function handleRegister(req: Request, env: Env): Promise<Response> {
 
 async function handleLogin(req: Request, env: Env): Promise<Response> {
   const { email, password } = normalizeAuthBody(await readJson(req));
-  const ip = req.headers.get('CF-Connecting-IP')?.trim() || 'unknown';
-  const attemptKey = emailIpKey(email, ip);
+  const rawIp = req.headers.get('CF-Connecting-IP')?.trim() || 'unknown';
+  const ip = rawIp.length <= 128 ? rawIp : 'invalid-ip';
+  const attemptKeys = loginAttemptKeys(email, ip);
   const now = Math.floor(Date.now() / 1000);
   await env.DB.prepare('DELETE FROM login_attempts WHERE window_started_at <= ?')
     .bind(now - LOGIN_WINDOW_SECONDS)
     .run();
-  const prior = await env.DB.prepare('SELECT count, window_started_at FROM login_attempts WHERE key = ?')
-    .bind(attemptKey)
-    .first<{ count: number; window_started_at: number }>();
-  if (prior && now < prior.window_started_at + LOGIN_WINDOW_SECONDS && prior.count >= MAX_LOGIN_FAILURES) {
+  const priorAttempts = await Promise.all(attemptKeys.map(({ key }) =>
+    env.DB.prepare('SELECT count, window_started_at FROM login_attempts WHERE key = ?')
+      .bind(key)
+      .first<{ count: number; window_started_at: number }>(),
+  ));
+  if (priorAttempts.some((prior, index) =>
+    prior !== null && now < prior.window_started_at + LOGIN_WINDOW_SECONDS && prior.count >= attemptKeys[index].limit,
+  )) {
     throw new AuthError(429, 'rate_limited', 'too many login attempts');
   }
 
@@ -289,30 +341,40 @@ async function handleLogin(req: Request, env: Env): Promise<Response> {
     .bind(email)
     .first<Pick<UserRow, 'id' | 'password_hash' | 'password_salt'>>();
 
-  const salt = user ? fromHex(user.password_salt) : DUMMY_SALT;
-  const expectedHash = user ? fromHex(user.password_hash) : DUMMY_HASH;
-  const actualHash = await hashPassword(password, salt && salt.length === SALT_BYTES ? salt : DUMMY_SALT);
-  const passwordMatches = expectedHash !== null &&
-    expectedHash.length === PASSWORD_BYTES &&
-    constantTimeEqual(actualHash, expectedHash);
+  const parsedPassword = user ? parsePasswordHash(user.password_hash, user.password_salt) : null;
+  const actualHash = await hashPassword(
+    password,
+    parsedPassword?.salt ?? DUMMY_SALT,
+    parsedPassword?.iterations ?? PBKDF2_ITERATIONS,
+  );
+  const passwordMatches = parsedPassword !== null && constantTimeEqual(actualHash, parsedPassword.hash);
 
-  if (!user || !salt || salt.length !== SALT_BYTES || !passwordMatches) {
-    const result = await env.DB.prepare(
+  if (!user || !passwordMatches || !parsedPassword) {
+    const results = await env.DB.batch(attemptKeys.map(({ key }) => env.DB.prepare(
       `INSERT INTO login_attempts (key, count, window_started_at) VALUES (?, 1, ?)
        ON CONFLICT(key) DO UPDATE SET
          count = CASE WHEN login_attempts.window_started_at <= ? - ${LOGIN_WINDOW_SECONDS} THEN 1 ELSE login_attempts.count + 1 END,
          window_started_at = CASE WHEN login_attempts.window_started_at <= ? - ${LOGIN_WINDOW_SECONDS} THEN ? ELSE login_attempts.window_started_at END
        RETURNING count`,
-    )
-      .bind(attemptKey, now, now, now, now)
-      .first<{ count: number }>();
-    if ((result?.count ?? MAX_LOGIN_FAILURES + 1) > MAX_LOGIN_FAILURES) {
+    ).bind(key, now, now, now, now)));
+    if (results.some((result, index) => {
+      const row = result.results[0] as { count?: unknown } | undefined;
+      return typeof row?.count !== 'number' || row.count > attemptKeys[index].limit;
+    })) {
       throw new AuthError(429, 'rate_limited', 'too many login attempts');
     }
     throw new AuthError(401, 'unauthorized', 'invalid email or password');
   }
 
-  await env.DB.prepare('DELETE FROM login_attempts WHERE key = ?').bind(attemptKey).run();
+  if (parsedPassword.needsRehash) {
+    const newSalt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
+    const newHash = await hashPassword(password, newSalt);
+    await env.DB.prepare('UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?')
+      .bind(encodePasswordHash(newSalt, newHash), toHex(newSalt), user.id)
+      .run();
+  }
+
+  await env.DB.prepare('DELETE FROM login_attempts WHERE key = ?').bind(attemptKeys[0].key).run();
   return Response.json({ token: await issueToken(user.id, env.JWT_SECRET), userId: user.id });
 }
 
@@ -334,9 +396,29 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
   });
 }
 
-async function handleAccountDelete(req: Request, env: Env): Promise<Response> {
+type CancelStripeSubscriptions = (userId: string, env: Env) => Promise<void>;
+
+async function handleAccountDelete(
+  req: Request,
+  env: Env,
+  cancelStripeSubscriptions?: CancelStripeSubscriptions,
+): Promise<Response> {
   const user = await authenticateRequest(req, env);
   if (!user) throw new AuthError(401, 'unauthorized', 'unauthorized');
+
+  const account = await env.DB.prepare('SELECT email FROM users WHERE id = ?')
+    .bind(user.userId)
+    .first<{ email: string }>();
+  if (!account) throw new AuthError(404, 'not_found', 'account not found');
+
+  if (!cancelStripeSubscriptions) {
+    throw new AuthError(500, 'internal', 'account deletion failed');
+  }
+  try {
+    await cancelStripeSubscriptions(user.userId, env);
+  } catch {
+    throw new AuthError(502, 'internal', 'account deletion failed');
+  }
 
   const pendingUploads = await env.DB.prepare(
     "SELECT upload_id, object_key FROM multipart_uploads WHERE user_id = ? AND status = 'pending'",
@@ -366,30 +448,74 @@ async function handleAccountDelete(req: Request, env: Env): Promise<Response> {
     cursor = page.cursor;
   }
 
+  await env.DB.prepare('DELETE FROM llm_usage WHERE user_id = ?').bind(user.userId).run();
+  await env.DB.prepare('DELETE FROM llm_cache WHERE cache_key LIKE ?').bind(`u:${user.userId}:%`).run();
+
+  const attempts = await env.DB.prepare('SELECT key FROM login_attempts').all<{ key: string }>();
+  const attemptKeys = attempts.results.flatMap(({ key }) => {
+    if (key === `email:${account.email}`) return [key];
+    try {
+      const parsed: unknown = JSON.parse(key);
+      return Array.isArray(parsed) && parsed[0] === account.email ? [key] : [];
+    } catch {
+      return [];
+    }
+  });
+  for (let offset = 0; offset < attemptKeys.length; offset += 90) {
+    await env.DB.batch(attemptKeys.slice(offset, offset + 90).map((key) =>
+      env.DB.prepare('DELETE FROM login_attempts WHERE key = ?').bind(key),
+    ));
+  }
+
   const deleted = await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.userId).run();
   if (deleted.meta.changes === 0) throw new AuthError(404, 'not_found', 'account not found');
   return new Response(null, { status: 204 });
 }
 
-export async function handleAuth(req: Request, env: Env, _ctx: ExecutionContext): Promise<Response | null> {
-  const { pathname } = new URL(req.url);
-  const { method } = req;
-  try {
-    if (pathname === '/v1/auth/register' && method === 'POST') return await handleRegister(req, env);
-    if (pathname === '/v1/auth/login' && method === 'POST') return await handleLogin(req, env);
-    if (pathname === '/v1/me' && method === 'GET') return await handleMe(req, env);
-    if (pathname === '/v1/account' && method === 'DELETE') return await handleAccountDelete(req, env);
-    return null;
-  } catch (error) {
-    return errorResponse(error);
-  }
+export interface AuthHandlerOptions {
+  cancelStripeSubscriptions?: CancelStripeSubscriptions;
+}
+
+export function createAuthHandler(options: AuthHandlerOptions = {}) {
+  return async function handleAuthWithOptions(
+    req: Request,
+    env: Env,
+    _ctx: ExecutionContext,
+  ): Promise<Response | null> {
+    const { pathname } = new URL(req.url);
+    const { method } = req;
+    try {
+      if (pathname === '/v1/auth/register' && method === 'POST') return await handleRegister(req, env);
+      if (pathname === '/v1/auth/login' && method === 'POST') return await handleLogin(req, env);
+      if (pathname === '/v1/me' && method === 'GET') return await handleMe(req, env);
+      if (pathname === '/v1/account' && method === 'DELETE') {
+        return await handleAccountDelete(req, env, options.cancelStripeSubscriptions);
+      }
+      return null;
+    } catch (error) {
+      return errorResponse(error);
+    }
+  };
+}
+
+export async function handleAuth(req: Request, env: Env, ctx: ExecutionContext): Promise<Response | null> {
+  const isAccountDeletion = new URL(req.url).pathname === '/v1/account' && req.method === 'DELETE';
+  if (!isAccountDeletion) return createAuthHandler()(req, env, ctx);
+
+  const billing = await import('../billing/index.js');
+  return createAuthHandler({ cancelStripeSubscriptions: billing.cancelStripeSubscriptionsForAccount })(req, env, ctx);
 }
 
 export async function authenticate(req: Request, env: Env): Promise<AuthedUser | null> {
   return authenticateRequest(req, env);
 }
 
-export function createSubscriptionStore(env: Env): SubscriptionStore {
+export interface InternalSubscriptionStore extends SubscriptionStore {
+  getStripeSubscriptionId(userId: string): Promise<string | null>;
+  updateStripeSubscriptionId(userId: string, subscriptionId: string | null): Promise<void>;
+}
+
+export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
   const find = async (where: 'id' | 'stripe_customer_id', value: string): Promise<SubscriptionRecord | null> => {
     const row = await env.DB.prepare(
       `SELECT id, plan, subscription_status, stripe_customer_id, current_period_end FROM users WHERE ${where} = ?`,
@@ -443,6 +569,18 @@ export function createSubscriptionStore(env: Env): SubscriptionStore {
     async getEmail(userId) {
       const row = await env.DB.prepare('SELECT email FROM users WHERE id = ?').bind(userId).first<{ email: string }>();
       return row?.email ?? null;
+    },
+    async getStripeSubscriptionId(userId) {
+      const row = await env.DB.prepare('SELECT stripe_subscription_id FROM users WHERE id = ?')
+        .bind(userId)
+        .first<{ stripe_subscription_id: string | null }>();
+      return row?.stripe_subscription_id ?? null;
+    },
+    async updateStripeSubscriptionId(userId, subscriptionId) {
+      const result = await env.DB.prepare('UPDATE users SET stripe_subscription_id = ? WHERE id = ?')
+        .bind(subscriptionId, userId)
+        .run();
+      if (result.meta.changes === 0) throw new Error('user does not exist');
     },
   };
 }

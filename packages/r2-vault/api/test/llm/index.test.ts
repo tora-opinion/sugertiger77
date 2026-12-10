@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('r2-vault-contracts', () => ({
+  PLAN_QUOTA_BYTES: { basic: 1, plus: 1, pro: 1 },
   isSubscriptionUsable: (status: string) => status === 'active' || status === 'trialing',
 }));
 
@@ -12,7 +13,10 @@ import type {
 import type { Env } from '../../src/env.js';
 import {
   createLlmHandler,
+  LLM_PROMPT_VERSION,
   MAX_REQUEST_BODY_BYTES,
+  MAX_REQUEST_INPUT_CHARS,
+  MONTHLY_INPUT_CHAR_BUDGET,
   type LlmCacheEntry,
   type LlmCacheStore,
   type LlmHandlerDeps,
@@ -43,6 +47,7 @@ class MemoryCacheStore implements LlmCacheStore {
 
 class MemoryUsageStore implements LlmUsageStore {
   public monthCount = 0;
+  public monthlyInputChars = 0;
   public minuteCount = 0;
   public reserveCalls = 0;
   private monthKey: string | null = null;
@@ -53,6 +58,8 @@ class MemoryUsageStore implements LlmUsageStore {
     monthKey: string;
     minuteKey: string;
     monthlyLimit: number;
+    inputChars: number;
+    monthlyInputBudget: number;
     minuteLimit: number;
     now: number;
   }): Promise<UsageReservation> {
@@ -64,6 +71,7 @@ class MemoryUsageStore implements LlmUsageStore {
 
     if (this.monthKey !== null && this.monthKey !== input.monthKey) {
       this.monthCount = 0;
+      this.monthlyInputChars = 0;
       this.minuteCount = 0;
       this.minuteKey = null;
     }
@@ -73,20 +81,27 @@ class MemoryUsageStore implements LlmUsageStore {
     if (this.monthCount >= input.monthlyLimit) {
       return 'monthly';
     }
+    if (this.monthlyInputChars + input.inputChars > input.monthlyInputBudget) {
+      return 'input_budget';
+    }
     if (currentMinuteCount >= input.minuteLimit) {
       return 'minute';
     }
     this.monthCount += 1;
+    this.monthlyInputChars += input.inputChars;
     this.minuteKey = input.minuteKey;
     this.minuteCount = currentMinuteCount + 1;
     return 'ok';
   }
 }
 
-function makeSubscriptionStore(status: SubscriptionStatus = 'active'): SubscriptionStore {
+function makeSubscriptionStore(
+  status: SubscriptionStatus = 'active',
+  plan: SubscriptionRecord['plan'] = 'basic',
+): SubscriptionStore {
   const record: SubscriptionRecord = {
     userId: 'user-1',
-    plan: 'basic',
+    plan,
     status,
     stripeCustomerId: null,
     currentPeriodEnd: null,
@@ -147,6 +162,8 @@ function makeHandler(options: {
   fetch?: typeof fetch;
   authenticate?: LlmHandlerDeps['authenticate'];
   minuteLimit?: number;
+  plan?: SubscriptionRecord['plan'];
+  hash?: LlmHandlerDeps['hash'];
   useDefaultHash?: boolean;
 } = {}) {
   const usage = options.usage ?? new MemoryUsageStore();
@@ -154,12 +171,18 @@ function makeHandler(options: {
   const fetch = options.fetch ?? makeFetch(() => anthropicResponse('{"results":[]}')).fetch;
   const handler = createLlmHandler({
     authenticate: options.authenticate ?? (async () => ({ userId: 'user-1' })),
-    subscriptionStore: makeSubscriptionStore(options.status ?? 'active'),
+    subscriptionStore: makeSubscriptionStore(
+      options.status ?? 'active',
+      options.plan === undefined ? 'basic' : options.plan,
+    ),
     fetch,
     clock: () => NOW,
     usageStore: usage,
     cacheStore: cache,
-    hash: options.useDefaultHash ? undefined : async (value) => value,
+    hash: options.hash ?? (options.useDefaultHash ? undefined : async (value) => {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+      return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    }),
     minuteLimit: options.minuteLimit,
   });
   return { handler, usage, cache };
@@ -220,6 +243,18 @@ describe('LLM proxy', () => {
     });
   });
 
+  it.each([
+    ['null plan', null],
+    ['invalid plan', 'enterprise' as unknown as SubscriptionRecord['plan']],
+  ])('rejects an active subscription with a %s', async (_label, plan) => {
+    const { handler } = makeHandler({ status: 'active', plan });
+    const response = await invoke(handler, { items: [] });
+    expect(response.status).toBe(402);
+    expect(await responseJson(response)).toEqual({
+      error: { code: 'subscription_inactive', message: 'Subscription inactive' },
+    });
+  });
+
   it('rejects malformed bodies and item fields', async () => {
     const cases: unknown[] = [
       { items: new Array(101).fill({ path: 'x', ext: '.txt', size: 1, parentDir: 'x' }) },
@@ -242,6 +277,26 @@ describe('LLM proxy', () => {
         });
       }
     }
+  });
+
+  it('rejects a request whose combined path, parent, and extension text exceeds the cap', async () => {
+    const upstream = makeFetch(() => anthropicResponse('{"results":[]}'));
+    const { handler, usage } = makeHandler({ fetch: upstream.fetch });
+    const item = {
+      path: 'p'.repeat(1_024),
+      ext: 'e'.repeat(64),
+      size: 1,
+      parentDir: 'd'.repeat(1_024),
+    };
+    expect(item.path.length + item.ext.length + item.parentDir.length).toBe(2_112);
+    expect(29 * 2_112).toBeGreaterThan(MAX_REQUEST_INPUT_CHARS);
+    const response = await invoke(handler, { items: new Array(29).fill(item) });
+    expect(response.status).toBe(400);
+    expect(await responseJson(response)).toEqual({
+      error: { code: 'invalid_request', message: 'Invalid request' },
+    });
+    expect(usage.reserveCalls).toBe(0);
+    expect(upstream.calls).toHaveLength(0);
   });
 
   it('rejects an oversized body before parsing ignored fields or calling upstream', async () => {
@@ -274,10 +329,11 @@ describe('LLM proxy', () => {
 
   it('accepts 100 items and rejects 101 items', async () => {
     const upstream = makeFetch(() => anthropicResponse('{"results":[]}'));
-    const { handler } = makeHandler({ fetch: upstream.fetch });
+    const { handler, usage } = makeHandler({ fetch: upstream.fetch });
     const item = { path: 'file', ext: '.txt', size: 1, parentDir: '/tmp' };
     const accepted = await invoke(handler, { items: new Array(100).fill(item) });
     expect(accepted.status).toBe(200);
+    expect(usage.monthlyInputChars).toBe(100 * (item.path.length + item.parentDir.length + item.ext.length));
     expect(upstream.calls).toHaveLength(1);
 
     const rejected = await invoke(handler, { items: new Array(101).fill(item) });
@@ -296,6 +352,24 @@ describe('LLM proxy', () => {
     expect(await responseJson(response)).toEqual({
       error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' },
     });
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it('enforces the monthly input character budget without consuming either reservation', async () => {
+    const usage = new MemoryUsageStore();
+    usage.monthlyInputChars = MONTHLY_INPUT_CHAR_BUDGET - 5;
+    const upstream = makeFetch(() => anthropicResponse('{"results":[]}'));
+    const { handler } = makeHandler({ fetch: upstream.fetch, usage });
+    const response = await invoke(handler, {
+      items: [{ path: 'a', ext: '.txt', size: 1, parentDir: '/tmp' }],
+    });
+    expect(response.status).toBe(429);
+    expect(await responseJson(response)).toEqual({
+      error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' },
+    });
+    expect(usage.monthCount).toBe(0);
+    expect(usage.monthlyInputChars).toBe(MONTHLY_INPUT_CHAR_BUDGET - 5);
+    expect(usage.minuteCount).toBe(0);
     expect(upstream.calls).toHaveLength(0);
   });
 
@@ -344,28 +418,29 @@ describe('LLM proxy', () => {
     expect(usage.minuteCount).toBe(0);
   });
 
-  it('uses the cache across usernames and does not reserve a cache-only request', async () => {
+  it('separates cache verdicts by user and does not reserve cache-only requests', async () => {
     const upstream = makeFetch(() => anthropicResponse('{"results":[{"index":0,"verdict":"keep","confidence":0.9}]}'));
     const cache = new MemoryCacheStore();
     const usage = new MemoryUsageStore();
     const first = makeHandler({ fetch: upstream.fetch, cache, usage });
     const firstResponse = await invoke(first.handler, {
-      items: [{ path: 'C:\\Users\\Alice\\Documents\\photo.jpg', ext: '.JPG', size: 10, parentDir: 'C:\\Users\\Alice\\Documents' }],
+      items: [{ path: 'C:\\Users\\Alice\\Documents\\photo.jpg', ext: '.jpg', size: 10, parentDir: 'C:\\Users\\Alice\\Documents' }],
     });
     expect(firstResponse.status).toBe(200);
     expect(usage.reserveCalls).toBe(1);
     expect([...cache.rows.keys()].some((key) => key.includes('Alice'))).toBe(false);
 
-    const second = makeHandler({ fetch: upstream.fetch, cache, usage });
+    const second = makeHandler({ fetch: upstream.fetch, cache, usage, authenticate: async () => ({ userId: 'user-2' }) });
     const secondResponse = await invoke(second.handler, {
-      items: [{ path: 'C:\\Users\\Bob\\Documents\\other.jpg', ext: '.jpg', size: 10, parentDir: 'C:\\Users\\Bob\\Documents' }],
+      items: [{ path: 'C:\\Users\\Alice\\Documents\\photo.jpg', ext: '.jpg', size: 10, parentDir: 'C:\\Users\\Alice\\Documents' }],
     });
     expect(secondResponse.status).toBe(200);
     expect(await responseJson(secondResponse)).toEqual({
-      results: [{ path: 'C:\\Users\\Bob\\Documents\\other.jpg', verdict: 'keep', confidence: 0.9 }],
+      results: [{ path: 'C:\\Users\\Alice\\Documents\\photo.jpg', verdict: 'keep', confidence: 0.9 }],
     });
-    expect(upstream.calls).toHaveLength(1);
-    expect(usage.reserveCalls).toBe(1);
+    expect(upstream.calls).toHaveLength(2);
+    expect(usage.reserveCalls).toBe(2);
+    expect([...cache.rows.keys()].every((key) => key.startsWith('u:user-'))).toBe(true);
   });
 
   it('expires cache entries after 30 days', async () => {
@@ -394,20 +469,50 @@ describe('LLM proxy', () => {
     const usage = new MemoryUsageStore();
     const first = makeHandler({ fetch: upstream.fetch, cache, usage });
     await invoke(first.handler, {
-      items: [{ path: '/Users/Alice/Documents/photo.jpg', ext: '.jpg', size: 10, parentDir: '/Users/Alice/Documents' }],
+      items: [{ path: '/Users/Alice/Documents/Photo.JPG', ext: '.jpg', size: 10, parentDir: '/Users/Alice/Documents' }],
     });
 
     const second = makeHandler({ fetch: upstream.fetch, cache, usage });
     const response = await invoke(second.handler, {
-      items: [{ path: '/Users/Bob/Documents/other.jpg', ext: '.JPG', size: 10, parentDir: '/Users/Bob/Documents' }],
+      items: [{ path: '/Users/Bob/Documents/photo.jpg', ext: '.JPG', size: 10, parentDir: '/Users/Bob/Documents' }],
     });
 
     expect(response.status).toBe(200);
     expect(await responseJson(response)).toEqual({
-      results: [{ path: '/Users/Bob/Documents/other.jpg', verdict: 'keep', confidence: 0.9 }],
+      results: [{ path: '/Users/Bob/Documents/photo.jpg', verdict: 'keep', confidence: 0.9 }],
     });
     expect(upstream.calls).toHaveLength(1);
     expect(usage.reserveCalls).toBe(1);
+    expect(usage.monthlyInputChars).toBe(
+      '/Users/Alice/Documents/Photo.JPG'.length +
+      '/Users/Alice/Documents'.length +
+      '.jpg'.length,
+    );
+  });
+
+  it('separates cache entries by normalized basename, model id, and prompt version', async () => {
+    const upstream = makeFetch(() => anthropicResponse('{"results":[{"index":0,"verdict":"skip","confidence":0.5}]}'));
+    const cache = new MemoryCacheStore();
+    const hashInputs: string[] = [];
+    const hash: NonNullable<LlmHandlerDeps['hash']> = async (value) => {
+      hashInputs.push(value);
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+      return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    };
+    const first = makeHandler({ fetch: upstream.fetch, cache, hash });
+    const item = { path: '/Users/Alice/Documents/photo.jpg', ext: '.jpg', size: 20, parentDir: '/Users/Alice/Documents' };
+    await invoke(first.handler, { items: [item] });
+
+    await invoke(first.handler, {
+      items: [{ ...item, path: '/Users/Alice/Documents/other.jpg' }],
+    });
+    await invoke(first.handler, { items: [item] }, undefined, undefined, { ...makeEnv(), LLM_MODEL: 'other-model' });
+
+    const material = hashInputs.find((input) => input.includes('"promptVersion"'));
+    expect(material).toBeDefined();
+    expect(JSON.parse(material!).promptVersion).toBe(LLM_PROMPT_VERSION);
+    expect(upstream.calls).toHaveLength(3);
+    expect([...cache.rows.keys()].every((key) => !key.includes('photo.jpg') && !key.includes('other.jpg'))).toBe(true);
   });
 
   it('uses a 64-character lowercase SHA-256 cache key by default', async () => {
@@ -421,7 +526,7 @@ describe('LLM proxy', () => {
 
     expect(response.status).toBe(200);
     expect([...cache.rows.keys()]).toHaveLength(1);
-    expect([...cache.rows.keys()][0]).toMatch(/^[0-9a-f]{64}$/);
+    expect([...cache.rows.keys()][0]).toMatch(/^u:user-1:[0-9a-f]{64}$/);
   });
 
   it('projects only contract metadata and carries injection-like paths as data', async () => {
