@@ -1,4 +1,3 @@
-// 担当A: スキャナ + 選別エンジン。このファイルとサブディレクトリ classify/ 配下だけ編集してよい。
 import type {
   Classification,
   FileEntry,
@@ -6,6 +5,8 @@ import type {
   Platform,
   UserRules,
 } from 'r2-vault-contracts';
+import { createClassifierImpl } from './classifier.js';
+import { listScanRootsImpl, scanImpl } from './scanner.js';
 
 export interface ScanOptions {
   platform: Platform;
@@ -15,8 +16,12 @@ export interface ScanOptions {
 }
 
 /** 全ドライブ(Windows)/ルート(macOS)を走査。シンボリックリンクは辿らない */
-export declare function listScanRoots(platform: Platform): Promise<string[]>;
-export declare function scan(roots: string[], opts: ScanOptions): AsyncIterable<FileEntry>;
+export function listScanRoots(platform: Platform): Promise<string[]> {
+  return listScanRootsImpl(platform);
+}
+export function scan(roots: string[], opts: ScanOptions): AsyncIterable<FileEntry> {
+  return scanImpl(roots, opts);
+}
 
 export interface ClassifierOptions {
   platform: Platform;
@@ -28,4 +33,13 @@ export interface ClassifierOptions {
 export interface Classifier {
   classify(entries: FileEntry[]): Promise<Classification[]>;
 }
-export declare function createClassifier(opts: ClassifierOptions): Classifier;
+export function createClassifier(opts: ClassifierOptions): Classifier {
+  return createClassifierImpl(opts);
+}
+
+export {
+  PRUNED_DIRECTORY_NAMES,
+  PRUNED_PATH_PATTERNS,
+  shouldPruneDirectory,
+} from './scanner.js';
+export { globMatch, normalizeClassifierPath } from './paths.js';
