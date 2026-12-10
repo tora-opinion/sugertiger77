@@ -1,11 +1,860 @@
 // 担当E: Stripe課金。このファイルと billing/ 配下だけ編集してよい。
+import Stripe from 'stripe';
+import type {
+  AuthedUser,
+  PlanId,
+  SubscriptionRecord,
+  SubscriptionStatus,
+  SubscriptionStore,
+} from 'r2-vault-contracts';
+import { authenticate, createSubscriptionStore } from '../auth/index.js';
 import type { Env } from '../env.js';
+
+const PLAN_IDS: readonly PlanId[] = ['basic', 'plus', 'pro'];
+const STATE_EVENT_TYPES = new Set([
+  'customer.subscription.created',
+  'customer.subscription.updated',
+  'customer.subscription.deleted',
+  'invoice.payment_failed',
+]);
+const BILLING_PATHS = new Set([
+  '/v1/billing/checkout',
+  '/v1/billing/portal',
+  '/v1/billing/webhook',
+]);
+
+type Authenticator = (req: Request, env: Env) => Promise<AuthedUser | null>;
+
+export interface BillingClock {
+  now(): number;
+}
+
+export interface StripeLikeClient {
+  customers: {
+    create(
+      params: Stripe.CustomerCreateParams,
+      options?: Stripe.RequestOptions,
+    ): Promise<Stripe.Customer>;
+  };
+  checkout: {
+    sessions: {
+      create(params: Stripe.Checkout.SessionCreateParams): Promise<Stripe.Checkout.Session>;
+    };
+  };
+  billingPortal: {
+    sessions: {
+      create(params: Stripe.BillingPortal.SessionCreateParams): Promise<Stripe.BillingPortal.Session>;
+    };
+  };
+  webhooks: {
+    constructEventAsync(
+      payload: string,
+      signature: string,
+      secret: string,
+      tolerance?: number,
+      cryptoProvider?: Stripe.CryptoProvider,
+    ): Promise<Stripe.Event>;
+  };
+}
+
+export interface StripeEventRecord {
+  id: string;
+  eventCreated: number;
+  eventType: string;
+  customerId: string | null;
+}
+
+export type StripeEventClaim = 'claimed' | 'processed' | 'stale' | 'in_progress';
+
+/**
+ * A processed event store is deliberately separate from SubscriptionStore.
+ * It gives tests an in-memory implementation and production a D1 implementation.
+ */
+export interface StripeEventStore {
+  claim(event: StripeEventRecord): Promise<StripeEventClaim>;
+  complete(eventId: string, processedAt: number): Promise<void>;
+  release(eventId: string): Promise<void>;
+}
+
+export interface BillingDependencies {
+  authenticate: Authenticator;
+  store: SubscriptionStore;
+  stripe: StripeLikeClient;
+  eventStore?: StripeEventStore;
+  clock?: BillingClock;
+  webhookCryptoProvider?: Stripe.CryptoProvider;
+}
+
+export type BillingHandler = (
+  req: Request,
+  env: Env,
+  ctx: ExecutionContext,
+) => Promise<Response | null>;
+
+class BillingInputError extends Error {}
+class BillingConfigurationError extends Error {}
+
+const systemClock: BillingClock = { now: () => Date.now() };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isPlanId(value: unknown): value is PlanId {
+  return typeof value === 'string' && PLAN_IDS.includes(value as PlanId);
+}
+
+function orderingCustomerId(event: StripeEventRecord): string | null {
+  return STATE_EVENT_TYPES.has(event.eventType) ? event.customerId : null;
+}
+
+function apiError(
+  status: number,
+  code: 'unauthorized' | 'invalid_request' | 'internal',
+  message: string,
+): Response {
+  return Response.json({ error: { code, message } }, { status });
+}
+
+function methodNotAllowed(): Response {
+  return apiError(405, 'invalid_request', 'method not allowed');
+}
+
+function internalError(): Response {
+  return apiError(500, 'internal', 'internal error');
+}
+
+function ok(): Response {
+  return Response.json({ received: true }, { status: 200 });
+}
+
+function priceIds(env: Env): Record<PlanId, string> {
+  const prices: Record<PlanId, string> = {
+    basic: env.STRIPE_PRICE_BASIC,
+    plus: env.STRIPE_PRICE_PLUS,
+    pro: env.STRIPE_PRICE_PRO,
+  };
+
+  for (const plan of PLAN_IDS) {
+    if (!isNonEmptyString(prices[plan])) {
+      throw new BillingConfigurationError('stripe price is not configured');
+    }
+  }
+  return prices;
+}
+
+function appUrl(env: Env, path: string): string {
+  if (!isNonEmptyString(env.APP_URL)) {
+    throw new BillingConfigurationError('app url is not configured');
+  }
+  try {
+    const base = new URL(env.APP_URL);
+    if (base.protocol !== 'https:' && base.protocol !== 'http:') {
+      throw new Error('unsupported app url protocol');
+    }
+    return new URL(path, base).toString();
+  } catch {
+    throw new BillingConfigurationError('app url is invalid');
+  }
+}
+
+function readOptionalString(record: Record<string, unknown>, key: string): string | null {
+  const value = record[key];
+  if (value === undefined || value === null) return null;
+  if (!isNonEmptyString(value)) throw new BillingInputError('invalid webhook payload');
+  return value;
+}
+
+function readMetadata(value: unknown): Record<string, string> {
+  if (value === undefined || value === null) return {};
+  if (!isRecord(value)) throw new BillingInputError('invalid webhook payload');
+
+  const metadata: Record<string, string> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item !== 'string') throw new BillingInputError('invalid webhook payload');
+    metadata[key] = item;
+  }
+  return metadata;
+}
+
+function readCustomerId(value: unknown, required: boolean): string | null {
+  if (value === undefined || value === null) {
+    if (required) throw new BillingInputError('invalid webhook payload');
+    return null;
+  }
+  if (isNonEmptyString(value)) return value;
+  if (isRecord(value)) {
+    const id = value.id;
+    if (isNonEmptyString(id)) return id;
+  }
+  throw new BillingInputError('invalid webhook payload');
+}
+
+function periodEnd(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new BillingInputError('invalid webhook payload');
+  }
+  const date = new Date(value * 1000);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function subscriptionStatus(value: string): SubscriptionStatus {
+  switch (value) {
+    case 'active':
+      return 'active';
+    case 'trialing':
+      return 'trialing';
+    case 'past_due':
+      return 'past_due';
+    case 'canceled':
+      return 'canceled';
+    case 'incomplete':
+    case 'unpaid':
+    case 'paused':
+      return 'past_due';
+    case 'incomplete_expired':
+      return 'canceled';
+    default:
+      return 'canceled';
+  }
+}
+
+function priceIdFromItem(value: unknown): string {
+  if (!isRecord(value)) throw new BillingInputError('invalid webhook payload');
+  const price = value.price;
+  if (isNonEmptyString(price)) return price;
+  if (isRecord(price) && isNonEmptyString(price.id)) return price.id;
+  throw new BillingInputError('invalid webhook payload');
+}
+
+function planForPrice(priceId: string, prices: Record<PlanId, string>): PlanId | null {
+  for (const plan of PLAN_IDS) {
+    if (prices[plan] === priceId) return plan;
+  }
+  return null;
+}
+
+interface ParsedCheckoutEvent {
+  kind: 'checkout';
+  customerId: string | null;
+  clientReferenceId: string | null;
+  metadata: Record<string, string>;
+}
+
+interface ParsedSubscriptionEvent {
+  kind: 'subscription';
+  customerId: string;
+  userIdFromMetadata: string | null;
+  patch: Pick<SubscriptionRecord, 'plan' | 'status' | 'currentPeriodEnd'>;
+}
+
+interface ParsedInvoiceEvent {
+  kind: 'invoice';
+  customerId: string;
+}
+
+interface ParsedUnknownEvent {
+  kind: 'unknown';
+  customerId: null;
+}
+
+type ParsedWebhookEvent =
+  | ParsedCheckoutEvent
+  | ParsedSubscriptionEvent
+  | ParsedInvoiceEvent
+  | ParsedUnknownEvent;
+
+interface ValidatedWebhookEvent {
+  id: string;
+  created: number;
+  type: string;
+  object: Record<string, unknown>;
+}
+
+function validateEvent(event: Stripe.Event): ValidatedWebhookEvent {
+  const raw: unknown = event;
+  if (!isRecord(raw)) throw new BillingInputError('invalid webhook payload');
+
+  const id = raw.id;
+  const created = raw.created;
+  const type = raw.type;
+  const data = raw.data;
+  if (
+    !isNonEmptyString(id) ||
+    typeof created !== 'number' ||
+    !Number.isSafeInteger(created) ||
+    created < 0 ||
+    !isNonEmptyString(type) ||
+    !isRecord(data) ||
+    !isRecord(data.object)
+  ) {
+    throw new BillingInputError('invalid webhook payload');
+  }
+
+  return { id, created, type, object: data.object };
+}
+
+function parseEvent(
+  event: ValidatedWebhookEvent,
+  env: Env,
+): ParsedWebhookEvent {
+  switch (event.type) {
+    case 'checkout.session.completed': {
+      const customerId = readCustomerId(event.object.customer, false);
+      const clientReferenceId = readOptionalString(event.object, 'client_reference_id');
+      const metadata = readMetadata(event.object.metadata);
+      return { kind: 'checkout', customerId, clientReferenceId, metadata };
+    }
+    case 'customer.subscription.created':
+    case 'customer.subscription.updated': {
+      const customerId = readCustomerId(event.object.customer, true);
+      if (customerId === null) throw new BillingInputError('invalid webhook payload');
+      const items = event.object.items;
+      if (!isRecord(items) || !Array.isArray(items.data)) {
+        throw new BillingInputError('invalid webhook payload');
+      }
+
+      const prices = priceIds(env);
+      const metadata = readMetadata(event.object.metadata);
+      let plan: PlanId | null = null;
+      let currentPeriodEnd: string | null = null;
+      for (const item of items.data) {
+        if (!isRecord(item)) throw new BillingInputError('invalid webhook payload');
+        const candidatePlan = planForPrice(priceIdFromItem(item), prices);
+        if (plan === null && candidatePlan !== null) plan = candidatePlan;
+        if (currentPeriodEnd === null) {
+          currentPeriodEnd = periodEnd(item.current_period_end);
+        }
+      }
+
+      const status = event.object.status;
+      if (!isNonEmptyString(status)) throw new BillingInputError('invalid webhook payload');
+      return {
+        kind: 'subscription',
+        customerId,
+        userIdFromMetadata: metadata.userId ?? null,
+        patch: { plan, status: subscriptionStatus(status), currentPeriodEnd },
+      };
+    }
+    case 'customer.subscription.deleted': {
+      const customerId = readCustomerId(event.object.customer, true);
+      if (customerId === null) throw new BillingInputError('invalid webhook payload');
+      const metadata = readMetadata(event.object.metadata);
+      return {
+        kind: 'subscription',
+        customerId,
+        userIdFromMetadata: metadata.userId ?? null,
+        patch: { plan: null, status: 'canceled', currentPeriodEnd: null },
+      };
+    }
+    case 'invoice.payment_failed': {
+      const customerId = readCustomerId(event.object.customer, true);
+      if (customerId === null) throw new BillingInputError('invalid webhook payload');
+      return { kind: 'invoice', customerId };
+    }
+    default:
+      return { kind: 'unknown', customerId: null };
+  }
+}
+
+function isBillingPath(pathname: string): boolean {
+  return BILLING_PATHS.has(pathname);
+}
+
+async function authenticatedUser(
+  req: Request,
+  env: Env,
+  deps: BillingDependencies,
+): Promise<AuthedUser | Response> {
+  const user = await deps.authenticate(req, env);
+  if (!user || !isNonEmptyString(user.userId)) {
+    return apiError(401, 'unauthorized', 'unauthorized');
+  }
+  return user;
+}
+
+async function checkout(
+  req: Request,
+  env: Env,
+  deps: BillingDependencies,
+): Promise<Response> {
+  const userOrResponse = await authenticatedUser(req, env, deps);
+  if (userOrResponse instanceof Response) return userOrResponse;
+  const user = userOrResponse;
+
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return apiError(400, 'invalid_request', 'invalid request');
+  }
+  if (!isRecord(body) || !isPlanId(body.plan)) {
+    return apiError(400, 'invalid_request', 'invalid request');
+  }
+
+  const prices = priceIds(env);
+  const record = await deps.store.get(user.userId);
+  if (!record) return apiError(401, 'unauthorized', 'unauthorized');
+
+  let customerId = isNonEmptyString(record.stripeCustomerId) ? record.stripeCustomerId : null;
+  if (customerId === null) {
+    const email = await deps.store.getEmail(user.userId);
+    const customerParams: Stripe.CustomerCreateParams = {
+      metadata: { userId: user.userId },
+    };
+    if (isNonEmptyString(email)) customerParams.email = email;
+    const customer = await deps.stripe.customers.create(customerParams, {
+      idempotencyKey: `r2-vault-customer-${user.userId}`,
+    });
+    if (!isNonEmptyString(customer.id)) throw new BillingConfigurationError('stripe customer id missing');
+    customerId = customer.id;
+    await deps.store.update(user.userId, { stripeCustomerId: customerId });
+  }
+
+  const session = await deps.stripe.checkout.sessions.create({
+    mode: 'subscription',
+    line_items: [{ price: prices[body.plan], quantity: 1 }],
+    customer: customerId,
+    client_reference_id: user.userId,
+    metadata: { userId: user.userId, plan: body.plan },
+    subscription_data: { metadata: { userId: user.userId, plan: body.plan } },
+    success_url: appUrl(env, '/billing/success'),
+    cancel_url: appUrl(env, '/billing/cancel'),
+  });
+  if (!isNonEmptyString(session.url)) throw new BillingConfigurationError('stripe checkout url missing');
+  return Response.json({ url: session.url }, { status: 200 });
+}
+
+async function portal(
+  req: Request,
+  env: Env,
+  deps: BillingDependencies,
+): Promise<Response> {
+  const userOrResponse = await authenticatedUser(req, env, deps);
+  if (userOrResponse instanceof Response) return userOrResponse;
+  const record = await deps.store.get(userOrResponse.userId);
+  if (!record) return apiError(401, 'unauthorized', 'unauthorized');
+  if (!isNonEmptyString(record.stripeCustomerId)) {
+    return apiError(400, 'invalid_request', 'billing customer is not configured');
+  }
+
+  const session = await deps.stripe.billingPortal.sessions.create({
+    customer: record.stripeCustomerId,
+    return_url: appUrl(env, '/billing'),
+  });
+  if (!isNonEmptyString(session.url)) throw new BillingConfigurationError('stripe portal url missing');
+  return Response.json({ url: session.url }, { status: 200 });
+}
+
+async function findUserByCandidates(
+  candidates: readonly (string | null)[],
+  store: SubscriptionStore,
+): Promise<SubscriptionRecord | null> {
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (!isNonEmptyString(candidate) || seen.has(candidate)) continue;
+    seen.add(candidate);
+    const record = await store.get(candidate);
+    if (record) return record;
+  }
+  return null;
+}
+
+async function applyWebhookEvent(
+  parsed: ParsedWebhookEvent,
+  deps: BillingDependencies,
+): Promise<void> {
+  switch (parsed.kind) {
+    case 'unknown':
+      return;
+    case 'checkout': {
+      const userIdFromMetadata = parsed.metadata.userId ?? null;
+      const record = await findUserByCandidates(
+        [parsed.clientReferenceId, userIdFromMetadata],
+        deps.store,
+      );
+      const user = record ??
+        (parsed.customerId
+          ? await deps.store.findByStripeCustomerId(parsed.customerId)
+          : null);
+      if (!user) return;
+      if (parsed.customerId) {
+        await deps.store.update(user.userId, { stripeCustomerId: parsed.customerId });
+      }
+      return;
+    }
+    case 'subscription': {
+      const matchedByCustomer = await deps.store.findByStripeCustomerId(parsed.customerId);
+      const user = matchedByCustomer ??
+        (parsed.userIdFromMetadata ? await deps.store.get(parsed.userIdFromMetadata) : null);
+      if (!user) return;
+      await deps.store.update(
+        user.userId,
+        matchedByCustomer
+          ? parsed.patch
+          : { ...parsed.patch, stripeCustomerId: parsed.customerId },
+      );
+      return;
+    }
+    case 'invoice': {
+      const user = await deps.store.findByStripeCustomerId(parsed.customerId);
+      if (!user) return;
+      await deps.store.update(user.userId, { status: 'past_due' });
+      return;
+    }
+  }
+}
+
+async function webhook(
+  req: Request,
+  env: Env,
+  deps: BillingDependencies,
+  eventStore: StripeEventStore,
+  clock: BillingClock,
+): Promise<Response> {
+  const signature = req.headers.get('Stripe-Signature');
+  if (!isNonEmptyString(signature)) {
+    return apiError(400, 'invalid_request', 'invalid webhook signature');
+  }
+  if (!isNonEmptyString(env.STRIPE_WEBHOOK_SECRET)) return internalError();
+
+  const rawBody = await req.text();
+  let event: Stripe.Event;
+  try {
+    event = await deps.stripe.webhooks.constructEventAsync(
+      rawBody,
+      signature,
+      env.STRIPE_WEBHOOK_SECRET,
+      undefined,
+      deps.webhookCryptoProvider,
+    );
+  } catch {
+    return apiError(400, 'invalid_request', 'invalid webhook signature');
+  }
+
+  let validated: ValidatedWebhookEvent;
+  let parsed: ParsedWebhookEvent;
+  try {
+    validated = validateEvent(event);
+    parsed = parseEvent(validated, env);
+  } catch (error) {
+    if (error instanceof BillingConfigurationError) return internalError();
+    return apiError(400, 'invalid_request', 'invalid webhook payload');
+  }
+
+  const orderingCustomerId = parsed.kind === 'subscription' || parsed.kind === 'invoice'
+    ? parsed.customerId
+    : null;
+  const claim = await eventStore.claim({
+    id: validated.id,
+    eventCreated: validated.created,
+    eventType: validated.type,
+    // checkout.session.completed and unknown events do not participate in
+    // state-event serialization or the newer-event ordering fence.
+    customerId: orderingCustomerId,
+  });
+  if (claim === 'processed') return ok();
+  if (claim === 'in_progress') return internalError();
+
+  try {
+    if (claim === 'claimed') await applyWebhookEvent(parsed, deps);
+    await eventStore.complete(validated.id, clock.now());
+  } catch (error) {
+    try {
+      await eventStore.release(validated.id);
+    } catch {
+      // Keep the original failure private and return a retryable response.
+    }
+    if (error instanceof BillingInputError) {
+      return apiError(400, 'invalid_request', 'invalid webhook payload');
+    }
+    return internalError();
+  }
+  return ok();
+}
+
+/** A small in-memory event store for DI tests and isolated callers. */
+export function createMemoryStripeEventStore(clock: BillingClock = systemClock): StripeEventStore {
+  type MemoryEvent = StripeEventRecord & {
+    state: 'processing' | 'failed' | 'processed';
+    processedAt: number;
+    processingStartedAt: number | null;
+  };
+  interface MemoryLock {
+    eventId: string;
+    lockedAt: number;
+  }
+  const events = new Map<string, MemoryEvent>();
+  const locks = new Map<string, MemoryLock>();
+  const processingTimeoutMs = 5 * 60 * 1000;
+
+  return {
+    async claim(event): Promise<StripeEventClaim> {
+      const now = clock.now();
+      const customerId = orderingCustomerId(event);
+      const normalizedEvent = { ...event, customerId };
+      const existing = events.get(event.id);
+      const inserted = existing === undefined;
+      if (existing) {
+        if (existing.state === 'processed' || existing.processedAt > 0) return 'processed';
+        if (existing.state === 'failed') {
+          existing.state = 'processing';
+          existing.processingStartedAt = now;
+        } else {
+          const startedAt = existing.processingStartedAt ?? 0;
+          if (now - startedAt <= processingTimeoutMs) {
+            return 'in_progress';
+          }
+          existing.processingStartedAt = now;
+        }
+      } else {
+        events.set(event.id, {
+          ...normalizedEvent,
+          state: 'processing',
+          processedAt: 0,
+          processingStartedAt: now,
+        });
+      }
+
+      if (customerId !== null) {
+        const existingLock = locks.get(customerId);
+        if (
+          existingLock &&
+          existingLock.eventId !== event.id &&
+          now - existingLock.lockedAt <= processingTimeoutMs
+        ) {
+          if (inserted) {
+            events.delete(event.id);
+          } else {
+            const current = events.get(event.id);
+            if (current?.state === 'processing' && current.processingStartedAt === now) {
+              current.state = 'failed';
+              current.processingStartedAt = null;
+            }
+          }
+          return 'in_progress';
+        }
+        locks.set(customerId, { eventId: event.id, lockedAt: now });
+
+        const hasNewer = Array.from(events.values()).some(
+          (candidate) =>
+            candidate.customerId === customerId &&
+            candidate.eventCreated > event.eventCreated,
+        );
+        return hasNewer ? 'stale' : 'claimed';
+      }
+      return 'claimed';
+    },
+    async complete(eventId, processedAt): Promise<void> {
+      const event = events.get(eventId);
+      if (!event) throw new Error('event claim missing');
+      event.state = 'processed';
+      event.processedAt = processedAt;
+      event.processingStartedAt = null;
+      if (event.customerId !== null && locks.get(event.customerId)?.eventId === eventId) {
+        locks.delete(event.customerId);
+      }
+    },
+    async release(eventId): Promise<void> {
+      const event = events.get(eventId);
+      if (event && event.processedAt === 0) {
+        event.state = 'failed';
+        event.processingStartedAt = null;
+      }
+      if (event && event.customerId !== null && locks.get(event.customerId)?.eventId === eventId) {
+        locks.delete(event.customerId);
+      }
+    },
+  };
+}
+
+interface D1StripeEventRow {
+  id: string;
+  event_created: number;
+  event_type: string;
+  customer_id: string | null;
+  processed_at: number;
+  processing_state: 'processing' | 'failed' | 'processed';
+  processing_started_at: number | null;
+}
+
+/** Production event-store implementation. It never reads or writes the users table. */
+export function createD1StripeEventStore(
+  db: D1Database,
+  clock: BillingClock = systemClock,
+): StripeEventStore {
+  const processingTimeoutMs = 5 * 60 * 1000;
+
+  return {
+    async claim(event): Promise<StripeEventClaim> {
+      const startedAt = clock.now();
+      const customerId = orderingCustomerId(event);
+      const insert = await db
+        .prepare(
+          `INSERT INTO stripe_events
+             (id, event_created, event_type, customer_id, processed_at, processing_state, processing_started_at)
+           VALUES (?, ?, ?, ?, 0, 'processing', ?)
+           ON CONFLICT(id) DO NOTHING`,
+        )
+        .bind(event.id, event.eventCreated, event.eventType, customerId, startedAt)
+        .run();
+      const row = await db
+        .prepare(
+          `SELECT id, event_created, event_type, customer_id, processed_at, processing_state, processing_started_at
+           FROM stripe_events WHERE id = ?`,
+        )
+        .bind(event.id)
+        .first<D1StripeEventRow>();
+      if (!row) throw new Error('stripe event claim missing');
+      if (row.processing_state === 'processed' || row.processed_at > 0) return 'processed';
+
+      const inserted = insert.meta.changes > 0;
+      if (!inserted) {
+        if (row.processing_state === 'failed') {
+          const reclaimed = await db
+            .prepare(
+              `UPDATE stripe_events
+               SET processing_state = 'processing', processing_started_at = ?
+               WHERE id = ? AND processed_at = 0 AND processing_state = 'failed'`,
+            )
+            .bind(startedAt, event.id)
+            .run();
+          if (reclaimed.meta.changes === 0) return 'in_progress';
+        } else {
+          const started = row.processing_started_at ?? 0;
+          if (startedAt - started <= processingTimeoutMs) return 'in_progress';
+          const recovered = await db
+            .prepare(
+              `UPDATE stripe_events
+               SET processing_started_at = ?
+               WHERE id = ? AND processed_at = 0 AND processing_state = 'processing'
+                 AND (processing_started_at IS NULL OR processing_started_at < ?)`,
+            )
+            .bind(startedAt, event.id, startedAt - processingTimeoutMs)
+            .run();
+          if (recovered.meta.changes === 0) return 'in_progress';
+        }
+      }
+
+      if (customerId !== null) {
+        const lock = await db
+          .prepare(
+            `INSERT INTO stripe_customer_locks (customer_id, event_id, locked_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(customer_id) DO UPDATE SET
+               event_id = excluded.event_id,
+               locked_at = excluded.locked_at
+             WHERE stripe_customer_locks.event_id = ?2
+                OR stripe_customer_locks.locked_at < ?4`,
+          )
+          .bind(customerId, event.id, startedAt, startedAt - processingTimeoutMs)
+          .run();
+        if (lock.meta.changes === 0) {
+          if (inserted) {
+            await db
+              .prepare(
+                `DELETE FROM stripe_events
+                 WHERE id = ?1 AND processed_at = 0
+                   AND processing_state = 'processing'
+                   AND processing_started_at = ?2`,
+              )
+              .bind(event.id, startedAt)
+              .run();
+          } else {
+            await db
+              .prepare(
+                `UPDATE stripe_events
+                 SET processing_state = 'failed', processing_started_at = NULL
+                 WHERE id = ?1 AND processed_at = 0
+                   AND processing_state = 'processing'
+                   AND processing_started_at = ?2`,
+              )
+              .bind(event.id, startedAt)
+              .run();
+          }
+          return 'in_progress';
+        }
+
+        const newer = await db
+          .prepare(
+            `SELECT id FROM stripe_events
+             WHERE customer_id = ? AND event_created > ?
+             LIMIT 1`,
+          )
+          .bind(customerId, event.eventCreated)
+          .first<{ id: string }>();
+        if (newer) return 'stale';
+      }
+      return 'claimed';
+    },
+    async complete(eventId, processedAt): Promise<void> {
+      const [result] = await db.batch([
+        db
+          .prepare(
+            `UPDATE stripe_events
+             SET processed_at = ?1, processing_state = 'processed', processing_started_at = NULL
+             WHERE id = ?2 AND processed_at = 0`,
+          )
+          .bind(processedAt, eventId),
+        db.prepare(`DELETE FROM stripe_customer_locks WHERE event_id = ?1`).bind(eventId),
+      ]);
+      if (result.meta.changes === 0) throw new Error('stripe event completion failed');
+    },
+    async release(eventId): Promise<void> {
+      await db.batch([
+        db
+          .prepare(
+            `UPDATE stripe_events
+             SET processing_state = 'failed', processing_started_at = NULL
+             WHERE id = ?1 AND processed_at = 0`,
+          )
+          .bind(eventId),
+        db.prepare(`DELETE FROM stripe_customer_locks WHERE event_id = ?1`).bind(eventId),
+      ]);
+    },
+  };
+}
+
+export function createBillingHandler(deps: BillingDependencies): BillingHandler {
+  const eventStore = deps.eventStore ?? createMemoryStripeEventStore();
+  const clock = deps.clock ?? systemClock;
+
+  return async (req, env, _ctx): Promise<Response | null> => {
+    const pathname = new URL(req.url).pathname;
+    if (!isBillingPath(pathname)) return null;
+    if (req.method !== 'POST') return methodNotAllowed();
+
+    try {
+      if (pathname === '/v1/billing/checkout') return await checkout(req, env, deps);
+      if (pathname === '/v1/billing/portal') return await portal(req, env, deps);
+      return await webhook(req, env, deps, eventStore, clock);
+    } catch (error) {
+      if (error instanceof BillingConfigurationError) return internalError();
+      return internalError();
+    }
+  };
+}
 
 /** POST /v1/billing/checkout, /portal, /webhook を担当 */
 export async function handleBilling(
-  _req: Request,
-  _env: Env,
-  _ctx: ExecutionContext,
+  req: Request,
+  env: Env,
+  ctx: ExecutionContext,
 ): Promise<Response | null> {
-  return null; // E が実装
+  const stripe = new Stripe(env.STRIPE_SECRET_KEY, {
+    httpClient: Stripe.createFetchHttpClient(),
+  });
+  const handler = createBillingHandler({
+    authenticate,
+    store: createSubscriptionStore(env),
+    stripe,
+    eventStore: createD1StripeEventStore(env.DB),
+    webhookCryptoProvider: Stripe.createSubtleCryptoProvider(),
+  });
+  return handler(req, env, ctx);
 }
