@@ -32,6 +32,7 @@ import type {
   LlmClient,
   Manifest,
   ManifestEntry,
+  ManifestVersion,
   MasterKey,
   MultipartCompleteRequest,
   MultipartCompleteResponse,
@@ -40,12 +41,23 @@ import type {
   MultipartCreateResponse,
   MultipartPartUrlsRequest,
   MultipartPartUrlsResponse,
+  RetentionDays,
   SyncPlanItem,
   UploadUrlsRequest,
   UploadUrlsResponse,
 } from 'r2-vault-contracts';
 import { isSafeLlmClassifyRequest, projectLlmClassifyRequest } from '../classify/llm-metadata.js';
+import { createMemoryStateStore, type SyncStateStore } from './state-store.js';
+import {
+  newVersionObjectKey,
+  pruneExpiredVersions,
+  retainedVersionBytes,
+  selectVersionAsOf,
+  supersedeCurrent,
+  type NewVersionInput,
+} from './versions.js';
 
+export { listVersions, type VersionListing } from './versions.js';
 
 const API_URL_CHUNK_SIZE = 500;
 const LLM_CHUNK_SIZE = 100;
@@ -236,7 +248,7 @@ export function createApiClient(opts: {
   const sleep = opts.sleep ?? defaultSleep;
   const baseUrl = opts.baseUrl.replace(/\/+$/, '');
 
-  async function requestJson(urlPath: string, body: unknown, allowEmpty = false): Promise<unknown> {
+  async function requestJson(urlPath: string, body: unknown, allowEmpty = false, allowPartialRejection = false): Promise<unknown> {
     const url = `${baseUrl}${urlPath}`;
     const serialized = JSON.stringify(body);
     for (let attempt = 0; ; attempt += 1) {
@@ -273,7 +285,14 @@ export function createApiClient(opts: {
         }
       }
 
-      const apiError = apiErrorFrom(response.status, await responseErrorPayload(response));
+      const errorPayload = await responseErrorPayload(response);
+      if (response.status === 413
+        && allowPartialRejection
+        && isRecord(errorPayload)
+        && Array.isArray(errorPayload.rejectedObjectKeys)) {
+        return errorPayload;
+      }
+      const apiError = apiErrorFrom(response.status, errorPayload);
       const neverRetry = apiError.code === 'subscription_inactive' || apiError.code === 'quota_exceeded';
       const retryableStatus = response.status === 429 || response.status >= 500;
       if (!neverRetry && retryableStatus && attempt < MAX_RETRIES) {
@@ -341,7 +360,7 @@ export function createApiClient(opts: {
       throw new VaultApiError('invalid_request', 'Invalid commit request');
     }
     const request: CommitRequest = manifest === undefined ? { uploaded, deleted } : { uploaded, deleted, manifest };
-    const raw = await requestJson('/v1/storage/commit', request);
+    const raw = await requestJson('/v1/storage/commit', request, false, true);
     const response = assertApiResponse<CommitResponse>(raw, 'commit');
     if (!isRecord(response.usage)
       || typeof response.usage.bytesUsed !== 'number'
@@ -350,6 +369,10 @@ export function createApiClient(opts: {
       || typeof response.usage.quotaBytes !== 'number'
       || !Number.isFinite(response.usage.quotaBytes)
       || response.usage.quotaBytes < 0) {
+      throw new VaultApiError('internal', 'Malformed commit response');
+    }
+    if (response.rejectedObjectKeys !== undefined
+      && (!Array.isArray(response.rejectedObjectKeys) || response.rejectedObjectKeys.some((objectKey) => !validObjectKey(objectKey)))) {
       throw new VaultApiError('internal', 'Malformed commit response');
     }
     if (manifest !== undefined && (!isRecord(response.manifest)
@@ -471,6 +494,8 @@ export interface SyncEngineOptions {
   key: MasterKey;
   /** ローカル消失ファイルをR2から消すまでの猶予（日）。既定 30 */
   graceDays?: number;
+  retentionDays?: RetentionDays;
+  stateStore?: SyncStateStore;
   now?: () => Date;
   /** 署名URLのPUT/GET。APIクライアントのfetchとは独立して差し替え可能 */
   fetch?: typeof fetch;
@@ -492,53 +517,84 @@ type HashedFile = { sha256: string; size: number; mtimeMs: number; cipherSize: n
 type InternalPlan = { items: SyncPlanItem[]; hashes: Map<string, HashedFile>; hashErrors: Map<string, string> };
 type SyncFailure = { path: string; error: string };
 type LoadedManifest = { manifest: Manifest; version: number };
-type ManifestChanges = { manifest: Manifest; baseVersion: number; changedPaths: Set<string> };
-type ManifestCommitOutcome = { manifest: Manifest; applied: boolean };
+type ManifestUpdate = { manifest: Manifest; removedKeys: Set<string>; changed: boolean };
+export type RunResult = { manifest: Manifest; uploaded: number; failed: SyncFailure[]; retainedVersionBytes: number };
+export type RestoreFilter = (path: string) => boolean;
+export type RestoreOptions = { filter?: RestoreFilter; asOf?: string | Date };
+export type RestoreResult = {
+  restored: number;
+  errors?: SyncFailure[];
+  skipped?: Array<{ path: string; reason: 'not-existing-at-asOf' }>;
+};
 
 function emptyManifest(now: Date): Manifest {
-  return { version: 1, generatedAt: now.toISOString(), entries: {} };
+  return { version: 1, generatedAt: now.toISOString(), entries: Object.create(null) as Manifest['entries'] };
+}
+
+function isManifestDate(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}(?:T|$)/.test(value)
+    && Number.isFinite(Date.parse(value));
+}
+
+type VersionMetadata = Omit<ManifestVersion, 'supersededAt'>;
+
+function validateVersionMetadata(value: Record<string, unknown>): VersionMetadata {
+  const { objectKey, size, mtimeMs, sha256, uploadedAt } = value;
+  if (!validObjectKey(objectKey)
+    || objectKey === MANIFEST_OBJECT_KEY
+    || isManifestStagingKey(objectKey)
+    || typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0
+    || typeof mtimeMs !== 'number' || !Number.isFinite(mtimeMs)
+    || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)
+    || !isManifestDate(uploadedAt)) {
+    throw new Error('Remote manifest contains invalid version metadata');
+  }
+  return { objectKey, size, mtimeMs, sha256, uploadedAt };
 }
 
 function validateManifest(value: unknown): Manifest {
-  if (!isRecord(value) || value.version !== 1 || typeof value.generatedAt !== 'string' || !isRecord(value.entries)) {
+  if (!isRecord(value) || value.version !== 1 || !isManifestDate(value.generatedAt) || !isRecord(value.entries)
+    || (value.retentionDays !== undefined && value.retentionDays !== 0 && value.retentionDays !== 7)) {
     throw new Error('Remote manifest has an invalid shape');
   }
-  const entries: Record<string, ManifestEntry> = {};
+  const entries = Object.create(null) as Manifest['entries'];
   for (const [manifestPath, rawEntry] of Object.entries(value.entries)) {
-    if (!isRecord(rawEntry)
-      || rawEntry.path !== manifestPath
-      || typeof rawEntry.objectKey !== 'string'
-      || typeof rawEntry.size !== 'number'
-      || !Number.isFinite(rawEntry.size)
-      || rawEntry.size < 0
-      || typeof rawEntry.mtimeMs !== 'number'
-      || !Number.isFinite(rawEntry.mtimeMs)
-      || typeof rawEntry.sha256 !== 'string'
-      || !/^[a-f0-9]{64}$/.test(rawEntry.sha256)
-      || typeof rawEntry.uploadedAt !== 'string'
-      || (rawEntry.missingSince !== undefined
-        && (typeof rawEntry.missingSince !== 'string' || !Number.isFinite(Date.parse(rawEntry.missingSince))))) {
-      throw new Error(`Remote manifest entry for ${manifestPath} is invalid`);
+    if (!manifestPath || manifestPath.includes('\0') || !isRecord(rawEntry) || rawEntry.path !== manifestPath
+      || (rawEntry.missingSince !== undefined && !isManifestDate(rawEntry.missingSince))
+      || (rawEntry.versions !== undefined && !Array.isArray(rawEntry.versions))) {
+      throw new Error('Remote manifest contains an invalid entry');
     }
+    const versions = rawEntry.versions?.map((rawVersion: unknown): ManifestVersion => {
+      if (!isRecord(rawVersion) || !isManifestDate(rawVersion.supersededAt)) {
+        throw new Error('Remote manifest contains an invalid historical version');
+      }
+      return { ...validateVersionMetadata(rawVersion), supersededAt: rawVersion.supersededAt };
+    });
     entries[manifestPath] = {
       path: manifestPath,
-      objectKey: rawEntry.objectKey,
-      size: rawEntry.size,
-      mtimeMs: rawEntry.mtimeMs,
-      sha256: rawEntry.sha256,
-      uploadedAt: rawEntry.uploadedAt,
-      ...(typeof rawEntry.missingSince === 'string' ? { missingSince: rawEntry.missingSince } : {}),
+      ...validateVersionMetadata(rawEntry),
+      ...(rawEntry.missingSince !== undefined ? { missingSince: rawEntry.missingSince } : {}),
+      ...(versions !== undefined ? { versions } : {}),
     };
   }
-  return { version: 1, generatedAt: value.generatedAt, entries };
+  return {
+    version: 1,
+    generatedAt: value.generatedAt,
+    ...(value.retentionDays !== undefined ? { retentionDays: value.retentionDays } : {}),
+    entries,
+  };
 }
 
 function cloneManifest(manifest: Manifest): Manifest {
-  return {
-    version: 1,
-    generatedAt: manifest.generatedAt,
-    entries: Object.fromEntries(Object.entries(manifest.entries).map(([key, entry]) => [key, { ...entry }])),
-  };
+  const entries = Object.create(null) as Manifest['entries'];
+  for (const [filePath, entry] of Object.entries(manifest.entries)) {
+    entries[filePath] = {
+      ...entry,
+      ...(entry.versions !== undefined ? { versions: entry.versions.map((version) => ({ ...version })) } : {}),
+    };
+  }
+  return { ...manifest, entries };
 }
 
 function errorText(error: unknown): string {
@@ -677,14 +733,19 @@ export interface SyncEngine {
   run(
     candidates: Candidate[],
     onProgress?: (done: number, total: number, path: string) => void,
-  ): Promise<{ manifest: Manifest; uploaded: number; failed: SyncFailure[] }>;
+  ): Promise<RunResult>;
   /** 復元。destDir 配下に元のパス構造（ドライブ文字は先頭ディレクトリ化）で書き出す */
-  restore(destDir: string, filter?: (path: string) => boolean): Promise<{ restored: number; errors?: SyncFailure[] }>;
+  restore(destDir: string, filter?: RestoreFilter | RestoreOptions, asOf?: string | Date): Promise<RestoreResult>;
 }
 
 export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   const fetchImpl: FetchLike = opts.fetch ?? globalThis.fetch;
   const now = opts.now ?? (() => new Date());
+  const configuredRetention = opts.retentionDays;
+  if (configuredRetention !== undefined && configuredRetention !== 0 && configuredRetention !== 7) {
+    throw new RangeError('Invalid retention days');
+  }
+  const stateStore = opts.stateStore ?? createMemoryStateStore();
   const graceDays = opts.graceDays === undefined || !Number.isFinite(opts.graceDays) ? 30 : Math.max(0, opts.graceDays);
   const requestedConcurrency = opts.concurrency ?? 4;
   const concurrency = Number.isFinite(requestedConcurrency) ? Math.max(1, Math.floor(requestedConcurrency)) : 4;
@@ -698,7 +759,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   const multipartSleep = opts.multipartSleep ?? defaultSleep;
   let multipartProducerLocked = false;
   const multipartProducerWaiters: Array<() => void> = [];
-  const pendingCommits = new Map<string, 'uploaded' | 'deleted'>();
+  const pendingUploaded = new Set<string>();
+  const pendingDeleted = new Set<string>();
+  let previousRun = Promise.resolve();
 
   async function acquireMultipartProducer(): Promise<void> {
     if (multipartProducerLocked) await new Promise<void>((resolve) => multipartProducerWaiters.push(resolve));
@@ -711,85 +774,57 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     else multipartProducerLocked = false;
   }
 
-  function queueUploaded(keys: string[]): void {
-    for (const objectKey of keys) pendingCommits.set(objectKey, 'uploaded');
-  }
-
-  function queueDeleted(keys: string[]): void {
-    for (const objectKey of keys) pendingCommits.set(objectKey, 'deleted');
-  }
-
-  async function flushPendingCommits(
-    failures: SyncFailure[],
-    manifestChanges?: ManifestChanges,
-  ): Promise<ManifestCommitOutcome | undefined> {
-    const snapshot = [...pendingCommits.entries()];
-    const snapshotStates = new Map(snapshot);
-    const uploadedKeys = snapshot.filter(([, state]) => state === 'uploaded').map(([objectKey]) => objectKey);
-    const deletedKeys = snapshot.filter(([, state]) => state === 'deleted').map(([objectKey]) => objectKey);
-    const uploadBatches = chunk(uploadedKeys, API_URL_CHUNK_SIZE);
-    const deleteBatches = chunk(deletedKeys, API_URL_CHUNK_SIZE);
-    const batches: Array<{ uploaded: string[]; deleted: string[] }> = [];
-    let dataCommitFailed = false;
-    const batchCount = Math.max(uploadBatches.length, deleteBatches.length);
-    for (let index = 0; index < batchCount; index += 1) {
-      batches.push({ uploaded: uploadBatches[index] ?? [], deleted: deleteBatches[index] ?? [] });
-    }
-    for (const batch of batches) {
+  async function flushUploaded(failures: SyncFailure[]): Promise<{ failed: boolean; rejected: Set<string> }> {
+    let failed = false;
+    const rejected = new Set<string>();
+    for (const batch of chunk([...pendingUploaded], API_URL_CHUNK_SIZE)) {
       try {
-        await opts.api.commit(batch.uploaded, batch.deleted);
-        for (const objectKey of [...batch.uploaded, ...batch.deleted]) {
-          const state = snapshotStates.get(objectKey);
-          if (state && pendingCommits.get(objectKey) === state) pendingCommits.delete(objectKey);
-        }
+        const result = await opts.api.commit(batch, []);
+        for (const key of result.rejectedObjectKeys ?? []) rejected.add(key);
+        for (const key of batch) pendingUploaded.delete(key);
       } catch (error) {
-        dataCommitFailed = true;
+        failed = true;
         const message = `Commit failed: ${errorText(error)}`;
-        for (const objectKey of [...batch.uploaded, ...batch.deleted]) failures.push({ path: objectKey, error: message });
+        for (const key of batch) failures.push({ path: key, error: message });
       }
     }
+    return { failed, rejected };
+  }
 
-    if (!manifestChanges) return undefined;
-    if (dataCommitFailed) {
-      failures.push({ path: MANIFEST_OBJECT_KEY, error: 'Manifest update deferred because a data commit failed' });
-      return { manifest: manifestChanges.manifest, applied: false };
+  async function flushDeleted(manifest: Manifest, failures: SyncFailure[]): Promise<void> {
+    if (pendingDeleted.size === 0) return;
+    for (const entry of Object.values(manifest.entries)) {
+      pendingDeleted.delete(entry.objectKey);
+      for (const version of entry.versions ?? []) pendingDeleted.delete(version.objectKey);
     }
-    let committedManifest = manifestChanges.manifest;
-    try {
-      const stagingKey = await stageManifest(manifestChanges.manifest);
-      const result = await opts.api.commit([], [], { stagingKey, baseVersion: manifestChanges.baseVersion });
-      if (!result || !result.manifest) throw new Error('Manifest commit result is missing');
-      if (result.manifest.status === 'applied') return { manifest: committedManifest, applied: true };
-      committedManifest = await retryManifestMerge(manifestChanges, 1);
-      return { manifest: committedManifest, applied: true };
-    } catch (error) {
-      failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
-      return { manifest: committedManifest, applied: false };
+    for (const batch of chunk([...pendingDeleted], API_URL_CHUNK_SIZE)) {
+      try {
+        await opts.api.commit([], batch);
+        for (const key of batch) pendingDeleted.delete(key);
+      } catch (error) {
+        const message = `Delete commit failed: ${errorText(error)}`;
+        for (const key of batch) failures.push({ path: key, error: message });
+      }
     }
   }
 
   async function readManifest(): Promise<LoadedManifest> {
-    let download: DownloadUrlMap;
-    try {
-      download = await opts.api.downloadUrls([MANIFEST_OBJECT_KEY]);
-    } catch (error) {
-      if (error instanceof VaultApiError && error.code === 'not_found') return { manifest: emptyManifest(now()), version: 0 };
-      throw error;
-    }
+    const download = await opts.api.downloadUrls([MANIFEST_OBJECT_KEY]);
     const manifestVersion = download.manifestVersion;
+    if (!Number.isSafeInteger(manifestVersion) || manifestVersion < 0) {
+      throw new Error('Invalid remote manifest version');
+    }
     const url = download.get(MANIFEST_OBJECT_KEY);
-    if (!url) return { manifest: emptyManifest(now()), version: manifestVersion };
+    if (url === undefined) {
+      if (manifestVersion === 0) return { manifest: emptyManifest(now()), version: 0 };
+      throw new Error('Remote manifest download URL is missing');
+    }
+    if (typeof url !== 'string' || url.trim().length === 0) throw new Error('Invalid remote manifest download URL');
     const response = await fetchImpl(url, { method: 'GET' });
-    if (response.status === 404) return { manifest: emptyManifest(now()), version: manifestVersion };
     if (!response.ok) throw new Error(`Manifest download failed with HTTP ${response.status}`);
     const encrypted = new Uint8Array(await response.arrayBuffer());
     const decrypted = await opts.crypto.decryptJson<unknown>(opts.key, encrypted);
     const manifest = validateManifest(decrypted);
-    for (const [filePath, entry] of Object.entries(manifest.entries)) {
-      if (entry.objectKey !== opts.crypto.objectKeyForPath(opts.key, filePath)) {
-        throw new Error(`Remote manifest object key for ${filePath} is invalid`);
-      }
-    }
     return { manifest, version: manifestVersion };
   }
 
@@ -812,20 +847,32 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return stagingKey;
   }
 
-  async function retryManifestMerge(changes: ManifestChanges, attemptsMade: number): Promise<Manifest> {
-    for (let attempt = attemptsMade + 1; attempt <= MAX_MANIFEST_CONFLICT_ATTEMPTS; attempt += 1) {
-      const latest = await readManifest();
-      const merged = cloneManifest(latest.manifest);
-      for (const filePath of changes.changedPaths) {
-        const localEntry = changes.manifest.entries[filePath];
-        if (localEntry === undefined) delete merged.entries[filePath];
-        else merged.entries[filePath] = { ...localEntry };
+  function effectiveRetention(manifest: Manifest): RetentionDays {
+    return configuredRetention ?? manifest.retentionDays ?? 0;
+  }
+
+  function missingAction(entry: ManifestEntry, retention: RetentionDays, timestamp: Date): 'mark-missing' | 'delete-expired' {
+    const grace = Math.max(graceDays, retention);
+    const elapsed = entry.missingSince === undefined ? Number.NaN : timestamp.getTime() - Date.parse(entry.missingSince);
+    return elapsed >= grace * 86_400_000 ? 'delete-expired' : 'mark-missing';
+  }
+
+  async function retryManifestMerge(
+    loaded: LoadedManifest,
+    applyChanges: (manifest: Manifest) => ManifestUpdate,
+    update: ManifestUpdate,
+  ): Promise<{ update: ManifestUpdate; applied: boolean }> {
+    let latest = loaded;
+    for (let attempt = 1; attempt <= MAX_MANIFEST_CONFLICT_ATTEMPTS; attempt += 1) {
+      if (attempt > 1) {
+        latest = await readManifest();
+        update = applyChanges(latest.manifest);
       }
-      merged.generatedAt = now().toISOString();
-      const stagingKey = await stageManifest(merged);
+      if (!update.changed) return { update, applied: false };
+      const stagingKey = await stageManifest(update.manifest);
       const result = await opts.api.commit([], [], { stagingKey, baseVersion: latest.version });
-      if (!result || !result.manifest) throw new Error('Manifest commit result is missing');
-      if (result.manifest.status === 'applied') return merged;
+      if (result.manifest?.status === 'applied') return { update, applied: true };
+      if (result.manifest?.status !== 'conflict') throw new Error('Manifest commit result is missing or invalid');
     }
     throw new Error(`Manifest update conflicted ${MAX_MANIFEST_CONFLICT_ATTEMPTS} times`);
   }
@@ -1035,7 +1082,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
   }
 
-  async function calculatePlan(candidates: Candidate[], manifest: Manifest): Promise<InternalPlan> {
+  async function calculatePlan(candidates: Candidate[], manifest: Manifest, knownPaths: Set<string>, timestamp: Date): Promise<InternalPlan> {
     const targets = targetCandidates(candidates);
     const items: SyncPlanItem[] = [];
     const hashes = new Map<string, HashedFile>();
@@ -1048,7 +1095,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         continue;
       }
       const existing = manifest.entries[filePath];
-      if (existing && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
+      if (existing && knownPaths.has(filePath) && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
         items.push({ path: filePath, action: 'unchanged', size: entry.size });
         continue;
       }
@@ -1068,73 +1115,94 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
     }
 
-    const timestamp = now().getTime();
+    const retention = effectiveRetention(manifest);
     for (const [filePath, existing] of Object.entries(manifest.entries)) {
-      if (targets.has(filePath)) continue;
-      const missingTime = existing.missingSince ? Date.parse(existing.missingSince) : Number.NaN;
-      const expired = Number.isFinite(missingTime) && timestamp - missingTime >= graceDays * 24 * 60 * 60 * 1000;
-      items.push({ path: filePath, action: expired ? 'delete-expired' : 'mark-missing', size: existing.size });
+      if (targets.has(filePath) || !knownPaths.has(filePath)) continue;
+      items.push({ path: filePath, action: missingAction(existing, retention, timestamp), size: existing.size });
     }
     return { items, hashes, hashErrors };
   }
 
   async function plan(candidates: Candidate[]): Promise<SyncPlanItem[]> {
     const loaded = await readManifest();
-    return (await calculatePlan(candidates, loaded.manifest)).items;
+    const state = await stateStore.load();
+    return (await calculatePlan(candidates, loaded.manifest, new Set(state.knownPaths), now())).items;
   }
 
-  async function run(
+  function run(candidates: Candidate[], onProgress?: (done: number, total: number, path: string) => void): Promise<RunResult> {
+    const result = previousRun.then(() => runSync(candidates, onProgress));
+    previousRun = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  async function runSync(
     candidates: Candidate[],
     onProgress?: (done: number, total: number, path: string) => void,
-  ): Promise<{ manifest: Manifest; uploaded: number; failed: SyncFailure[] }> {
+  ): Promise<RunResult> {
     const failures: SyncFailure[] = [];
+    const state = await stateStore.load();
+    const knownPaths = new Set(state.knownPaths);
+    const timestamp = now();
     const loaded = await readManifest();
     const baseManifest = loaded.manifest;
-    let manifest = baseManifest;
-    const internal = await calculatePlan(candidates, manifest);
+    const internal = await calculatePlan(candidates, baseManifest, knownPaths, timestamp);
     const total = internal.items.length;
     let done = 0;
-    let uploaded = 0;
     const progress = (filePath: string): void => {
       done += 1;
       try { onProgress?.(done, total, filePath); } catch { /* callbacks must not stop synchronization */ }
     };
     const targets = targetCandidates(candidates);
-    const stagedBase = cloneManifest(manifest);
-    const removedObjectKeys: string[] = [];
-    const changedPaths = new Set<string>();
-    const changedUploadPaths = new Set<string>();
+    const replacements = new Map<string, Omit<NewVersionInput, 'uploadedAt'>>();
 
-    for (const item of internal.items) {
-      if (item.action === 'mark-missing') {
-        const entry = stagedBase.entries[item.path];
-        if (entry && !entry.missingSince) {
-          entry.missingSince = now().toISOString();
+    // Reapply local observations on each CAS attempt. Prune the latest history,
+    // and only expire a missing entry if its observed current object still matches.
+    function applyChanges(base: Manifest): ManifestUpdate {
+      const manifest = cloneManifest(base);
+      const removedKeys = new Set<string>();
+      const retention = effectiveRetention(base);
+      const changedPaths = new Set<string>();
+      const publishedAt = now();
+      manifest.retentionDays = retention;
+      for (const item of internal.items) {
+        const entry = manifest.entries[item.path];
+        const replacement = replacements.get(item.path);
+        if (replacement) {
+          const version = { ...replacement, uploadedAt: publishedAt.toISOString() };
+          manifest.entries[item.path] = entry
+            ? supersedeCurrent(entry, version, publishedAt)
+            : { path: item.path, ...version };
           changedPaths.add(item.path);
+          continue;
         }
-      } else if (item.action === 'delete-expired') {
-        const entry = stagedBase.entries[item.path];
-        if (entry) {
-          removedObjectKeys.push(entry.objectKey);
-          delete stagedBase.entries[item.path];
-          changedPaths.add(item.path);
-        }
-      } else if (item.action === 'unchanged') {
-        const entry = stagedBase.entries[item.path];
-        const candidate = targets.get(item.path);
-        if (entry && candidate) {
-          const before = JSON.stringify(entry);
-          const hash = internal.hashes.get(item.path);
-          entry.size = hash?.size ?? candidate.size;
-          entry.mtimeMs = hash?.mtimeMs ?? candidate.mtimeMs;
+        if (!entry || item.action === 'upload' || entry.objectKey !== baseManifest.entries[item.path]?.objectKey) continue;
+        if (item.action === 'unchanged') {
+          const local = internal.hashes.get(item.path) ?? targets.get(item.path);
+          if (!local || (local.size === entry.size && local.mtimeMs === entry.mtimeMs && entry.missingSince === undefined)) continue;
+          entry.size = local.size;
+          entry.mtimeMs = local.mtimeMs;
           delete entry.missingSince;
-          if (JSON.stringify(entry) !== before) changedPaths.add(item.path);
+        } else if (missingAction(entry, retention, timestamp) === 'delete-expired') {
+          removedKeys.add(entry.objectKey);
+          for (const version of entry.versions ?? []) removedKeys.add(version.objectKey);
+          delete manifest.entries[item.path];
+        } else if (entry.missingSince === undefined) {
+          entry.missingSince = timestamp.toISOString();
+        } else {
+          continue;
         }
+        changedPaths.add(item.path);
       }
+      for (const [filePath, entry] of Object.entries(manifest.entries)) {
+        const pruned = pruneExpiredVersions(entry, retention, publishedAt);
+        if (pruned.removed.length > 0 || (entry.versions !== undefined && pruned.entry.versions === undefined)) {
+          manifest.entries[filePath] = pruned.entry;
+          changedPaths.add(filePath);
+        }
+        for (const version of pruned.removed) removedKeys.add(version.objectKey);
+      }
+      return { manifest, removedKeys, changed: changedPaths.size > 0 || retention !== base.retentionDays };
     }
-
-    manifest = stagedBase;
-    queueDeleted(removedObjectKeys);
 
     const uploadItems = internal.items.filter((item) => item.action === 'upload');
     for (const batch of chunk(uploadItems, concurrency)) {
@@ -1156,14 +1224,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
       if (ready.length === 0) continue;
 
-      const singleFiles = ready.filter((file) => file.hash.cipherSize <= multipartThreshold);
-      const multipartFiles = ready.filter((file) => file.hash.cipherSize > multipartThreshold);
+      const keyedFiles = ready.map((file) => ({ ...file, objectKey: newVersionObjectKey() }));
+      const singleFiles = keyedFiles.filter((file) => file.hash.cipherSize <= multipartThreshold);
+      const multipartFiles = keyedFiles.filter((file) => file.hash.cipherSize > multipartThreshold);
       let urls = new Map<string, string>();
       let uploadUrlsError: string | undefined;
       if (singleFiles.length > 0) {
         try {
           urls = await opts.api.uploadUrls(singleFiles.map((file) => ({
-            objectKey: opts.crypto.objectKeyForPath(opts.key, file.item.path),
+            objectKey: file.objectKey,
             size: file.hash.cipherSize,
           })));
         } catch (error) {
@@ -1173,11 +1242,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
       const batchResults = await Promise.all([
         ...singleFiles.map(async (file) => {
-        let objectKey = '';
+        const { objectKey } = file;
         let putCompleted = false;
         let sourceHandle: FileHandle | undefined;
         try {
-          objectKey = opts.crypto.objectKeyForPath(opts.key, file.item.path);
           if (uploadUrlsError) throw new Error(uploadUrlsError);
           const url = urls.get(objectKey);
           if (!url) throw new Error('Upload URL is missing');
@@ -1236,11 +1304,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         }
         }),
         ...multipartFiles.map(async (file) => {
-          let objectKey = '';
+          const { objectKey } = file;
           let putCompleted = false;
           const multipartState = { objectStored: false };
           try {
-            objectKey = opts.crypto.objectKeyForPath(opts.key, file.item.path);
             await uploadMultipartFile(file.entry, objectKey, file.hash, multipartState);
             putCompleted = multipartState.objectStored;
             return { file, objectKey, hash: file.hash, putCompleted, error: undefined } as const;
@@ -1251,54 +1318,93 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         }),
       ]);
 
-      const batchUploadedKeys: string[] = [];
-      const successfulPaths: string[] = [];
       for (const result of batchResults) {
-        if (result.putCompleted && result.objectKey) queueUploaded([result.objectKey]);
+        if (result.putCompleted) pendingUploaded.add(result.objectKey);
         if (result.error || !('hash' in result) || !result.hash) {
           failures.push({ path: result.file.item.path, error: result.error ?? 'Upload failed' });
         } else {
-          manifest.entries[result.file.item.path] = {
-            path: result.file.item.path,
+          replacements.set(result.file.item.path, {
             objectKey: result.objectKey,
             size: result.hash.size,
             mtimeMs: result.hash.mtimeMs,
             sha256: result.hash.sha256,
-            uploadedAt: now().toISOString(),
-          };
-          batchUploadedKeys.push(result.objectKey);
-          successfulPaths.push(result.file.item.path);
-          changedPaths.add(result.file.item.path);
-          changedUploadPaths.add(result.file.item.path);
+          });
         }
         progress(result.file.item.path);
       }
-
-      if (successfulPaths.length > 0) {
-        queueUploaded(batchUploadedKeys);
-        uploaded += successfulPaths.length;
-      }
     }
 
-    const manifestChanges: ManifestChanges | undefined = changedPaths.size > 0
-      ? { manifest, baseVersion: loaded.version, changedPaths }
-      : undefined;
-    const commitOutcome = await flushPendingCommits(failures, manifestChanges);
-    if (commitOutcome?.applied) {
-      manifest = commitOutcome.manifest;
-    } else if (manifestChanges) {
-      manifest = baseManifest;
+    const dataCommit = await flushUploaded(failures);
+    for (const [filePath, replacement] of replacements) {
+      if (!dataCommit.rejected.has(replacement.objectKey)) continue;
+      replacements.delete(filePath);
+      failures.push({ path: filePath, error: 'Uploaded object was rejected by the server' });
+    }
+
+    let manifest = baseManifest;
+    if (dataCommit.failed) {
+      failures.push({ path: MANIFEST_OBJECT_KEY, error: 'Manifest update deferred because a data commit failed' });
+    } else {
+      try {
+        const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest));
+        manifest = outcome.update.manifest;
+        if (outcome.applied) {
+          for (const key of outcome.update.removedKeys) pendingDeleted.add(key);
+        }
+        for (const item of internal.items) {
+          const entry = manifest.entries[item.path];
+          const replacement = replacements.get(item.path);
+          const original = baseManifest.entries[item.path];
+          if (entry && (replacement?.objectKey === entry.objectKey
+            || (item.action === 'unchanged' && entry.sha256 === original?.sha256 && entry.size === targets.get(item.path)?.size))) {
+            knownPaths.add(item.path);
+          }
+        }
+        try {
+          await stateStore.save({ version: 1, knownPaths: [...knownPaths].sort(), updatedAt: timestamp.toISOString() });
+        } catch (error) {
+          failures.push({ path: '<sync-state>', error: errorText(error) });
+        }
+        await flushDeleted(manifest, failures);
+      } catch (error) {
+        failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
+      }
     }
     for (const item of internal.items) {
       if (item.action !== 'upload') progress(item.path);
     }
-    return { manifest, uploaded, failed: failures };
+    return { manifest, uploaded: replacements.size, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest) };
   }
 
-  async function restore(destDir: string, filter?: (filePath: string) => boolean): Promise<{ restored: number; errors?: SyncFailure[] }> {
+  async function restore(
+    destDir: string,
+    filterOrOptions?: RestoreFilter | RestoreOptions,
+    asOf?: string | Date,
+  ): Promise<RestoreResult> {
+    let filter: RestoreFilter | undefined;
+    let asOfInput = asOf;
+    if (typeof filterOrOptions === 'function') {
+      filter = filterOrOptions;
+    } else if (filterOrOptions !== undefined) {
+      if (!isRecord(filterOrOptions)) throw new TypeError('Invalid restore options');
+      if (filterOrOptions.filter !== undefined && typeof filterOrOptions.filter !== 'function') {
+        throw new TypeError('Invalid restore filter');
+      }
+      filter = filterOrOptions.filter;
+      asOfInput = asOf ?? filterOrOptions.asOf;
+    }
+    const asOfDate = asOfInput instanceof Date ? new Date(asOfInput.getTime()) : typeof asOfInput === 'string' ? new Date(asOfInput) : undefined;
+    if (asOfInput !== undefined && (!asOfDate || !Number.isFinite(asOfDate.getTime()))) throw new RangeError('Invalid asOf date');
     const loaded = await readManifest();
     const manifest = loaded.manifest;
-    const entries = Object.values(manifest.entries).filter((entry) => !filter || filter(entry.path));
+    const skipped: NonNullable<RestoreResult['skipped']> = [];
+    const entries: Array<VersionMetadata & { path: string }> = [];
+    for (const entry of Object.values(manifest.entries)) {
+      if (filter && !filter(entry.path)) continue;
+      const version = asOfDate ? selectVersionAsOf(entry, asOfDate) : entry;
+      if (version) entries.push({ ...version, path: entry.path });
+      else skipped.push({ path: entry.path, reason: 'not-existing-at-asOf' });
+    }
     const errors: SyncFailure[] = [];
     let restored = 0;
     await mkdir(destDir, { recursive: true });
@@ -1365,7 +1471,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         }
       }
     }
-    return { restored, ...(errors.length > 0 ? { errors } : {}) };
+    return { restored, ...(errors.length > 0 ? { errors } : {}), ...(skipped.length > 0 ? { skipped } : {}) };
   }
 
   return { plan, run, restore };
