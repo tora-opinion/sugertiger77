@@ -8,6 +8,7 @@ import type {
   SubscriptionStore,
 } from 'r2-vault-contracts';
 import { authenticate, createSubscriptionStore } from '../auth/index.js';
+import { isAccountUnavailable } from '../auth/account-state.js';
 import type { Env } from '../env.js';
 
 const PLAN_IDS: readonly PlanId[] = ['basic', 'plus', 'pro'];
@@ -38,7 +39,12 @@ export interface StripeLikeClient {
   };
   checkout: {
     sessions: {
-      create(params: Stripe.Checkout.SessionCreateParams): Promise<Stripe.Checkout.Session>;
+      create(
+        params: Stripe.Checkout.SessionCreateParams,
+        options?: Stripe.RequestOptions,
+      ): Promise<Stripe.Checkout.Session>;
+      list(params: Stripe.Checkout.SessionListParams): Promise<{ data: unknown[]; has_more: boolean }>;
+      expire(sessionId: string): Promise<unknown>;
     };
   };
   billingPortal: {
@@ -128,7 +134,7 @@ function orderingCustomerId(event: StripeEventRecord): string | null {
 
 function apiError(
   status: number,
-  code: 'unauthorized' | 'invalid_request' | 'internal',
+  code: 'unauthorized' | 'invalid_request' | 'not_found' | 'internal',
   message: string,
 ): Response {
   return Response.json({ error: { code, message } }, { status });
@@ -382,8 +388,15 @@ async function authenticatedUser(
   if (!user || !isNonEmptyString(user.userId)) {
     return apiError(401, 'unauthorized', 'unauthorized');
   }
+  if (await isAccountUnavailable(env, user.userId)) return unavailableAccount();
   return user;
 }
+
+function unavailableAccount(): Response {
+  return apiError(410, 'not_found', 'account is unavailable');
+}
+
+const CHECKOUT_LEASE_MS = 5 * 60 * 1000;
 
 async function checkout(
   req: Request,
@@ -423,7 +436,7 @@ async function checkout(
     await deps.store.update(user.userId, { stripeCustomerId: customerId });
   }
 
-  const session = await deps.stripe.checkout.sessions.create({
+  const sessionParams: Stripe.Checkout.SessionCreateParams = {
     mode: 'subscription',
     line_items: [{ price: prices[body.plan], quantity: 1 }],
     customer: customerId,
@@ -432,7 +445,33 @@ async function checkout(
     subscription_data: { metadata: { userId: user.userId, plan: body.plan } },
     success_url: appUrl(env, '/billing/success'),
     cancel_url: appUrl(env, '/billing/cancel'),
+  };
+  const leaseId = crypto.randomUUID();
+  await env.DB.prepare('DELETE FROM checkout_in_progress WHERE user_id = ? AND expires_at <= ?')
+    .bind(user.userId, Date.now()).run();
+  const lease = await env.DB.prepare(
+    `INSERT INTO checkout_in_progress (user_id, lease_id, expires_at)
+     SELECT id, ?, ? FROM users WHERE id = ? AND deletion_started_at IS NULL`,
+  ).bind(leaseId, Date.now() + CHECKOUT_LEASE_MS, user.userId).run();
+  if (lease.meta.changes !== 1) return unavailableAccount();
+
+  // Keep the lease until expiry if create fails ambiguously or the account
+  // state cannot be read. A deletion retry can then list the Stripe sessions.
+  const session = await deps.stripe.checkout.sessions.create(sessionParams, {
+    timeout: 60_000,
+    maxNetworkRetries: 1,
   });
+  const deleting = await isAccountUnavailable(env, user.userId);
+  if (deleting) {
+    try {
+      await deps.stripe.checkout.sessions.expire(session.id);
+    } catch {
+      console.warn('checkout_expiration_after_account_deletion_failed');
+    }
+  }
+  await env.DB.prepare('DELETE FROM checkout_in_progress WHERE user_id = ? AND lease_id = ?')
+    .bind(user.userId, leaseId).run();
+  if (deleting) return unavailableAccount();
   if (!isNonEmptyString(session.url)) throw new BillingConfigurationError('stripe checkout url missing');
   return Response.json({ url: session.url }, { status: 200 });
 }
@@ -450,10 +489,12 @@ async function portal(
     return apiError(400, 'invalid_request', 'billing customer is not configured');
   }
 
+  if (await isAccountUnavailable(env, userOrResponse.userId)) return unavailableAccount();
   const session = await deps.stripe.billingPortal.sessions.create({
     customer: record.stripeCustomerId,
     return_url: appUrl(env, '/billing'),
   });
+  if (await isAccountUnavailable(env, userOrResponse.userId)) return unavailableAccount();
   if (!isNonEmptyString(session.url)) throw new BillingConfigurationError('stripe portal url missing');
   return Response.json({ url: session.url }, { status: 200 });
 }
@@ -957,21 +998,69 @@ function stripeClientFor(env: Env): StripeLikeClient {
   });
 }
 
-/** Cancel the account's current subscription before auth deletes any local data. */
+async function* customerStripeItems(
+  customerId: string,
+  list: (cursor: string | undefined) => Promise<{ data: unknown[]; has_more: boolean }>,
+): AsyncGenerator<{ id: string; status: string }> {
+  let cursor: string | undefined;
+  const seen = new Set<string>();
+  while (true) {
+    const page = await list(cursor);
+    if (!isRecord(page) || !Array.isArray(page.data) || typeof page.has_more !== 'boolean') {
+      throw new Error('invalid Stripe list response');
+    }
+    let lastId: string | undefined;
+    for (const item of page.data) {
+      if (!isRecord(item) || !isNonEmptyString(item.id) || !isNonEmptyString(item.status)
+        || readCustomerId(item.customer, true) !== customerId) {
+        throw new Error('invalid Stripe customer list item');
+      }
+      lastId = item.id;
+      yield { id: item.id, status: item.status };
+    }
+    if (!page.has_more) return;
+    if (!lastId || seen.has(lastId)) throw new Error('invalid Stripe pagination');
+    seen.add(lastId);
+    cursor = lastId;
+  }
+}
+
+/** Close Stripe checkout and verify subscriptions before auth deletes local data. */
 export async function cancelStripeSubscriptionsForAccount(
   userId: string,
   env: Env,
   stripeOverride?: StripeLikeClient,
 ): Promise<void> {
+  const checkoutInProgress = await env.DB.prepare(
+    'SELECT 1 AS in_progress FROM checkout_in_progress WHERE user_id = ? AND expires_at > ? LIMIT 1',
+  ).bind(userId, Date.now()).first<{ in_progress: number }>();
+  if (checkoutInProgress) throw new Error('Stripe checkout is still in progress');
   const account = await env.DB.prepare(
     'SELECT stripe_customer_id, stripe_subscription_id FROM users WHERE id = ?',
   )
     .bind(userId)
     .first<{ stripe_customer_id: string | null; stripe_subscription_id: string | null }>();
   if (!account || !isNonEmptyString(account.stripe_customer_id)) return;
+  if (!stripeOverride && !isNonEmptyString(env.STRIPE_SECRET_KEY)) {
+    throw new BillingConfigurationError('stripe secret key missing for linked customer');
+  }
   const customerId = account.stripe_customer_id;
 
   const stripe = stripeOverride ?? stripeClientFor(env);
+  const openSessions = customerStripeItems(customerId, (cursor) => stripe.checkout.sessions.list({
+    customer: customerId, status: 'open', limit: 100, ...(cursor ? { starting_after: cursor } : {}),
+  }));
+  // Finish pagination before expiring sessions in the filtered result set.
+  const sessionIds = new Set<string>();
+  for await (const session of openSessions) {
+    if (session.status !== 'open') throw new Error('invalid Stripe checkout session status');
+    sessionIds.add(session.id);
+  }
+  for (const sessionId of sessionIds) await stripe.checkout.sessions.expire(sessionId);
+
+  const subscriptions = () => customerStripeItems(customerId, (cursor) => stripe.subscriptions.list({
+    customer: customerId, status: 'all', limit: 100, ...(cursor ? { starting_after: cursor } : {}),
+  }));
   const handledSubscriptionIds = new Set<string>();
   const storedSubscriptionId = account.stripe_subscription_id;
   if (isNonEmptyString(storedSubscriptionId)) {
@@ -993,37 +1082,18 @@ export async function cancelStripeSubscriptionsForAccount(
     }
   }
 
-  let startingAfter: string | undefined;
-  const seen = new Set<string>();
-  while (true) {
-    const page = await stripe.subscriptions.list({
-      customer: customerId,
-      status: 'all',
-      limit: 100,
-      ...(startingAfter ? { starting_after: startingAfter } : {}),
-    });
-    if (!isRecord(page) || !Array.isArray(page.data) || typeof page.has_more !== 'boolean') {
-      throw new Error('invalid Stripe subscription list response');
+  for await (const subscription of subscriptions()) {
+    if (handledSubscriptionIds.has(subscription.id)) continue;
+    if (subscription.status !== 'canceled' && subscription.status !== 'incomplete_expired') {
+      await stripe.subscriptions.cancel(subscription.id);
     }
-    let lastId: string | null = null;
-    for (const rawSubscription of page.data) {
-      if (!isRecord(rawSubscription) || !isNonEmptyString(rawSubscription.id)) {
-        throw new Error('invalid Stripe subscription list item');
-      }
-      const subscriptionCustomerId = readCustomerId(rawSubscription.customer, true);
-      if (subscriptionCustomerId !== customerId || !isNonEmptyString(rawSubscription.status)) {
-        throw new Error('Stripe returned a subscription for a different customer');
-      }
-      lastId = rawSubscription.id;
-      if (handledSubscriptionIds.has(rawSubscription.id)) continue;
-      if (rawSubscription.status !== 'canceled' && rawSubscription.status !== 'incomplete_expired') {
-        await stripe.subscriptions.cancel(rawSubscription.id);
-      }
+    handledSubscriptionIds.add(subscription.id);
+  }
+
+  for await (const subscription of subscriptions()) {
+    if (['active', 'trialing', 'past_due'].includes(subscription.status)) {
+      throw new Error('Stripe customer still has a live subscription');
     }
-    if (!page.has_more) return;
-    if (!lastId || seen.has(lastId)) throw new Error('invalid Stripe subscription pagination');
-    seen.add(lastId);
-    startingAfter = lastId;
   }
 }
 
@@ -1033,11 +1103,12 @@ export async function handleBilling(
   env: Env,
   ctx: ExecutionContext,
 ): Promise<Response | null> {
-  const stripe = stripeClientFor(env);
+  if (!isBillingPath(new URL(req.url).pathname)) return null;
+  let stripe: StripeLikeClient | undefined;
   const handler = createBillingHandler({
     authenticate,
     store: createSubscriptionStore(env),
-    stripe,
+    get stripe() { return stripe ??= stripeClientFor(env); },
     eventStore: createD1StripeEventStore(env.DB),
     webhookCryptoProvider: Stripe.createSubtleCryptoProvider(),
   });

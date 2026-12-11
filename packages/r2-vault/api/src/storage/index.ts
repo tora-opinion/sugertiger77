@@ -2,6 +2,7 @@ import { AwsClient } from 'aws4fetch';
 import {
   MULTIPART_MAX_OBJECT_BYTES,
   MANIFEST_OBJECT_KEY,
+  MANIFEST_QUOTA_ALLOWANCE_BYTES,
   PLAN_QUOTA_BYTES,
   MULTIPART_THRESHOLD_BYTES,
   isSubscriptionUsable,
@@ -24,7 +25,18 @@ export const MAX_SWEEP_USERS_PER_RUN = 200;
 export const MAX_SWEEP_OBJECTS_PER_RUN = 1_000;
 const MAX_SWEEP_MULTIPARTS_PER_RUN = 100;
 const MAX_SWEEP_COMPLETED_UPLOADS_PER_RUN = 100;
-const SWEEP_PAGE_SIZE = 1_000;
+const MAX_SWEEP_STALE_RESERVATIONS_PER_RUN = 1_000;
+// Paid Workers: D1 1,000 calls (one per batch), 10,000 total subrequests;
+// Free: D1 50, 50 external / 1,000 internal. This hourly cron uses the Paid budget.
+// https://developers.cloudflare.com/d1/platform/limits/
+// https://developers.cloudflare.com/workers/platform/limits/
+// The three phases plus acquire/load/release use at most 771 D1 calls and
+// 3,006 subrequests. Stop issuing work after 9 of the 10 leased minutes
+// to leave room for an in-flight request and stay below the 15-minute cron limit.
+const SWEEP_LEASE_MS = 10 * 60 * 1000;
+const SWEEP_DEADLINE_MS = 9 * 60 * 1000;
+const SWEEP_PAGE_SIZE = 100;
+const SWEEP_NAME = 'storage-orphans';
 const MAX_PENDING_MULTIPARTS = 10;
 const MAX_MULTIPART_ETAG_LENGTH = 1024;
 const MULTIPART_PART_DOMAIN = 'r2-vault/multipart-part/v1';
@@ -32,6 +44,41 @@ const OBJECT_PUT_DOMAIN = 'r2-vault/object-put/v1';
 const OBJECT_PUT_PATH = '/v1/storage/object';
 const OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}(?:\.enc)?$/;
 const MANIFEST_STAGING_KEY_PATTERN = /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/;
+function manifestStagingKeySql(key: string): string {
+  return `(${key} GLOB 'manifest-*.enc' AND LENGTH(${key}) BETWEEN 29 AND 77
+    AND SUBSTR(${key}, 10, LENGTH(${key}) - 13) NOT GLOB '*[^A-Za-z0-9_-]*')`;
+}
+
+function usesManifestAllowanceSql(key: string, size: string): string {
+  return `(${manifestStagingKeySql(key)} AND ${size} <= ${MANIFEST_QUOTA_ALLOWANCE_BYTES})`;
+}
+
+// Expired multipart rows still own their key. Count their manifest bytes until
+// abort because a completion that started before expiry may still publish them.
+function outstandingUploads(user: string, now: string, cutoff: string, exclude: string): string {
+  return `SELECT reservation.object_key, reservation.reserved_size AS size
+    FROM upload_reservations AS reservation
+    WHERE reservation.user_id = ${user} AND ${exclude}
+      AND (reservation.expires_at > ${now} OR reservation.put_started_at IS NOT NULL OR reservation.put_at IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM object_usage WHERE user_id = ${user} AND object_key = reservation.object_key)
+    UNION ALL
+    SELECT pending.object_key, pending.size FROM multipart_uploads AS pending
+    WHERE pending.user_id = ${user} AND pending.status = 'pending'
+      AND (pending.created_at >= ${cutoff} OR ${manifestStagingKeySql('pending.object_key')})
+      AND NOT EXISTS (SELECT 1 FROM object_usage WHERE user_id = ${user} AND object_key = pending.object_key)`;
+}
+
+const usesManifestAllowance = usesManifestAllowanceSql('object_key', 'size');
+const stagingBytes = `COALESCE(SUM(size) FILTER (WHERE ${usesManifestAllowance}), 0)`;
+const dataBytes = `COALESCE(SUM(size) FILTER (WHERE NOT ${usesManifestAllowance}), 0)`;
+
+async function requireUnfinalizedKeys(env: Env, userId: string, keysJson: string): Promise<void> {
+  const finalized = await env.DB.prepare(
+    'SELECT object_key FROM object_usage WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) LIMIT 1',
+  ).bind(userId, keysJson).first<{ object_key: string }>();
+  if (finalized) throw new StorageError(400, 'invalid_request', 'finalized object key cannot be reused');
+}
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const COMPLETED_GENERATIONS_EXIST = `NOT EXISTS (
   SELECT 1 FROM json_each(?) AS generation WHERE NOT EXISTS (
@@ -39,7 +86,12 @@ const COMPLETED_GENERATIONS_EXIST = `NOT EXISTS (
       AND object_key = json_extract(generation.value, '$.object_key')
       AND id IS json_extract(generation.value, '$.id')
       AND created_at = json_extract(generation.value, '$.created_at')
-      AND put_at = json_extract(generation.value, '$.put_at')
+      AND put_at IS json_extract(generation.value, '$.put_at')
+      AND NOT EXISTS (
+        SELECT 1 FROM multipart_uploads AS pending
+        WHERE pending.user_id = upload_reservations.user_id
+          AND pending.object_key = upload_reservations.object_key AND pending.status = 'pending'
+      )
   )
 )`;
 const encoder = new TextEncoder();
@@ -77,9 +129,9 @@ interface MultipartUploadRow {
 
 interface MultipartReservationRow {
   pending_count: number;
-  pending_bytes: number;
-  single_put_bytes: number;
-  prior_size: number;
+  data_bytes: number;
+  staging_bytes: number;
+  finalized: number;
   key_busy: number;
 }
 
@@ -99,6 +151,7 @@ interface ObjectPutReservationRow extends UploadReservationRow {
 interface ObjectSizeRow {
   object_key: string;
   size: number;
+  updated_at: string;
 }
 
 interface ManifestStateRow {
@@ -240,15 +293,16 @@ async function deleteExpiredOversizedObjects(env: Env, reservations: ExpiredUplo
 
       const current = await env.DB.prepare(
         `SELECT reserved_size, created_at, expires_at FROM upload_reservations
-         WHERE user_id = ? AND object_key = ? AND id IS NULL`,
+         WHERE user_id = ? AND object_key = ? AND id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM object_usage WHERE user_id = upload_reservations.user_id
+             AND object_key = upload_reservations.object_key)`,
       ).bind(reservation.user_id, reservation.object_key).first<CurrentUploadReservationRow>();
       if (
         !current || current.reserved_size !== reservation.reserved_size ||
         current.created_at !== reservation.created_at || current.expires_at !== reservation.expires_at
       ) continue;
 
-      // R2 deletion cannot be transactional with D1, so this generation check is best-effort.
-      await env.BUCKET.delete(`u/${reservation.user_id}/${reservation.object_key}`);
+      await deleteUnprotectedGeneration(env, reservation.user_id, object, new Date().toISOString(), Infinity);
     }
   }
 }
@@ -287,9 +341,6 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
   if (activeManifest?.object_key && request.objects.some(({ objectKey }) => objectKey === activeManifest.object_key)) {
     throw new StorageError(400, 'invalid_request', 'active manifest cannot be reused as a staging key');
   }
-  if (!isSubscriptionUsable(user.subscription_status)) {
-    throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
-  }
 
   const now = new Date();
   const nowIso = now.toISOString();
@@ -304,8 +355,12 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
     byObjectKey.set(object.objectKey, object);
   }
   const canonical = [...byObjectKey.values()];
-  if (canonical.length === 0) return Response.json({ urls: [] });
   const keysJson = JSON.stringify(canonical.map(({ objectKey }) => objectKey));
+  if (canonical.length) await requireUnfinalizedKeys(env, userId, keysJson);
+  if (!isSubscriptionUsable(user.subscription_status)) {
+    throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
+  }
+  if (canonical.length === 0) return Response.json({ urls: [] });
   const expiredReservations = await env.DB.prepare(
     `SELECT user_id, object_key, reserved_size, created_at, expires_at
      FROM upload_reservations
@@ -317,7 +372,7 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
   await deleteExpiredOversizedObjects(env, expiredReservations.results);
 
   const inputs = JSON.stringify(canonical.map((object) => ({ ...object, id: crypto.randomUUID() })));
-  // Committed usage already includes the prior object. Reserve only growth until commit.
+  // Staging has its own bounded allowance. A winning CAS accounts for the manifest delta.
   const reservations = await env.DB.prepare(
     `WITH input AS (
        SELECT json_extract(value, '$.objectKey') AS object_key,
@@ -329,9 +384,17 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
        FROM upload_reservations
        WHERE user_id = ?2 AND (expires_at > ?3 OR put_started_at IS NOT NULL OR put_at IS NOT NULL)
          AND object_key IN (SELECT object_key FROM input)
-     ), pending AS (
-       SELECT object_key, size FROM multipart_uploads
-       WHERE user_id = ?2 AND status = 'pending' AND created_at >= ?5
+     ), outstanding AS (
+       SELECT object_key, reserved_size AS size FROM input
+       UNION ALL
+       ${outstandingUploads('?2', '?3', '?5', 'reservation.object_key NOT IN (SELECT object_key FROM input)')}
+     ), capacity AS MATERIALIZED (
+       SELECT ${dataBytes} AS data_bytes, ${stagingBytes} AS staging_bytes FROM outstanding
+     ), growth AS (
+       SELECT ${dataBytes} AS data_bytes, ${stagingBytes} AS staging_bytes FROM (
+         SELECT input.object_key, input.reserved_size AS size FROM input LEFT JOIN existing USING (object_key)
+         WHERE existing.object_key IS NULL
+       )
      )
      INSERT INTO upload_reservations (user_id, object_key, reserved_size, created_at, expires_at, id, put_started_at, put_at)
      SELECT ?2, input.object_key, input.reserved_size, COALESCE(existing.created_at, ?3),
@@ -345,26 +408,20 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
            SELECT 1 FROM manifest_state WHERE user_id = ?2 AND object_key IN (SELECT object_key FROM input)
          )
          AND NOT EXISTS (
+           SELECT 1 FROM object_usage WHERE user_id = ?2 AND object_key IN (SELECT object_key FROM input)
+         )
+         AND NOT EXISTS (
            SELECT 1 FROM existing JOIN input USING (object_key)
            WHERE existing.reserved_size <> input.reserved_size OR existing.expires_at <= ?3
          )
-         AND NOT EXISTS (SELECT 1 FROM pending WHERE object_key IN (SELECT object_key FROM input))
-         AND (
-           (SELECT COUNT(*) FROM existing) = (SELECT COUNT(*) FROM input)
-           OR bytes_used
-             + COALESCE((SELECT SUM(MAX(0, input.reserved_size - COALESCE(prior.size, 0)))
-                        FROM input LEFT JOIN object_usage AS prior
-                          ON prior.user_id = ?2 AND prior.object_key = input.object_key), 0)
-             + COALESCE((SELECT SUM(MAX(0, reservation.reserved_size - COALESCE(prior.size, 0)))
-                        FROM upload_reservations AS reservation LEFT JOIN object_usage AS prior
-                          ON prior.user_id = reservation.user_id AND prior.object_key = reservation.object_key
-                        WHERE reservation.user_id = ?2
-                          AND (reservation.expires_at > ?3 OR reservation.put_started_at IS NOT NULL OR reservation.put_at IS NOT NULL)
-                          AND reservation.object_key NOT IN (SELECT object_key FROM input)), 0)
-             + COALESCE((SELECT SUM(MAX(0, pending.size - COALESCE(prior.size, 0)))
-                        FROM pending LEFT JOIN object_usage AS prior
-                          ON prior.user_id = ?2 AND prior.object_key = pending.object_key), 0)
-             <= ?7
+         AND NOT EXISTS (
+           SELECT 1 FROM multipart_uploads WHERE user_id = ?2 AND status = 'pending'
+             AND object_key IN (SELECT object_key FROM input)
+         )
+         AND EXISTS (
+           SELECT 1 FROM growth CROSS JOIN capacity
+           WHERE (growth.data_bytes = 0 OR users.bytes_used + capacity.data_bytes <= ?7)
+             AND (growth.staging_bytes = 0 OR capacity.staging_bytes <= ${MANIFEST_QUOTA_ALLOWANCE_BYTES})
          )
      )
      ON CONFLICT(user_id, object_key) DO UPDATE SET
@@ -378,6 +435,7 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
   ).bind(inputs, userId, nowIso, reservationExpiresAt, multipartCutoff, user.plan, quotaFor(user.plan))
     .all<{ object_key: string; reserved_size: number; id: string; expires_at: string }>();
   if (reservations.results.length !== canonical.length) {
+    await requireUnfinalizedKeys(env, userId, keysJson);
     const conflict = await env.DB.prepare(
       `SELECT 1 AS conflict FROM json_each(?1) AS item
        WHERE EXISTS (
@@ -388,9 +446,9 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
        ) OR EXISTS (
          SELECT 1 FROM multipart_uploads
          WHERE user_id = ?2 AND object_key = json_extract(item.value, '$.objectKey')
-           AND status = 'pending' AND created_at >= ?4
+           AND status = 'pending'
        ) LIMIT 1`,
-    ).bind(inputs, userId, nowIso, multipartCutoff).first<{ conflict: number }>();
+    ).bind(inputs, userId, nowIso).first<{ conflict: number }>();
     if (conflict) throw new StorageError(409, 'invalid_request', 'object has a conflicting upload reservation');
     const latestUser = await getStorageUser(env, userId);
     requireStorageAccount(latestUser);
@@ -459,13 +517,15 @@ interface CommitRequest {
 function parseCommitRequest(value: unknown): CommitRequest {
   if (!isRecord(value)) throw new StorageError(400, 'invalid_request', 'invalid request');
   const uploaded = Array.from(new Set(requireObjectKeys(value.uploaded, 'uploaded keys')));
-  const deleted = Array.from(new Set(requireObjectKeys(value.deleted, 'deleted keys')));
+  if (!Array.isArray(value.deleted) || value.deleted.length > MAX_BATCH_SIZE) {
+    throw new StorageError(400, 'invalid_request', 'invalid deleted keys');
+  }
+  const uploadedSet = new Set(uploaded);
+  const deleted = [...new Set(value.deleted.flatMap((key: unknown) =>
+    typeof key === 'string' && key.startsWith('u/') ? [] : [requireObjectKey(key)],
+  ))].filter((key) => !uploadedSet.has(key));
   if (uploaded.some((key) => key === MANIFEST_OBJECT_KEY || MANIFEST_STAGING_KEY_PATTERN.test(key))) {
     throw new StorageError(400, 'invalid_request', 'manifest keys must use the manifest field');
-  }
-  const deletedSet = new Set(deleted);
-  if (uploaded.some((key) => deletedSet.has(key))) {
-    throw new StorageError(400, 'invalid_request', 'uploaded and deleted keys must not overlap');
   }
   if (value.manifest === undefined) return { uploaded, deleted };
   if (
@@ -553,17 +613,15 @@ async function processManifestCommit(
      AND ${COMPLETED_GENERATIONS_EXIST}`,
   ).bind(userId, reservationKeys, completedGenerations, userId);
 
-  const results = await env.DB.batch([usageUpdate, updateExisting, insertInitial, removeReservation]);
-  const applied = results[1]?.meta.changes === 1 || results[2]?.meta.changes === 1;
+  // A future base version can become current after the read that supplied priorSize.
+  const matchesBase = (state?.version ?? 0) === manifest.baseVersion;
+  const results = await env.DB.batch(matchesBase
+    ? [usageUpdate, updateExisting, insertInitial, removeReservation]
+    : [removeReservation]);
+  const applied = matchesBase && (results[1]?.meta.changes === 1 || results[2]?.meta.changes === 1);
 
   if (applied) {
-    if (state?.object_key) {
-      try {
-        await env.BUCKET.delete(`u/${userId}/${state.object_key}`);
-      } catch {
-        // The orphan sweep recovers old manifest objects if R2 cleanup fails.
-      }
-    }
+    if (state?.object_key) await deleteUnprotectedObjects(env, userId, [state.object_key]);
     return { status: 'applied', version: targetVersion };
   }
 
@@ -571,12 +629,8 @@ async function processManifestCommit(
   const version = current?.version ?? 0;
   // An identical concurrent retry may have won with this exact object. Keep the
   // now-active object and remove only a losing, unreferenced staging object.
-  if (current?.object_key !== manifest.stagingKey && results[3]?.meta.changes === 1) {
-    try {
-      await env.BUCKET.delete(`u/${userId}/${manifest.stagingKey}`);
-    } catch {
-      // The orphan sweep recovers unreferenced staging objects if R2 cleanup fails.
-    }
+  if (current?.object_key !== manifest.stagingKey && results.at(-1)?.meta.changes === 1) {
+    await deleteUnprotectedObjects(env, userId, [manifest.stagingKey]);
   }
   return { status: 'conflict', version };
 }
@@ -618,29 +672,18 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     }
     if (state?.object_key) {
       if (!OBJECT_KEY_PATTERN.test(state.object_key)) throw new Error('invalid manifest object key');
-      const prior = await env.BUCKET.head(`u/${userId}/${state.object_key}`);
-      if (prior) {
-        if (!Number.isSafeInteger(prior.size) || prior.size < 0) throw new Error('invalid R2 object size');
-        priorManifestSize = prior.size;
-      } else if (state.object_size !== null && Number.isSafeInteger(state.object_size) && state.object_size >= 0) {
-        priorManifestSize = state.object_size;
-      }
+      priorManifestSize = state.object_size ?? 0;
     }
     manifestState = state;
     manifestActualSize = stagedObject.size;
-    if (reservation.put_at !== null) manifestGeneration = JSON.stringify([reservation]);
+    manifestGeneration = JSON.stringify([reservation]);
   }
 
-  const deletedKeySet = new Set(deleted);
-  if (manifest && deletedKeySet.has(manifest.stagingKey)) {
-    throw new StorageError(400, 'invalid_request', 'manifest staging key cannot be deleted in the same commit');
-  }
-  if (deleted.some((key) => MANIFEST_STAGING_KEY_PATTERN.test(key))) {
-    const stateForDeletion = manifest ? manifestState : await getManifestState(env, userId);
-    if (stateForDeletion?.object_key && deletedKeySet.has(stateForDeletion.object_key)) {
-      throw new StorageError(400, 'invalid_request', 'active manifest object cannot be deleted as a data object');
-    }
-  }
+  const deletionCandidates = deleted.filter((key) => key !== MANIFEST_OBJECT_KEY && key !== manifest?.stagingKey);
+  const protectedKeys = await objectProtectionSets(env, userId, deletionCandidates, nowIso, false);
+  const deletable = deletionCandidates.filter((key) =>
+    !protectedKeys.reserved.has(key) && !protectedKeys.multipart.has(key) && protectedKeys.manifestKey !== key,
+  );
 
   const uploadedJson = JSON.stringify(uploaded);
   const [singleReservations, priorObjects] = await Promise.all([
@@ -649,7 +692,7 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
        WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND (id IS NOT NULL OR expires_at > ? OR put_at IS NOT NULL)`,
     ).bind(userId, uploadedJson, nowIso).all<UploadReservationRow>(),
     env.DB.prepare(
-      `SELECT object_key, size FROM object_usage
+      `SELECT object_key, size, updated_at FROM object_usage
        WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))`,
     ).bind(userId, JSON.stringify([...new Set([...uploaded, ...deleted])])).all<ObjectSizeRow>(),
   ]);
@@ -663,6 +706,12 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     const heads = await Promise.all(chunk.map((objectKey) => env.BUCKET.head(`u/${userId}/${objectKey}`)));
     heads.forEach((object, index) => {
       const objectKey = chunk[index];
+      const finalizedSize = priorSizes.get(objectKey);
+      if (finalizedSize !== undefined) {
+        if (!object) missingObjectKeys.push(objectKey);
+        else if (object.size !== finalizedSize) console.warn('finalized_object_size_mismatch');
+        return;
+      }
       if (!object) {
         missingObjectKeys.push(objectKey);
         return;
@@ -676,88 +725,111 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     });
   }
 
-  const allowInactiveRecommits = !manifest && actualSizes.every(({ objectKey }) => priorSizes.has(objectKey));
+  const allowInactiveRecommits = !manifest && actualSizes.length === 0;
   if (!isSubscriptionUsable(user.subscription_status) && !allowInactiveRecommits) {
     throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
   }
   const rejected = new Set<string>();
   for (const object of actualSizes) {
     const reservedSize = reservations.get(object.objectKey)?.reserved_size;
-    const isFinalizedRecommit = priorSizes.has(object.objectKey);
-    if ((!isFinalizedRecommit && reservedSize === undefined) || (reservedSize !== undefined && object.size > reservedSize)) {
+    if (reservedSize === undefined || object.size > reservedSize) {
       rejected.add(object.objectKey);
     }
   }
 
-  const accepted = actualSizes.filter((object) => !rejected.has(object.objectKey));
-  const removedKeys = new Set([...deleted, ...rejected]);
+  const deletableKeys = new Set(deletable);
+  const deletions = priorObjects.results.filter(({ object_key }) => deletableKeys.has(object_key));
+  const deletionGenerations = JSON.stringify(deletions);
   const quotaBytes = quotaFor(user.plan);
-  const projectedUsage = (): number => Math.max(0,
-    user.bytes_used
-      + accepted.reduce((sum, object) => sum + object.size - (priorSizes.get(object.objectKey) ?? 0), 0)
-      - [...removedKeys].reduce((sum, objectKey) => sum + (priorSizes.get(objectKey) ?? 0), 0),
-  );
-  const overflowCandidates = accepted.slice().sort((a, b) => b.size - a.size);
-  while (projectedUsage() > quotaBytes && overflowCandidates.length > 0) {
-    const overflow = overflowCandidates.shift()!;
+  const candidates = actualSizes.filter(({ objectKey }) => !rejected.has(objectKey));
+  let projectedUsage = user.bytes_used
+    + candidates.reduce((sum, { size }) => sum + size, 0)
+    - deletions.reduce((sum, { size }) => sum + size, 0);
+  const overflowCandidates = candidates.filter(({ size }) => size > 0).sort((a, b) => b.size - a.size);
+  for (const overflow of overflowCandidates) {
+    if (projectedUsage <= quotaBytes) break;
     rejected.add(overflow.objectKey);
-    removedKeys.add(overflow.objectKey);
-    accepted.splice(accepted.findIndex((object) => object.objectKey === overflow.objectKey), 1);
+    projectedUsage -= overflow.size;
   }
-
-  const deleteKeys = [...removedKeys].map((objectKey) => `u/${userId}/${objectKey}`);
+  const accepted = candidates.filter(({ objectKey }) => !rejected.has(objectKey));
 
   const completedGenerations = JSON.stringify(singleReservations.results
-    .filter((row) => row.put_at !== null && !missingObjectKeys.includes(row.object_key))
+    .filter((row) => (row.id === null || row.put_at !== null)
+      && !priorSizes.has(row.object_key) && !missingObjectKeys.includes(row.object_key))
     .map(({ object_key, id, created_at, put_at }) => ({ object_key, id, created_at, put_at })));
   // A completed reservation can be swept between HEAD and this batch.
   const now = new Date().toISOString();
+  const commitId = crypto.randomUUID();
+  const acceptedBytes = accepted.reduce((sum, { size }) => sum + size, 0);
+  const dependsOnDeletions = acceptedBytes > 0 && user.bytes_used + acceptedBytes > quotaBytes;
+  const hasNewObjects = actualSizes.some(({ size }) => size > 0);
+  // Repeat the protection predicate inside the transaction.
+  const canDelete = (user: string, key: string) => `NOT EXISTS (
+    SELECT 1 FROM upload_reservations AS reservation
+    WHERE reservation.user_id = ${user} AND reservation.object_key = ${key}
+      AND (reservation.expires_at > ? OR (reservation.put_started_at IS NOT NULL AND reservation.put_at IS NULL))
+  ) AND NOT EXISTS (
+    SELECT 1 FROM multipart_uploads AS upload
+    WHERE upload.user_id = ${user} AND upload.object_key = ${key} AND upload.status = 'pending'
+  ) AND NOT EXISTS (
+    SELECT 1 FROM manifest_state AS manifest
+    WHERE manifest.user_id = ${user} AND manifest.object_key = ${key}
+  )`;
+  const matchesDeletion = (object: string) => `${object}.object_key = json_extract(deleted.value, '$.object_key')
+    AND ${object}.size = json_extract(deleted.value, '$.size')
+    AND ${object}.updated_at = json_extract(deleted.value, '$.updated_at')`;
   const usageUpdate = env.DB.prepare(
     `UPDATE users
      SET bytes_used = MAX(0, bytes_used
        + COALESCE((
-         SELECT SUM(CAST(json_extract(upload.value, '$.size') AS INTEGER)
-           - COALESCE((SELECT prior.size FROM object_usage AS prior
-             WHERE prior.user_id = users.id
-               AND prior.object_key = json_extract(upload.value, '$.objectKey')), 0))
-         FROM json_each(?) AS upload
+         SELECT SUM(CAST(json_extract(upload.value, '$.size') AS INTEGER))
+         FROM json_each(?) AS upload WHERE NOT EXISTS (
+           SELECT 1 FROM object_usage AS prior WHERE prior.user_id = users.id
+             AND prior.object_key = json_extract(upload.value, '$.objectKey')
+         )
        ), 0)
        - COALESCE((
-         SELECT SUM(COALESCE((SELECT prior.size FROM object_usage AS prior
-           WHERE prior.user_id = users.id AND prior.object_key = deleted.value), 0))
-         FROM json_each(?) AS deleted
-       ), 0))
+         SELECT SUM(prior.size) FROM json_each(?) AS deleted
+         JOIN object_usage AS prior ON prior.user_id = users.id AND ${matchesDeletion('prior')}
+         WHERE ${canDelete('users.id', 'prior.object_key')}
+       ), 0)), storage_commit_id = ?
      WHERE id = ? AND deletion_started_at IS NULL
        AND (subscription_status IN ('active', 'trialing') OR ? = 1)
+       AND (? = 0 OR (plan IS ? AND bytes_used = ?))
+       AND (? = 0 OR NOT EXISTS (
+         SELECT 1 FROM json_each(?) AS deleted WHERE NOT EXISTS (
+           SELECT 1 FROM object_usage AS prior WHERE prior.user_id = users.id
+             AND ${matchesDeletion('prior')} AND ${canDelete('users.id', 'prior.object_key')}
+         )
+       ))
        AND ${COMPLETED_GENERATIONS_EXIST}
      RETURNING bytes_used, plan`,
-  ).bind(JSON.stringify(accepted), JSON.stringify([...removedKeys]), userId, Number(allowInactiveRecommits), completedGenerations, userId);
+  ).bind(JSON.stringify(accepted), deletionGenerations, now, commitId, userId, Number(allowInactiveRecommits),
+    Number(hasNewObjects), user.plan, user.bytes_used, Number(dependsOnDeletions), deletionGenerations, now,
+    completedGenerations, userId);
+  // Every mutation shares the first statement's guard within this D1 batch.
+  // A concurrent plan/usage change must not turn a stale quota check into a write.
+  const commitApplied = 'EXISTS (SELECT 1 FROM users WHERE id = ? AND storage_commit_id = ?)';
+  // A delete and recreate can happen in the same millisecond. Store a unique
+  // generation in updated_at so equal-sized replacements remain distinguishable.
   const upsertObjects = env.DB.prepare(
     `INSERT INTO object_usage (user_id, object_key, size, updated_at)
      SELECT ?, json_extract(items.value, '$.objectKey'), CAST(json_extract(items.value, '$.size') AS INTEGER), ?
      FROM json_each(?) AS items
-     WHERE EXISTS (
-       SELECT 1 FROM users
-       WHERE id = ? AND deletion_started_at IS NULL
-         AND (subscription_status IN ('active', 'trialing') OR ? = 1)
-     ) AND ${COMPLETED_GENERATIONS_EXIST}
-     ON CONFLICT(user_id, object_key) DO UPDATE SET
-       size = excluded.size,
-       updated_at = excluded.updated_at`,
-  ).bind(userId, now, JSON.stringify(accepted), userId, Number(allowInactiveRecommits), completedGenerations, userId);
+     WHERE ${commitApplied}
+     ON CONFLICT(user_id, object_key) DO NOTHING`,
+  ).bind(userId, `${now}/${commitId}`, JSON.stringify(accepted), userId, commitId);
   const removeObjects = env.DB.prepare(
     `DELETE FROM object_usage
-     WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))
-       AND EXISTS (
-         SELECT 1 FROM users
-         WHERE id = ? AND deletion_started_at IS NULL
-           AND (subscription_status IN ('active', 'trialing') OR ? = 1)
-       ) AND ${COMPLETED_GENERATIONS_EXIST}`,
-  ).bind(userId, JSON.stringify([...removedKeys]), userId, Number(allowInactiveRecommits), completedGenerations, userId);
+     WHERE user_id = ? AND EXISTS (SELECT 1 FROM json_each(?) AS deleted WHERE ${matchesDeletion('object_usage')})
+       AND ${commitApplied} AND ${canDelete('object_usage.user_id', 'object_usage.object_key')}
+     RETURNING object_key`,
+  ).bind(userId, deletionGenerations, userId, commitId, now);
   // Only consume the reservation generation observed before HEAD. A missing
   // object can still be uploaded under an outstanding URL, so keep its unspent reservation.
   const consumedReservations = singleReservations.results
-    .filter((row) => row.id === null || row.put_at !== null)
+    .filter((row) => !priorSizes.has(row.object_key) && (row.id === null || row.put_at !== null)
+      && !missingObjectKeys.includes(row.object_key))
     .map(({ object_key, id, created_at }) => ({ object_key, id, created_at }));
   const removeReservations = env.DB.prepare(
     `DELETE FROM upload_reservations
@@ -766,12 +838,8 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
        WHERE upload_reservations.object_key = json_extract(item.value, '$.object_key')
          AND upload_reservations.id IS json_extract(item.value, '$.id')
          AND upload_reservations.created_at = json_extract(item.value, '$.created_at')
-     ) AND EXISTS (
-       SELECT 1 FROM users
-       WHERE id = ? AND deletion_started_at IS NULL
-         AND (subscription_status IN ('active', 'trialing') OR ? = 1)
-     ) AND ${COMPLETED_GENERATIONS_EXIST}`,
-  ).bind(userId, JSON.stringify(consumedReservations), userId, Number(allowInactiveRecommits), completedGenerations, userId);
+     ) AND ${commitApplied}`,
+  ).bind(userId, JSON.stringify(consumedReservations), userId, commitId);
 
   const results = await env.DB.batch([usageUpdate, upsertObjects, removeObjects, removeReservations]);
   const postCommit = results[0]?.results?.[0] as { bytes_used: number; plan: PlanId | null } | undefined;
@@ -781,21 +849,14 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     if (!isSubscriptionUsable(currentUser.subscription_status) && !allowInactiveRecommits) {
       throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
     }
-    throw new StorageError(409, 'invalid_request', 'completed upload changed during commit');
+    throw new StorageError(409, 'invalid_request', 'storage state changed during commit');
   }
 
   // D1 is the source of finalized state. A failed R2 delete is safe because the
   // orphan sweep removes objects after the D1 record is gone.
-  for (let offset = 0; offset < deleteKeys.length; offset += 1_000) {
-    const batch = deleteKeys.slice(offset, offset + 1_000);
-    if (batch.length) {
-      try {
-        await env.BUCKET.delete(batch);
-      } catch {
-        // Keep the successful D1 result; orphan collection will retry cleanup.
-      }
-    }
-  }
+  const removed = (results[2]?.results ?? []) as Array<{ object_key: string }>;
+  const cleanupKeys = [...removed.map(({ object_key }) => object_key), ...rejected];
+  if (cleanupKeys.length) await deleteUnprotectedObjects(env, userId, cleanupKeys);
 
   let manifestResult: { status: 'applied' | 'conflict'; version: number } | undefined;
   if (manifest && manifestActualSize !== undefined) {
@@ -862,20 +923,16 @@ async function getMultipartReservation(
   env: Env, userId: string, objectKey: string, cutoff: string, now: string,
 ): Promise<MultipartReservationRow> {
   const row = await env.DB.prepare(
-    `SELECT
+    `WITH outstanding AS (
+       ${outstandingUploads('?1', '?4', '?3', 'reservation.object_key <> ?2')}
+     )
+     SELECT
        (SELECT COUNT(*) FROM multipart_uploads WHERE user_id = ?1 AND status = 'pending' AND created_at >= ?3) AS pending_count,
-       COALESCE((SELECT SUM(MAX(0, pending.size - COALESCE(prior.size, 0)))
-         FROM multipart_uploads AS pending LEFT JOIN object_usage AS prior
-           ON prior.user_id = pending.user_id AND prior.object_key = pending.object_key
-         WHERE pending.user_id = ?1 AND pending.status = 'pending' AND pending.created_at >= ?3), 0) AS pending_bytes,
-       COALESCE((SELECT SUM(MAX(0, reservation.reserved_size - COALESCE(prior.size, 0)))
-         FROM upload_reservations AS reservation LEFT JOIN object_usage AS prior
-           ON prior.user_id = reservation.user_id AND prior.object_key = reservation.object_key
-         WHERE reservation.user_id = ?1 AND reservation.object_key <> ?2
-           AND (reservation.expires_at > ?4 OR reservation.put_started_at IS NOT NULL OR reservation.put_at IS NOT NULL)), 0) AS single_put_bytes,
-       COALESCE((SELECT size FROM object_usage WHERE user_id = ?1 AND object_key = ?2), 0) AS prior_size,
+       (SELECT ${dataBytes} FROM outstanding) AS data_bytes,
+       (SELECT ${stagingBytes} FROM outstanding) AS staging_bytes,
+       EXISTS (SELECT 1 FROM object_usage WHERE user_id = ?1 AND object_key = ?2) AS finalized,
        (EXISTS (SELECT 1 FROM multipart_uploads
-         WHERE user_id = ?1 AND object_key = ?2 AND status = 'pending' AND created_at >= ?3)
+         WHERE user_id = ?1 AND object_key = ?2 AND status = 'pending')
         OR EXISTS (SELECT 1 FROM upload_reservations
          WHERE user_id = ?1 AND object_key = ?2 AND
            (expires_at > ?4 OR put_started_at IS NOT NULL OR put_at IS NOT NULL))) AS key_busy`,
@@ -884,13 +941,16 @@ async function getMultipartReservation(
   return row;
 }
 
-function checkMultipartCapacity(user: UserStorageRow, reservation: MultipartReservationRow, size: number): void {
+function checkMultipartCapacity(user: UserStorageRow, reservation: MultipartReservationRow, objectKey: string, size: number): void {
+  if (reservation.finalized) throw new StorageError(400, 'invalid_request', 'finalized object key cannot be reused');
   if (reservation.key_busy) throw new StorageError(409, 'invalid_request', 'object has a conflicting upload reservation');
   if (reservation.pending_count >= MAX_PENDING_MULTIPARTS) {
     throw new StorageError(429, 'rate_limited', 'too many pending multipart uploads');
   }
-  const growth = Math.max(0, size - reservation.prior_size);
-  if (user.bytes_used + reservation.single_put_bytes + reservation.pending_bytes + growth > quotaFor(user.plan)) {
+  const withinCapacity = size <= MANIFEST_QUOTA_ALLOWANCE_BYTES && MANIFEST_STAGING_KEY_PATTERN.test(objectKey)
+    ? reservation.staging_bytes + size <= MANIFEST_QUOTA_ALLOWANCE_BYTES
+    : user.bytes_used + reservation.data_bytes + size <= quotaFor(user.plan);
+  if (!withinCapacity) {
     throw new StorageError(413, 'quota_exceeded', 'storage quota exceeded');
   }
 }
@@ -926,6 +986,7 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
   if (manifestState?.object_key === objectKey) {
     throw new StorageError(400, 'invalid_request', 'active manifest cannot be reused as an upload key');
   }
+  await requireUnfinalizedKeys(env, userId, JSON.stringify([objectKey]));
   const partSize = multipartPartSize(size);
   const partCount = multipartPartCount(size);
   if (!isSubscriptionUsable(user.subscription_status)) {
@@ -936,14 +997,17 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
   const cutoff = pendingCutoff();
   const reservationNow = new Date().toISOString();
   const reservation = await getMultipartReservation(env, userId, objectKey, cutoff, reservationNow);
-  checkMultipartCapacity(user, reservation, size);
+  checkMultipartCapacity(user, reservation, objectKey, size);
 
   const r2Key = `u/${userId}/${objectKey}`;
   const multipart = await env.BUCKET.createMultipartUpload(r2Key);
   const createdAt = new Date().toISOString();
   try {
     const inserted = await env.DB.prepare(
-      `INSERT INTO multipart_uploads
+      `WITH outstanding AS (
+         ${outstandingUploads('?2', '?7', '?8', 'reservation.object_key <> ?3')}
+       )
+       INSERT INTO multipart_uploads
          (upload_id, user_id, object_key, size, part_size, part_count, status, created_at)
        SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7
        WHERE EXISTS (
@@ -951,25 +1015,16 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
          WHERE id = ?2 AND deletion_started_at IS NULL AND plan = ?11
            AND subscription_status IN ('active', 'trialing')
            AND NOT EXISTS (SELECT 1 FROM manifest_state WHERE user_id = ?2 AND object_key = ?3)
-           AND bytes_used + MAX(0, ?4 - COALESCE((
-             SELECT size FROM object_usage WHERE user_id = ?2 AND object_key = ?3
-           ), 0)) + COALESCE((
-             SELECT SUM(MAX(0, pending.size - COALESCE(prior.size, 0)))
-             FROM multipart_uploads AS pending LEFT JOIN object_usage AS prior
-               ON prior.user_id = pending.user_id AND prior.object_key = pending.object_key
-             WHERE pending.user_id = ?2 AND pending.status = 'pending' AND pending.created_at >= ?8
-           ), 0) + COALESCE((
-             SELECT SUM(MAX(0, reservation.reserved_size - COALESCE(prior.size, 0)))
-             FROM upload_reservations AS reservation LEFT JOIN object_usage AS prior
-               ON prior.user_id = reservation.user_id AND prior.object_key = reservation.object_key
-             WHERE reservation.user_id = ?2 AND reservation.object_key <> ?3
-               AND (reservation.expires_at > ?7 OR reservation.put_started_at IS NOT NULL OR reservation.put_at IS NOT NULL)
-           ), 0) <= ?9
+           AND NOT EXISTS (SELECT 1 FROM object_usage WHERE user_id = ?2 AND object_key = ?3)
+           AND CASE WHEN ${usesManifestAllowanceSql('?3', '?4')}
+             THEN ?4 + (SELECT ${stagingBytes} FROM outstanding) <= ${MANIFEST_QUOTA_ALLOWANCE_BYTES}
+             ELSE bytes_used + ?4 + (SELECT ${dataBytes} FROM outstanding) <= ?9
+           END
        )
        AND (SELECT COUNT(*) FROM multipart_uploads
             WHERE user_id = ?2 AND status = 'pending' AND created_at >= ?8) < ?10
        AND NOT EXISTS (SELECT 1 FROM multipart_uploads
-            WHERE user_id = ?2 AND object_key = ?3 AND status = 'pending' AND created_at >= ?8)
+            WHERE user_id = ?2 AND object_key = ?3 AND status = 'pending')
        AND NOT EXISTS (SELECT 1 FROM upload_reservations
             WHERE user_id = ?2 AND object_key = ?3 AND
               (expires_at > ?7 OR put_started_at IS NOT NULL OR put_at IS NOT NULL))`,
@@ -988,7 +1043,7 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
       }
       if (!hasValidPlan(latestUser.plan)) throw new StorageError(402, 'subscription_inactive', 'storage plan is unavailable');
       const latest = await getMultipartReservation(env, userId, objectKey, cutoff, new Date().toISOString());
-      checkMultipartCapacity(latestUser, latest, size);
+      checkMultipartCapacity(latestUser, latest, objectKey, size);
       throw new StorageError(404, 'not_found', 'account not found');
     }
   } catch (error) {
@@ -1100,6 +1155,8 @@ async function handleObjectPut(req: Request, env: Env): Promise<Response> {
      FROM upload_reservations WHERE user_id = ? AND object_key = ? AND id = ? AND reserved_size = ?`,
   ).bind(userId, objectKey, reservationId, size).first<ObjectPutReservationRow>();
   if (!reservation) throw new StorageError(403, 'unauthorized', 'invalid upload token');
+  requireStorageAccount(await getStorageUser(env, userId));
+  await requireUnfinalizedKeys(env, userId, JSON.stringify([objectKey]));
   const conflict = new StorageError(409, 'invalid_request', 'object upload already started or completed');
   if (reservation.put_at !== null) throw conflict;
   const r2Key = `u/${userId}/${objectKey}`;
@@ -1139,7 +1196,9 @@ async function handleObjectPut(req: Request, env: Env): Promise<Response> {
     `UPDATE upload_reservations SET put_started_at = ?1
      WHERE user_id = ?2 AND object_key = ?3 AND id = ?4 AND reserved_size = ?5
        AND expires_at > ?1 AND put_started_at IS NULL AND put_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM object_usage WHERE user_id = ?2 AND object_key = ?3)
        AND NOT EXISTS (SELECT 1 FROM manifest_state WHERE user_id = ?2 AND object_key = ?3)
+       AND NOT EXISTS (SELECT 1 FROM multipart_uploads WHERE user_id = ?2 AND object_key = ?3 AND status = 'pending')
        AND EXISTS (
          SELECT 1 FROM users WHERE id = ?2 AND deletion_started_at IS NULL
            AND subscription_status IN ('active', 'trialing') AND plan IN ('basic', 'plus', 'pro')
@@ -1154,7 +1213,8 @@ async function handleObjectPut(req: Request, env: Env): Promise<Response> {
   } catch (error) {
     await env.DB.prepare(
       `UPDATE upload_reservations SET put_started_at = NULL
-       WHERE id = ? AND put_started_at = ? AND put_at IS NULL`,
+       WHERE id = ? AND put_started_at = ? AND put_at IS NULL
+       AND EXISTS (SELECT 1 FROM users WHERE id = upload_reservations.user_id AND deletion_started_at IS NULL)`,
     ).bind(reservationId, startedAt).run();
     throw error;
   }
@@ -1164,9 +1224,9 @@ async function handleObjectPut(req: Request, env: Env): Promise<Response> {
       // A retry may have recorded completion while the original PUT was returning.
       const completed = await env.DB.prepare(
         `SELECT 1 AS protected FROM upload_reservations WHERE id = ? AND put_at IS NOT NULL
-         UNION ALL SELECT 1 FROM object_usage WHERE user_id = ? AND object_key = ? AND updated_at >= ?
+         UNION ALL SELECT 1 FROM object_usage WHERE user_id = ? AND object_key = ?
          UNION ALL SELECT 1 FROM manifest_state WHERE user_id = ? AND object_key = ? LIMIT 1`,
-      ).bind(reservationId, userId, objectKey, startedAt, userId, objectKey).first<{ protected: number }>();
+      ).bind(reservationId, userId, objectKey, userId, objectKey).first<{ protected: number }>();
       if (!completed) await env.BUCKET.delete(r2Key);
     } catch {
       // The orphan sweep can retry cleanup of unreferenced objects.
@@ -1180,7 +1240,8 @@ async function completeObjectPut(env: Env, reservationId: string, startedAt: str
   const completedAt = new Date();
   const completed = await env.DB.prepare(
     `UPDATE upload_reservations SET put_at = ?, expires_at = ?
-     WHERE id = ? AND put_started_at = ? AND put_at IS NULL`,
+     WHERE id = ? AND put_started_at = ? AND put_at IS NULL
+       AND EXISTS (SELECT 1 FROM users WHERE id = upload_reservations.user_id AND deletion_started_at IS NULL)`,
   ).bind(
     completedAt.toISOString(), new Date(completedAt.getTime() + COMMIT_GRACE_MS).toISOString(),
     reservationId, startedAt,
@@ -1370,6 +1431,7 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
   const upload = await findOwnedMultipartUpload(env, userId, objectKey, uploadId);
   if (!upload || upload.status === 'aborted') throw new StorageError(404, 'not_found', 'upload not found');
   const r2Key = `u/${userId}/${objectKey}`;
+  await requireUnfinalizedKeys(env, userId, JSON.stringify([objectKey]));
   if (upload.status === 'completed') {
     const completedObject = await env.BUCKET.head(r2Key);
     if (!completedObject) throw new StorageError(404, 'not_found', 'completed object not found');
@@ -1399,21 +1461,23 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
   object ??= await env.BUCKET.head(r2Key);
   const actualSize = object?.size ?? -1;
   if (!Number.isSafeInteger(actualSize) || actualSize !== upload.size) {
+    // Keep our pending row through the delete. A concurrent abort can still
+    // release it, so recheck every other protection before deleting.
+    await requireOwnedPendingUpload(env, userId, objectKey, uploadId);
     let cleanupFailed = false;
     try {
-      await env.BUCKET.delete(r2Key);
+      if (object) {
+        const protection = await objectProtectionSets(env, userId, [objectKey], new Date().toISOString(), true, uploadId);
+        if (!isProtected(protection, objectKey)) await env.BUCKET.delete(r2Key);
+      }
     } catch {
       cleanupFailed = true;
     }
-    try {
-      const marked = await env.DB.prepare(
-        "UPDATE multipart_uploads SET status = 'aborted' WHERE upload_id = ? AND user_id = ? AND status = 'pending'",
-      ).bind(uploadId, userId).run();
-      if (marked.meta.changes === 0) cleanupFailed = true;
-    } catch {
-      cleanupFailed = true;
-    }
+    const marked = await env.DB.prepare(
+      "UPDATE multipart_uploads SET status = 'aborted' WHERE upload_id = ? AND user_id = ? AND status = 'pending'",
+    ).bind(uploadId, userId).run();
     if (cleanupFailed) throw new Error('multipart cleanup failed');
+    if (marked.meta.changes === 0) throw new StorageError(404, 'not_found', 'upload not found');
     throw new StorageError(400, 'invalid_request', 'completed object size did not match');
   }
   const completedAt = new Date().toISOString();
@@ -1423,8 +1487,10 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
       `INSERT INTO upload_reservations (user_id, object_key, reserved_size, created_at, expires_at, id, put_started_at, put_at)
        SELECT ?, ?, ?, ?, ?, ?, ?, ?
        WHERE EXISTS (
-         SELECT 1 FROM multipart_uploads
-         WHERE upload_id = ? AND user_id = ? AND status = 'pending'
+         SELECT 1 FROM multipart_uploads AS upload JOIN users ON users.id = upload.user_id
+         WHERE upload.upload_id = ? AND upload.user_id = ? AND upload.status = 'pending'
+           AND users.deletion_started_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM object_usage WHERE user_id = upload.user_id AND object_key = upload.object_key)
        )
        ON CONFLICT(user_id, object_key) DO UPDATE SET
          reserved_size = excluded.reserved_size,
@@ -1435,7 +1501,11 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
          put_at = excluded.put_at`,
     ).bind(userId, objectKey, actualSize, completedAt, reservationExpiresAt, crypto.randomUUID(), completedAt, completedAt, uploadId, userId),
     env.DB.prepare(
-      "UPDATE multipart_uploads SET status = 'completed' WHERE upload_id = ? AND user_id = ? AND status = 'pending'",
+      `UPDATE multipart_uploads SET status = 'completed'
+       WHERE upload_id = ? AND user_id = ? AND status = 'pending'
+         AND EXISTS (SELECT 1 FROM users WHERE id = multipart_uploads.user_id AND deletion_started_at IS NULL)
+         AND NOT EXISTS (SELECT 1 FROM object_usage WHERE user_id = multipart_uploads.user_id
+           AND object_key = multipart_uploads.object_key)`,
     ).bind(uploadId, userId),
   ]);
   if (finalized[1]?.meta.changes !== 1) {
@@ -1495,12 +1565,14 @@ async function loadSweepState(env: Env): Promise<LifecycleSweepStateRow> {
   };
 }
 
-async function saveSweepState(env: Env, state: LifecycleSweepStateRow): Promise<void> {
-  await env.DB.prepare(
+async function saveSweepState(env: Env, state: LifecycleSweepStateRow, holder: string): Promise<boolean> {
+  const saved = await env.DB.prepare(
     `UPDATE lifecycle_sweep_state
      SET user_cursor = ?, active_user_id = ?, active_user_object_cursor = ?,
          deleted_prefix_cursor = ?, active_deleted_prefix = ?, active_deleted_object_cursor = ?
-     WHERE singleton = 1`,
+     WHERE singleton = 1 AND EXISTS (
+       SELECT 1 FROM cron_lease WHERE name = ? AND holder = ? AND expires_at > ?
+     )`,
   ).bind(
     state.user_cursor,
     state.active_user_id,
@@ -1508,21 +1580,25 @@ async function saveSweepState(env: Env, state: LifecycleSweepStateRow): Promise<
     state.deleted_prefix_cursor,
     state.active_deleted_prefix,
     state.active_deleted_object_cursor,
+    SWEEP_NAME, holder, Date.now(),
   ).run();
+  return saved.meta.changes === 1;
 }
 
-async function abortExpiredMultipartUploads(env: Env, now: Date): Promise<void> {
+async function abortExpiredMultipartUploads(env: Env, now: Date, deadline: number): Promise<void> {
   const cutoff = new Date(now.getTime() - MULTIPART_PENDING_WINDOW_MS).toISOString();
   const expired = await env.DB.prepare(
     `SELECT upload_id, user_id, object_key FROM multipart_uploads
      WHERE status = 'pending' AND created_at <= ? ORDER BY created_at LIMIT ?`,
   ).bind(cutoff, MAX_SWEEP_MULTIPARTS_PER_RUN).all<ExpiredMultipartUploadRow>();
   for (const upload of expired.results) {
+    if (Date.now() >= deadline) return;
     try {
       await abortR2Multipart(env, `u/${upload.user_id}/${upload.object_key}`, upload.upload_id);
     } catch (error) {
       if (!isMissingR2MultipartUpload(error)) continue;
     }
+    if (Date.now() >= deadline) return;
     await env.DB.prepare(
       `DELETE FROM multipart_uploads WHERE upload_id = ? AND status = 'pending' AND created_at <= ?`,
     ).bind(upload.upload_id, cutoff).run();
@@ -1534,31 +1610,53 @@ async function objectProtectionSets(
   userId: string,
   objectKeys: string[],
   nowIso: string,
+  protectExpiredCompletions = true,
+  ignoredPendingUploadId: string | null = null,
 ): Promise<{ finalized: Set<string>; reserved: Set<string>; multipart: Set<string>; manifestKey: string | null }> {
   if (objectKeys.length === 0) return { finalized: new Set(), reserved: new Set(), multipart: new Set(), manifestKey: null };
   const keysJson = JSON.stringify(objectKeys);
-  const [finalized, reserved, multipart, manifest] = await Promise.all([
+  const [finalized, reserved, multipart, manifest] = await env.DB.batch<{ object_key: string | null }>([
     env.DB.prepare(
       `SELECT object_key FROM object_usage
        WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))`,
-    ).bind(userId, keysJson).all<{ object_key: string }>(),
+    ).bind(userId, keysJson),
     env.DB.prepare(
       `SELECT object_key FROM upload_reservations
-       WHERE user_id = ? AND (expires_at > ? OR put_started_at IS NOT NULL OR put_at IS NOT NULL)
+       WHERE user_id = ? AND (expires_at > ? OR ${protectExpiredCompletions
+        ? 'put_started_at IS NOT NULL OR put_at IS NOT NULL'
+        : '(put_started_at IS NOT NULL AND put_at IS NULL)'})
          AND object_key IN (SELECT value FROM json_each(?))`,
-    ).bind(userId, nowIso, keysJson).all<{ object_key: string }>(),
+    ).bind(userId, nowIso, keysJson),
     env.DB.prepare(
       `SELECT object_key FROM multipart_uploads
-       WHERE user_id = ? AND status = 'pending' AND object_key IN (SELECT value FROM json_each(?))`,
-    ).bind(userId, keysJson).all<{ object_key: string }>(),
-    env.DB.prepare('SELECT object_key FROM manifest_state WHERE user_id = ?').bind(userId).first<{ object_key: string | null }>(),
+       WHERE user_id = ? AND status = 'pending' AND object_key IN (SELECT value FROM json_each(?))
+         AND upload_id IS NOT ?`,
+    ).bind(userId, keysJson, ignoredPendingUploadId),
+    env.DB.prepare('SELECT object_key FROM manifest_state WHERE user_id = ?').bind(userId),
   ]);
+  const toSet = (result: D1Result<{ object_key: string | null }>) =>
+    new Set(result.results.flatMap(({ object_key }) => object_key === null ? [] : [object_key]));
   return {
-    finalized: new Set(finalized.results.map(({ object_key }) => object_key)),
-    reserved: new Set(reserved.results.map(({ object_key }) => object_key)),
-    multipart: new Set(multipart.results.map(({ object_key }) => object_key)),
-    manifestKey: manifest?.object_key ?? null,
+    finalized: toSet(finalized),
+    reserved: toSet(reserved),
+    multipart: toSet(multipart),
+    manifestKey: manifest.results[0]?.object_key ?? null,
   };
+}
+
+function isProtected(protection: Awaited<ReturnType<typeof objectProtectionSets>>, key: string): boolean {
+  return protection.finalized.has(key) || protection.reserved.has(key)
+    || protection.multipart.has(key) || protection.manifestKey === key;
+}
+
+async function deleteUnprotectedObjects(env: Env, userId: string, keys: string[]): Promise<void> {
+  try {
+    const protection = await objectProtectionSets(env, userId, keys, new Date().toISOString());
+    const safeKeys = keys.filter((key) => !isProtected(protection, key));
+    if (safeKeys.length) await env.BUCKET.delete(safeKeys.map((key) => `u/${userId}/${key}`));
+  } catch {
+    // The orphan sweep retries cleanup after the successful D1 transaction.
+  }
 }
 
 function isOlderThanGrace(uploaded: Date, cutoffMs: number): boolean {
@@ -1566,65 +1664,61 @@ function isOlderThanGrace(uploaded: Date, cutoffMs: number): boolean {
   return Number.isFinite(uploadedMs) && uploadedMs < cutoffMs;
 }
 
-async function sweepExistingUserPage(
-  env: Env,
-  userId: string,
-  cursor: string | null,
-  now: Date,
-  objectBudget: number,
-): Promise<{ nextCursor: string | null; complete: boolean; scanned: number }> {
-  if (objectBudget <= 0) return { nextCursor: cursor, complete: false, scanned: 0 };
-  const prefix = `u/${userId}/`;
-  const page = await env.BUCKET.list({
-    prefix,
-    limit: Math.min(SWEEP_PAGE_SIZE, objectBudget),
-    ...(cursor ? { cursor } : {}),
-  });
-  const scanned = page.objects.length;
-  const objectKeys = page.objects
-    .filter((object) => object.key.startsWith(prefix))
-    .map((object) => object.key.slice(prefix.length));
-  const protectedKeys = await objectProtectionSets(env, userId, objectKeys, now.toISOString());
-  const deleteKeys = page.objects.flatMap((object) => {
-    if (!object.key.startsWith(prefix) || !isOlderThanGrace(object.uploaded, now.getTime() - ORPHAN_GRACE_MS)) return [];
-    const objectKey = object.key.slice(prefix.length);
-    if (
-      protectedKeys.finalized.has(objectKey) || protectedKeys.reserved.has(objectKey) ||
-      protectedKeys.multipart.has(objectKey) || protectedKeys.manifestKey === objectKey
-    ) return [];
-    return [object.key];
-  });
-  if (deleteKeys.length > 0) await env.BUCKET.delete(deleteKeys);
-  return {
-    nextCursor: page.truncated ? page.cursor : null,
-    complete: !page.truncated,
-    scanned,
-  };
+class SweepBudget {
+  constructor(public d1: number, public requests: number, readonly deadline: number) {}
+
+  get running(): boolean {
+    return Date.now() < this.deadline;
+  }
+
+  // Reserve space for the page list, D1 prefilter, checkpoint, and every
+  // possible candidate's HEAD, D1 recheck and delete before listing the page.
+  pageLimit(objectBudget: number): number {
+    return Math.max(0, Math.min(SWEEP_PAGE_SIZE, objectBudget, this.d1 - 2, Math.floor((this.requests - 3) / 3)));
+  }
+
+  spend(d1: number, r2 = 0): void {
+    this.d1 -= d1;
+    this.requests -= d1 + r2;
+  }
 }
 
-async function sweepNonexistentUserPage(
-  env: Env,
-  prefix: string,
-  cursor: string | null,
-  now: Date,
-  objectBudget: number,
-): Promise<{ nextCursor: string | null; complete: boolean; scanned: number }> {
-  if (objectBudget <= 0) return { nextCursor: cursor, complete: false, scanned: 0 };
-  const page = await env.BUCKET.list({
-    prefix,
-    limit: Math.min(SWEEP_PAGE_SIZE, objectBudget),
-    ...(cursor ? { cursor } : {}),
-  });
+async function deleteUnprotectedGeneration(
+  env: Env, userId: string, listed: R2Object, nowIso: string, deadline: number, nonexistentUser = false,
+): Promise<void> {
+  const head = await env.BUCKET.head(listed.key);
+  if (!head || head.version !== listed.version || head.etag !== listed.etag
+    || head.uploaded.getTime() !== listed.uploaded.getTime() || Date.now() >= deadline) return;
+  const key = listed.key.slice(`u/${userId}/`.length);
+  const protection = await objectProtectionSets(env, userId, [key], nowIso);
+  if (isProtected(protection, key) || (nonexistentUser && await userExists(env, userId))) return;
+  if (Date.now() < deadline) await env.BUCKET.delete(listed.key);
+}
+
+async function sweepObjectPage(
+  env: Env, userId: string, cursor: string | null, now: Date, limit: number, budget: SweepBudget,
+  nonexistentUser = false,
+): Promise<{ cursor: string | null; scanned: number } | null> {
+  const prefix = `u/${userId}/`;
+  budget.spend(0, 1);
+  const page = await env.BUCKET.list({ prefix, limit, ...(cursor ? { cursor } : {}) });
   const cutoff = now.getTime() - ORPHAN_GRACE_MS;
-  const deleteKeys = page.objects
-    .filter((object) => object.key.startsWith(prefix) && isOlderThanGrace(object.uploaded, cutoff))
-    .map(({ key }) => key);
-  if (deleteKeys.length > 0) await env.BUCKET.delete(deleteKeys);
-  return {
-    nextCursor: page.truncated ? page.cursor : null,
-    complete: !page.truncated,
-    scanned: page.objects.length,
-  };
+  const candidates = page.objects.filter((object) =>
+    object.key.startsWith(prefix) && isOlderThanGrace(object.uploaded, cutoff),
+  );
+  if (candidates.length) {
+    if (!budget.running) return null;
+    budget.spend(1);
+    const protection = await objectProtectionSets(env, userId,
+      candidates.map(({ key }) => key.slice(prefix.length)), now.toISOString());
+    for (const candidate of candidates) {
+      if (!budget.running) return null;
+      if (isProtected(protection, candidate.key.slice(prefix.length))) continue;
+      budget.spend(nonexistentUser ? 2 : 1, 2);
+      await deleteUnprotectedGeneration(env, userId, candidate, now.toISOString(), budget.deadline, nonexistentUser);
+    }
+  }
+  return budget.running ? { cursor: page.truncated ? page.cursor : null, scanned: page.objects.length } : null;
 }
 
 async function findNextUserId(env: Env, cursor: string | null): Promise<string | null> {
@@ -1640,142 +1734,150 @@ async function userExists(env: Env, userId: string): Promise<boolean> {
   return row !== null;
 }
 
-async function sweepAbandonedUploads(env: Env, nowIso: string): Promise<void> {
+async function sweepAbandonedUploads(env: Env, nowIso: string, deadline: number): Promise<void> {
   const expired = await env.DB.prepare(
     `SELECT user_id, object_key, id, created_at, put_at, expires_at FROM upload_reservations
-     WHERE expires_at <= ? AND put_at IS NOT NULL ORDER BY expires_at, user_id, object_key LIMIT ?`,
+     WHERE expires_at <= ? AND put_at IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM object_usage WHERE user_id = upload_reservations.user_id
+         AND object_key = upload_reservations.object_key)
+       AND NOT EXISTS (SELECT 1 FROM manifest_state WHERE user_id = upload_reservations.user_id
+         AND object_key = upload_reservations.object_key)
+     ORDER BY expires_at, user_id, object_key LIMIT ?`,
   ).bind(nowIso, MAX_SWEEP_COMPLETED_UPLOADS_PER_RUN).all<AbandonedUploadRow>();
 
-  const generation = 'user_id = ?1 AND object_key = ?2 AND id IS ?3 AND created_at = ?4 AND put_at = ?5 AND expires_at = ?6';
   for (const { user_id, object_key, id, created_at, put_at, expires_at } of expired.results) {
-    const values = [user_id, object_key, id, created_at, put_at, expires_at];
-    // The previous committed bytes and reservation are removed in one D1 transaction.
-    const [, , removed] = await env.DB.batch([
-      env.DB.prepare(
-        `UPDATE users SET bytes_used = MAX(0, bytes_used - COALESCE((
-           SELECT size FROM object_usage WHERE user_id = ?1 AND object_key = ?2
-         ), 0)) WHERE id = ?1 AND EXISTS (SELECT 1 FROM upload_reservations WHERE ${generation})`,
-      ).bind(...values),
-      env.DB.prepare(
-        `DELETE FROM object_usage WHERE user_id = ?1 AND object_key = ?2
-         AND EXISTS (SELECT 1 FROM upload_reservations WHERE ${generation})`,
-      ).bind(...values),
-      env.DB.prepare(`DELETE FROM upload_reservations WHERE ${generation}`).bind(...values),
-    ]);
-    if (removed?.meta.changes !== 1) continue;
-
+    if (Date.now() >= deadline) return;
+    const object = await env.BUCKET.head(`u/${user_id}/${object_key}`);
+    if (Date.now() >= deadline) return;
+    const removed = await env.DB.prepare(
+      `DELETE FROM upload_reservations
+       WHERE user_id = ?1 AND object_key = ?2 AND id IS ?3 AND created_at = ?4 AND put_at = ?5 AND expires_at = ?6
+         AND NOT EXISTS (SELECT 1 FROM object_usage WHERE user_id = ?1 AND object_key = ?2)
+         AND NOT EXISTS (SELECT 1 FROM manifest_state WHERE user_id = ?1 AND object_key = ?2)`,
+    ).bind(user_id, object_key, id, created_at, put_at, expires_at).run();
+    if (removed.meta.changes !== 1 || !object || Date.now() >= deadline) continue;
     try {
-      const protection = await objectProtectionSets(env, user_id, [object_key], nowIso);
-      if (protection.finalized.has(object_key) || protection.reserved.has(object_key) ||
-          protection.multipart.has(object_key) || protection.manifestKey === object_key) continue;
-      await env.BUCKET.delete(`u/${user_id}/${object_key}`);
+      await deleteUnprotectedGeneration(env, user_id, object, nowIso, deadline);
     } catch {
       // Unreferenced objects remain eligible for the normal orphan sweep.
     }
   }
 }
 
-/** Collects stale objects that have no finalized, reserved, pending, or manifest reference. */
-export async function sweepOrphans(env: Env, now: Date): Promise<void> {
-  const nowIso = now.toISOString();
-  const staleClaimCutoff = new Date(now.getTime() - PUT_CLAIM_TIMEOUT_MS).toISOString();
-  await sweepAbandonedUploads(env, nowIso);
-  await env.DB.prepare(
-    `DELETE FROM upload_reservations WHERE expires_at <= ? AND put_at IS NULL
-       AND (put_started_at IS NULL OR put_started_at <= ?)`,
-  ).bind(nowIso, staleClaimCutoff).run();
-  await abortExpiredMultipartUploads(env, now);
-
-  const state = await loadSweepState(env);
-  let objectBudget = MAX_SWEEP_OBJECTS_PER_RUN;
-  let usersVisited = 0;
-  while (usersVisited < MAX_SWEEP_USERS_PER_RUN && objectBudget > 0) {
+async function sweepExistingUsers(
+  env: Env, state: LifecycleSweepStateRow, holder: string, now: Date, budget: SweepBudget,
+): Promise<void> {
+  let objectsRemaining = MAX_SWEEP_OBJECTS_PER_RUN;
+  for (let users = 0; users < MAX_SWEEP_USERS_PER_RUN && budget.running;) {
+    // Allow for selecting the next user as well as processing the page.
+    if (objectsRemaining < 1 || budget.d1 < 4 || budget.requests < 7) return;
     if (!state.active_user_id) {
-      const nextUserId = await findNextUserId(env, state.user_cursor);
-      if (!nextUserId) {
+      budget.spend(1);
+      state.active_user_id = await findNextUserId(env, state.user_cursor);
+      if (!state.active_user_id) {
         state.user_cursor = null;
-        break;
+        await saveSweepState(env, state, holder);
+        return;
       }
-      state.active_user_id = nextUserId;
-      state.active_user_object_cursor = null;
     }
-
+    if (!budget.running) return;
     const userId = state.active_user_id;
-    usersVisited += 1;
-    if (!await userExists(env, userId)) {
+    const page = await sweepObjectPage(env, userId, state.active_user_object_cursor, now,
+      budget.pageLimit(objectsRemaining), budget);
+    if (!page) return;
+    objectsRemaining -= page.scanned;
+    state.active_user_object_cursor = page.cursor;
+    if (!page.cursor) {
       state.user_cursor = userId;
       state.active_user_id = null;
-      state.active_user_object_cursor = null;
-      continue;
+      users += 1;
     }
-    const page = await sweepExistingUserPage(
-      env,
-      userId,
-      state.active_user_object_cursor,
-      now,
-      objectBudget,
-    );
-    objectBudget -= page.scanned;
-    if (page.complete) {
-      state.user_cursor = userId;
-      state.active_user_id = null;
-      state.active_user_object_cursor = null;
-    } else {
-      state.active_user_object_cursor = page.nextCursor;
-      break;
-    }
+    budget.spend(1);
+    if (!await saveSweepState(env, state, holder)) return;
   }
+}
 
-  const prefixBudget = Math.max(0, MAX_SWEEP_USERS_PER_RUN - usersVisited);
-  let prefixesVisited = 0;
-  while (prefixesVisited < prefixBudget && objectBudget > 0) {
+async function sweepNonexistentUsers(
+  env: Env, state: LifecycleSweepStateRow, holder: string, now: Date, budget: SweepBudget,
+): Promise<void> {
+  while (budget.running && budget.d1 > 5 && budget.requests > 10) {
     if (!state.active_deleted_prefix) {
-      const prefixPage = await env.BUCKET.list({
-        prefix: 'u/',
-        delimiter: '/',
-        limit: 1,
+      budget.spend(0, 1);
+      const page = await env.BUCKET.list({
+        prefix: 'u/', delimiter: '/', limit: 1,
         ...(state.deleted_prefix_cursor ? { cursor: state.deleted_prefix_cursor } : {}),
       });
-      const prefix = prefixPage.delimitedPrefixes[0];
-      if (!prefix) {
-        state.deleted_prefix_cursor = null;
-        break;
+      state.active_deleted_prefix = page.delimitedPrefixes[0] ?? null;
+      state.deleted_prefix_cursor = page.truncated ? page.cursor : null;
+      if (!state.active_deleted_prefix && !page.truncated) {
+        await saveSweepState(env, state, holder);
+        return;
       }
-      state.deleted_prefix_cursor = prefixPage.truncated ? prefixPage.cursor : null;
-      state.active_deleted_prefix = prefix;
-      state.active_deleted_object_cursor = null;
     }
 
-    const prefix = state.active_deleted_prefix;
-    const userId = prefix.startsWith('u/') && prefix.endsWith('/')
-      ? prefix.slice(2, -1)
-      : '';
-    prefixesVisited += 1;
-    if (userId && await userExists(env, userId)) {
-      state.active_deleted_prefix = null;
-      state.active_deleted_object_cursor = null;
-      if (state.deleted_prefix_cursor === null) break;
-      continue;
+    const match = /^u\/([^/]+)\/$/.exec(state.active_deleted_prefix ?? '');
+    if (!budget.running) return;
+    if (match) {
+      const userId = match[1];
+      budget.spend(1);
+      if (await userExists(env, userId)) {
+        state.active_deleted_object_cursor = null;
+      } else {
+        if (!budget.running) return;
+        // Reserve one extra D1 call per candidate to recheck user existence.
+        const limit = Math.min(budget.pageLimit(MAX_SWEEP_OBJECTS_PER_RUN), Math.floor((budget.d1 - 2) / 2),
+          Math.floor((budget.requests - 3) / 4));
+        const page = await sweepObjectPage(env, userId, state.active_deleted_object_cursor, now, limit, budget, true);
+        if (!page) return;
+        state.active_deleted_object_cursor = page.cursor;
+      }
     }
-    const page = await sweepNonexistentUserPage(
-      env,
-      prefix,
-      state.active_deleted_object_cursor,
-      now,
-      objectBudget,
-    );
-    objectBudget -= page.scanned;
-    if (page.complete) {
-      state.active_deleted_prefix = null;
-      state.active_deleted_object_cursor = null;
-      if (state.deleted_prefix_cursor === null) break;
-    } else {
-      state.active_deleted_object_cursor = page.nextCursor;
-      break;
-    }
+    if (!state.active_deleted_object_cursor) state.active_deleted_prefix = null;
+    budget.spend(1);
+    if (!await saveSweepState(env, state, holder)) return;
+    if (!state.active_deleted_prefix && !state.deleted_prefix_cursor) return;
   }
+}
 
-  await saveSweepState(env, state);
+/** Collects stale objects that have no finalized, reserved, pending, or manifest reference. */
+export async function sweepOrphans(env: Env, now: Date): Promise<void> {
+  const started = Date.now();
+  const deadline = started + SWEEP_DEADLINE_MS;
+  const holder = crypto.randomUUID();
+  const acquired = await env.DB.prepare(
+    `INSERT INTO cron_lease (name, holder, expires_at) VALUES (?, ?, ?)
+     ON CONFLICT(name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at
+     WHERE cron_lease.expires_at <= ?`,
+  ).bind(SWEEP_NAME, holder, started + SWEEP_LEASE_MS, started).run();
+  if (acquired.meta.changes !== 1) return;
+
+  try {
+    const state = await loadSweepState(env);
+    // Give deleted prefixes their own budget and start them before live-user scans.
+    await sweepNonexistentUsers(env, state, holder, now, new SweepBudget(60, 300, deadline));
+    if (Date.now() >= deadline) return;
+
+    // At most 303 D1 calls and 703 subrequests at the configured row limits.
+    const nowIso = now.toISOString();
+    await sweepAbandonedUploads(env, nowIso, deadline);
+    if (Date.now() >= deadline) return;
+    const staleClaimCutoff = new Date(now.getTime() - PUT_CLAIM_TIMEOUT_MS).toISOString();
+    await env.DB.prepare(
+      `DELETE FROM upload_reservations WHERE (user_id, object_key) IN (
+         SELECT user_id, object_key FROM upload_reservations
+         WHERE expires_at <= ? AND put_at IS NULL
+           AND (put_started_at IS NULL OR put_started_at <= ?)
+           AND NOT EXISTS (SELECT 1 FROM object_usage WHERE user_id = upload_reservations.user_id
+             AND object_key = upload_reservations.object_key)
+         ORDER BY expires_at, user_id, object_key LIMIT ?
+       )`,
+    ).bind(nowIso, staleClaimCutoff, MAX_SWEEP_STALE_RESERVATIONS_PER_RUN).run();
+    await abortExpiredMultipartUploads(env, now, deadline);
+
+    await sweepExistingUsers(env, state, holder, now, new SweepBudget(405, 2000, deadline));
+  } finally {
+    await env.DB.prepare('DELETE FROM cron_lease WHERE name = ? AND holder = ?').bind(SWEEP_NAME, holder).run();
+  }
 }
 
 export async function handleStorage(req: Request, env: Env, _ctx: ExecutionContext): Promise<Response | null> {

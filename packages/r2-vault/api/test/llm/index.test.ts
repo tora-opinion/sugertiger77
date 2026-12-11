@@ -407,6 +407,16 @@ describe('LLM proxy contract and validation', () => {
     expect(usage.reserveCalls).toBe(0);
   });
 
+  it('accepts anonymized legacy Windows user segments regardless of case', async () => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { handler } = makeHandler({ fetch: upstream.fetch });
+    const response = await invoke(handler, {
+      items: [item('DoCuMeNtS aNd SeTtInGs/~/Documents'), item('backup\\Documents and Settings\\~\\Photos')],
+    });
+    expect(response.status).toBe(200);
+    expect(upstream.calls).toHaveLength(1);
+  });
+
   it('rejects bodies larger than the byte cap before cache or usage work', async () => {
     const upstream = makeFetch(() => openaiResponse([]));
     const { handler, usage, cache } = makeHandler({ fetch: upstream.fetch });
@@ -430,6 +440,9 @@ describe('LLM proxy contract and validation', () => {
       items: new Array(100).fill(item(parentDir)),
     });
     expect(response.status).toBe(400);
+    expect(await responseJson(response)).toEqual({
+      error: { code: 'invalid_request', message: 'Total input exceeds 60000 characters' },
+    });
     expect(usage.reserveCalls).toBe(0);
     expect(upstream.calls).toHaveLength(0);
   });

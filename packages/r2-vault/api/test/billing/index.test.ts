@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { FakeD1 } from '../auth/helpers.js';
 import type Stripe from 'stripe';
 import type { SubscriptionRecord, SubscriptionStore } from 'r2-vault-contracts';
 import type { Env } from '../../src/env.js';
@@ -15,9 +16,18 @@ const TEST_USER_ID = 'user-1';
 const TEST_CUSTOMER_ID = 'cus_123';
 const TEST_CRYPTO_PROVIDER = {} as Stripe.CryptoProvider;
 
+function billingStateDb(deletionStartedAt: string | null = null, customerId = '', subscriptionId: string | null = null) {
+  const db = new FakeD1();
+  const user = db.addUser({
+    id: TEST_USER_ID, deletion_started_at: deletionStartedAt,
+    stripe_customer_id: customerId, stripe_subscription_id: subscriptionId,
+  });
+  return { db, user, binding: db as unknown as D1Database };
+}
+
 function makeEnv(overrides: Partial<Env> = {}): Env {
   return {
-    DB: {} as D1Database,
+    DB: billingStateDb().binding,
     BUCKET: {} as R2Bucket,
     JWT_SECRET: 'jwt-test-only',
     R2_ACCESS_KEY_ID: 'r2-key-test-only',
@@ -155,8 +165,10 @@ function makeStripeFixture(): {
       sessions: {
         create: async (params) => {
           calls.checkoutParams = params;
-          return { url: 'https://checkout.example.test/session' } as Stripe.Checkout.Session;
+          return { id: 'cs_new', url: 'https://checkout.example.test/session' } as Stripe.Checkout.Session;
         },
+        list: async () => ({ data: [], has_more: false }),
+        expire: async () => ({}),
       },
     },
     billingPortal: {
@@ -178,6 +190,9 @@ function makeStripeFixture(): {
       cancel: async (subscriptionId) => {
         if (cancelError !== null) throw cancelError;
         calls.canceledSubscriptionIds.push(subscriptionId);
+        listedSubscriptions = listedSubscriptions.map((item) =>
+          item && typeof item === 'object' && 'id' in item && item.id === subscriptionId
+            ? { ...item, status: 'canceled' } : item);
         return {};
       },
       list: async (params) => {
@@ -316,20 +331,86 @@ async function billingResponse(
 }
 
 function makeDeletionEnv(customerId: string, subscriptionId: string | null): Env {
-  const DB = {
-    prepare: (_sql: string) => ({
-      bind: (..._values: unknown[]) => ({
-        first: async <T>() => ({
-          stripe_customer_id: customerId,
-          stripe_subscription_id: subscriptionId,
-        } as T),
-      }),
-    }),
-  } as unknown as D1Database;
-  return makeEnv({ DB });
+  return makeEnv({ DB: billingStateDb('2026-12-01T00:00:00.000Z', customerId, subscriptionId).binding });
 }
 
 describe('billing checkout and portal', () => {
+  it.each(['/v1/billing/checkout', '/v1/billing/portal'])('rejects %s for an account in deletion', async (route) => {
+    const fixture = makeStripeFixture();
+    const store = new MemorySubscriptionStore([makeRecord({ stripeCustomerId: TEST_CUSTOMER_ID })]);
+    const handler = createBillingHandler(makeDependencies(store, fixture));
+    const response = await billingResponse(handler, request(route, { plan: 'basic' }),
+      makeEnv({ DB: billingStateDb('2026-12-01T00:00:00.000Z').binding }));
+    expect(response.status).toBe(410);
+    expect(fixture.calls.customerParams).toBeNull();
+    expect(fixture.calls.checkoutParams).toBeNull();
+    expect(fixture.calls.portalParams).toBeNull();
+  });
+
+  it.each([false, true])('blocks deletion during Checkout create and retries after expiry handling fails=%s', async (expireFails) => {
+    const fixture = makeStripeFixture();
+    const store = new MemorySubscriptionStore([makeRecord({ stripeCustomerId: TEST_CUSTOMER_ID })]);
+    const handler = createBillingHandler(makeDependencies(store, fixture));
+    const { db, user, binding } = billingStateDb(null, TEST_CUSTOMER_ID);
+    const env = makeEnv({ DB: binding });
+    const create = fixture.stripe.checkout.sessions.create;
+    const openIds = new Set<string>();
+    const expiredIds: string[] = [];
+    let listCalls = 0;
+    fixture.stripe.checkout.sessions.list = async ({ customer }) => {
+      listCalls++;
+      return { data: [...openIds].map((id) => ({ id, customer, status: 'open' })), has_more: false };
+    };
+    fixture.stripe.checkout.sessions.create = async (params) => {
+      expect(db.checkoutLeases.size).toBe(1);
+      user.deletion_started_at = new Date().toISOString();
+      await expect(cancelStripeSubscriptionsForAccount(TEST_USER_ID, env, fixture.stripe))
+        .rejects.toThrow('Stripe checkout is still in progress');
+      expect(listCalls).toBe(0);
+      const session = await create(params);
+      openIds.add(session.id);
+      return session;
+    };
+    fixture.stripe.checkout.sessions.expire = async (id) => {
+      expiredIds.push(id);
+      if (db.checkoutLeases.size && expireFails) throw new Error('transient Stripe failure');
+      openIds.delete(id);
+    };
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const response = await billingResponse(handler, request('/v1/billing/checkout', { plan: 'basic' }), env);
+      expect(response.status).toBe(410);
+      expect(db.checkoutLeases.size).toBe(0);
+      expect(expiredIds).toEqual(['cs_new']);
+      expect(openIds.has('cs_new')).toBe(expireFails);
+
+      await expect(cancelStripeSubscriptionsForAccount(TEST_USER_ID, env, fixture.stripe)).resolves.toBeUndefined();
+      expect(listCalls).toBe(1);
+      expect([...openIds]).toEqual([]);
+      expect(expiredIds).toEqual(expireFails ? ['cs_new', 'cs_new'] : ['cs_new']);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it('retains a lease after ambiguous create failure until deletion can retry after expiry', async () => {
+    const fixture = makeStripeFixture();
+    const { db, user, binding } = billingStateDb(null, TEST_CUSTOMER_ID);
+    const env = makeEnv({ DB: binding });
+    const store = new MemorySubscriptionStore([makeRecord({ stripeCustomerId: TEST_CUSTOMER_ID })]);
+    const handler = createBillingHandler(makeDependencies(store, fixture));
+    fixture.stripe.checkout.sessions.create = async () => { throw new Error('Stripe request timed out'); };
+    const response = await billingResponse(handler, request('/v1/billing/checkout', { plan: 'basic' }), env);
+    expect(response.status).toBe(500);
+    expect(db.checkoutLeases.size).toBe(1);
+    user.deletion_started_at = new Date().toISOString();
+    await expect(cancelStripeSubscriptionsForAccount(TEST_USER_ID, env, fixture.stripe))
+      .rejects.toThrow('Stripe checkout is still in progress');
+    const lease = [...db.checkoutLeases.values()][0]!;
+    lease.expires_at = Date.now();
+    await expect(cancelStripeSubscriptionsForAccount(TEST_USER_ID, env, fixture.stripe)).resolves.toBeUndefined();
+  });
+
   it('creates a customer and checkout session with the required parameters', async () => {
     const store = new MemorySubscriptionStore();
     const fixture = makeStripeFixture();
@@ -422,12 +503,48 @@ describe('billing checkout and portal', () => {
 });
 
 describe('account subscription cancellation', () => {
+  it('expires all open Checkout pages before cancellation and fails if a live subscription remains', async () => {
+    const fixture = makeStripeFixture();
+    const calls: string[] = [];
+    fixture.stripe.checkout.sessions.list = async ({ customer, status, starting_after }) => {
+      expect(customer).toBe(TEST_CUSTOMER_ID);
+      expect(status).toBe('open');
+      calls.push(starting_after ? 'checkout-next' : 'checkout-first');
+      return {
+        data: [{ id: starting_after ? 'cs_second' : 'cs_first', customer, status }],
+        has_more: starting_after === undefined,
+      };
+    };
+    fixture.stripe.checkout.sessions.expire = async (id) => { calls.push(`expire:${id}`); };
+    fixture.stripe.subscriptions.list = async ({ customer }) => {
+      calls.push('list-subscriptions');
+      return { data: [{ id: 'sub_remaining', customer, status: 'past_due' }], has_more: false };
+    };
+    fixture.stripe.subscriptions.cancel = async (id) => { calls.push(`cancel:${id}`); };
+
+    await expect(cancelStripeSubscriptionsForAccount(TEST_USER_ID, makeDeletionEnv(TEST_CUSTOMER_ID, null), fixture.stripe))
+      .rejects.toThrow('Stripe customer still has a live subscription');
+    expect(calls).toEqual([
+      'checkout-first', 'checkout-next', 'expire:cs_first', 'expire:cs_second',
+      'list-subscriptions', 'cancel:sub_remaining', 'list-subscriptions',
+    ]);
+  });
+
+  it('skips Stripe cleanup without an associated customer', async () => {
+    const fixture = makeStripeFixture();
+    await expect(cancelStripeSubscriptionsForAccount(TEST_USER_ID, makeEnv({ STRIPE_SECRET_KEY: '' }))).resolves.toBeUndefined();
+    fixture.stripe.checkout.sessions.list = async () => { throw new Error('unexpected checkout lookup'); };
+    await expect(cancelStripeSubscriptionsForAccount(TEST_USER_ID, makeDeletionEnv('', null), fixture.stripe))
+      .resolves.toBeUndefined();
+  });
+
   it('cancels the stored subscription and lists legacy customer subscriptions when no id is stored', async () => {
     const fixture = makeStripeFixture();
     fixture.setSubscription('sub_stored', subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_basic', 1_800_000_000, 'sub_stored'));
     await cancelStripeSubscriptionsForAccount(TEST_USER_ID, makeDeletionEnv(TEST_CUSTOMER_ID, 'sub_stored'), fixture.stripe);
     expect(fixture.calls.canceledSubscriptionIds).toEqual(['sub_stored']);
     expect(fixture.calls.subscriptionListParams).toEqual([
+      { customer: TEST_CUSTOMER_ID, status: 'all', limit: 100 },
       { customer: TEST_CUSTOMER_ID, status: 'all', limit: 100 },
     ]);
 
@@ -438,6 +555,7 @@ describe('account subscription cancellation', () => {
     ]);
     await cancelStripeSubscriptionsForAccount(TEST_USER_ID, makeDeletionEnv(TEST_CUSTOMER_ID, null), legacy.stripe);
     expect(legacy.calls.subscriptionListParams).toEqual([
+      { customer: TEST_CUSTOMER_ID, status: 'all', limit: 100 },
       { customer: TEST_CUSTOMER_ID, status: 'all', limit: 100 },
     ]);
     expect(legacy.calls.canceledSubscriptionIds).toEqual(['sub_legacy_active']);
