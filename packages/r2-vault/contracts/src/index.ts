@@ -150,10 +150,24 @@ export interface Manifest {
   /** 世代保持の設定。端末間で共有するためマニフェストに持つ。省略 = 0（最新版のみ） */
   retentionDays?: RetentionDays;
   entries: Record<string, ManifestEntry>; // key = path
+  /**
+   * マニフェストから外れたが、R2側の削除（commit の `deleted`）がまだ確認できていない objectKey。
+   * **世代の確定（マニフェストのCAS）と同じ書き込みで記録する**ので、クライアントがCAS直後に落ちても、
+   * 次回の同期（どの端末でも）がここから削除を再送できる。`entries`/`versions` から参照されているキーは送らない。
+   * 削除の commit が成功したら、次のマニフェスト更新でこのリストから外す。サーバー側の削除は冪等。
+   */
+  pendingDeleted?: string[];
 }
 
 /** マニフェストはこのオブジェクトキーに暗号化(encryptJson)して保存する */
 export const MANIFEST_OBJECT_KEY = 'manifest.enc';
+
+/**
+ * マニフェストの入れ替え（ステージング→CAS採用）に限り、プランの容量を超えていても許す追加枠。
+ * 容量が満杯のときに「期限切れの旧版を外したマニフェスト」すら保存できず、永久に空きが作れなくなるのを防ぐ。
+ * 採用後の使用量は「新実体 − 旧実体」で更新する。枠を超えるマニフェストは通常どおり容量判定する。
+ */
+export const MANIFEST_QUOTA_ALLOWANCE_BYTES = 64 * 1024 * 1024;
 
 export interface SyncPlanItem {
   path: string;
@@ -242,7 +256,8 @@ export interface DownloadUrlsResponse {
 export interface CommitRequest {
   /** データオブジェクトの objectKey。**マニフェストはここに入れず `manifest` で渡す**（500件上限は各配列ごと） */
   uploaded: string[];
-  deleted: string[]; //  objectKey
+  /** 削除する objectKey。**冪等**（存在しない/未確定/既に削除済みでも成功扱い）。現行マニフェストの実体は指定できない */
+  deleted: string[];
   /**
    * マニフェスト更新（任意）。クライアントは `manifest-<ランダム16〜64文字>.enc`（objectKey規則に合う名前）で
    * 先に暗号化マニフェストをアップロードしておき、ここで採用を申請する。
@@ -256,6 +271,11 @@ export interface CommitResponse {
   usage: { bytesUsed: number; quotaBytes: number };
   /** 容量超過で拒否されて削除されたキー（F1。無ければ空配列または省略） */
   rejectedObjectKeys?: string[];
+  /**
+   * `uploaded` のうち、**R2に実体が無い（予約が期限切れで回収された等）ため確定できなかったキー**。
+   * クライアントはこのキーをマニフェストに載せず、次回の同期で再アップロードする。無ければ空配列または省略。
+   */
+  missingObjectKeys?: string[];
   /** `request.manifest` を送ったときだけ入る */
   manifest?: { status: 'applied' | 'conflict'; version: number };
 }
