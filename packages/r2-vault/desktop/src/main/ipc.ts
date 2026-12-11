@@ -174,15 +174,31 @@ function validateSender(event: unknown, deps: RegisterIpcDeps): boolean {
   const frame = event.senderFrame;
   const sender = event.sender;
   const window = deps.getWindow();
-  if (!window || sender !== window.webContents || !isRecord(frame)
-    || frame.isMainFrame !== true || frame !== window.webContents.mainFrame || typeof frame.url !== 'string') return false;
+  if (!window || sender !== window.webContents || !isRecord(frame) || frame !== window.webContents.mainFrame) return false;
   try {
+    const isDestroyed = frame.isDestroyed;
+    if (typeof isDestroyed !== 'function' || isDestroyed.call(frame) || frame.detached === true || typeof frame.url !== 'string') {
+      return false;
+    }
     const url = new URL(frame.url);
-    if (url.protocol !== 'file:' || url.search !== '' || url.hash !== '') return false;
+    url.search = '';
+    url.hash = '';
+    if (url.protocol !== 'file:') return false;
     const actualPath = resolve(fileURLToPath(url));
     const basePath = resolve(deps.rendererDir);
-    const inside = relative(basePath, actualPath);
-    if (inside === '' || inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return false;
+    let inside: string;
+    let pathSeparator: string;
+    let isAbsolutePath: (path: string) => boolean;
+    if (process.platform === 'win32') {
+      inside = win32.relative(basePath, actualPath);
+      pathSeparator = win32.sep;
+      isAbsolutePath = win32.isAbsolute;
+    } else {
+      inside = posix.relative(basePath, actualPath);
+      pathSeparator = posix.sep;
+      isAbsolutePath = posix.isAbsolute;
+    }
+    if (inside === '' || inside === '..' || inside.startsWith(`..${pathSeparator}`) || isAbsolutePath(inside)) return false;
     return true;
   } catch {
     return false;

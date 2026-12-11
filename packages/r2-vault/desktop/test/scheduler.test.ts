@@ -107,6 +107,66 @@ describe('missed runs and retry calculation', () => {
 });
 
 describe('scheduler timer', () => {
+  it('rearms after the 24-hour wake and runs weekly schedules through two continuous weeks', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-04-12T10:59:00-04:00'));
+    const dataDir = await mkdtemp(join(tmpdir(), 'r2-vault-weekly-rearm-'));
+    const result = {
+      startedAt: '2026-04-06T15:00:00.000Z', finishedAt: '2026-04-06T15:00:01.000Z',
+      uploaded: 1, failed: [], retainedVersionBytes: 0, warnings: [],
+    };
+    const service = scheduledService({ mode: 'weekly', weekday: 1, time: '11:00' }, '2026-04-06T15:00:00.000Z');
+    let returnedRuns = 0;
+    let completedStatusRuns = 0;
+    const completionWaiters: Array<() => void> = [];
+    const waitForRunCompletion = () => new Promise<void>((resolve) => { completionWaiters.push(resolve); });
+    const runScheduledBackup = vi.fn(async (onStart: () => Promise<void>) => {
+      await onStart();
+      returnedRuns += 1;
+      return result;
+    });
+    const scheduler = createScheduler({
+      service,
+      dataDir,
+      isBusy: () => false,
+      isOnBatteryPower: () => false,
+      runScheduledBackup,
+      emit: (event) => {
+        if (event.type === 'status' && completedStatusRuns < returnedRuns) {
+          completedStatusRuns += 1;
+          completionWaiters.shift()?.();
+        }
+      },
+    });
+    try {
+      await scheduler.start();
+
+      // The capped timer wakes one minute before the next weekly point. It
+      // must rearm rather than treating the previous week's point as handled.
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+      expect(runScheduledBackup).not.toHaveBeenCalled();
+      const firstCompletion = waitForRunCompletion();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await firstCompletion;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runScheduledBackup).toHaveBeenCalledTimes(1);
+      expect(scheduler.nextRunAt()?.toISOString()).toBe('2026-04-20T15:00:00.000Z');
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+      for (let day = 0; day < 6; day += 1) {
+        await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+      }
+      expect(runScheduledBackup).toHaveBeenCalledTimes(1);
+      const secondCompletion = waitForRunCompletion();
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+      await secondCompletion;
+      expect(runScheduledBackup).toHaveBeenCalledTimes(2);
+    } finally {
+      scheduler.stop();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('runs one catch-up for the latest missed daily point, even after another resume', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-04-12T11:00:00-04:00'));

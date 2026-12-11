@@ -291,7 +291,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     }
   }
 
-  function scheduleNextTimer(): void {
+  function arm(): void {
     clearScheduleTimer();
     if (stopped || schedule.mode === 'off') return;
     const next = nextRunAtForStatus();
@@ -302,7 +302,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     if (!Number.isFinite(delay)) return;
     scheduleTimer = timers.setTimeout(() => {
       scheduleTimer = undefined;
-      void handleScheduledTime().catch(() => scheduleNextTimer());
+      if (busyRecheckAt && busyRecheckAt.getTime() <= now().getTime()) busyRecheckAt = undefined;
+      void handleScheduledTime().catch(() => undefined).finally(() => arm());
     }, delay);
     scheduleTimer?.unref?.();
   }
@@ -327,7 +328,6 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       // point, so long busy periods coalesce instead of replaying every point.
       busyRecheckAt = recheckAt;
     }
-    scheduleNextTimer();
     await publishStatus();
   }
 
@@ -341,7 +341,6 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       state = { ...state, lastSkippedAt: scheduledAt.toISOString(), retryAt: undefined, retryCount: undefined };
       busyRecheckAt = undefined;
       await persistState();
-      scheduleNextTimer();
       await publishStatus();
       return;
     }
@@ -405,8 +404,6 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         await persistState();
       }
       await publishStatus();
-    } finally {
-      scheduleNextTimer();
     }
   }
 
@@ -418,13 +415,17 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     retryTimer = timers.setTimeout(() => {
       retryTimer = undefined;
       if (generation !== retryGeneration || stopped) return;
-      void executeAttempt(scheduledAt, retryCount).catch(() => scheduleNextTimer());
+      void executeAttempt(scheduledAt, retryCount).catch(() => undefined).finally(() => arm());
     }, delay);
     retryTimer?.unref?.();
   }
 
   async function consumeScheduledTime(scheduledAt: Date): Promise<void> {
-    if (stopped || scheduledAt.getTime() <= (parseTimestamp(latestKnownRunAt()) ?? Number.NEGATIVE_INFINITY)) return;
+    if (stopped) return;
+    if (scheduledAt.getTime() <= (parseTimestamp(latestKnownRunAt()) ?? Number.NEGATIVE_INFINITY)) {
+      if (busyRecheckAt && busyRecheckAt.getTime() <= now().getTime()) busyRecheckAt = undefined;
+      return;
+    }
     clearRetryTimer();
     if (state.retryAt !== undefined || state.retryCount !== undefined) {
       state = { ...state, retryAt: undefined, retryCount: undefined };
@@ -441,7 +442,6 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     if (stopped) return;
     const due = latestRunAt(now(), schedule);
     if (due) await consumeScheduledTime(due);
-    else scheduleNextTimer();
   }
 
   async function catchUp(): Promise<void> {
@@ -468,7 +468,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       } else {
         await catchUp();
       }
-      scheduleNextTimer();
+      arm();
       await publishStatus();
     },
     stop() {
@@ -485,7 +485,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         const scheduledAt = retryScheduledAt ? new Date(retryScheduledAt) : now();
         armRetryTimer(now(), scheduledAt, state.retryCount);
       }
-      scheduleNextTimer();
+      arm();
       await publishStatus();
     },
     async updateSchedule(nextSchedule) {
@@ -497,7 +497,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         state = { ...state, retryAt: undefined, retryCount: undefined };
         await persistState();
       }
-      scheduleNextTimer();
+      arm();
       await publishStatus();
     },
     noteBackupFinished(finishedAt) {

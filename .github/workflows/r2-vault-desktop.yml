@@ -36,12 +36,12 @@ jobs:
         working-directory: packages/r2-vault/core
 
       - name: Install client dependencies
-        run: npm install --ignore-scripts --no-package-lock --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: packages/r2-vault/client
 
       - name: Install desktop dependencies
-        # Electron's install hook downloads the runtime binary needed by electron-builder.
-        run: npm install --no-package-lock --no-audit --no-fund
+        # Keep install scripts enabled: Electron downloads the runtime binary used by electron-builder.
+        run: npm ci --no-audit --no-fund
         working-directory: packages/r2-vault/desktop
 
       - name: Check client
@@ -110,4 +110,10 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$TAG" --draft --verify-tag packages/r2-vault/desktop/release/*
+        run: |
+          mapfile -t assets < <(find packages/r2-vault/desktop/release -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.zip' -o -name '*.blockmap' -o -name 'latest*.yml' \))
+          if (( ${#assets[@]} == 0 )); then
+            echo "No release assets were found." >&2
+            exit 1
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag "${assets[@]}"

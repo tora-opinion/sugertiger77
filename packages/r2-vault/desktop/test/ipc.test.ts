@@ -13,7 +13,11 @@ async function makeHarness(serviceOverrides: Partial<VaultService> = {}) {
   const base = await mkdtemp(join(tmpdir(), 'r2-vault-ipc-'));
   tempDirs.push(base);
   const rendererDir = join(base, 'renderer');
-  const mainFrame = { isMainFrame: true, url: pathToFileURL(join(rendererDir, 'index.html')).toString() };
+  const mainFrame = {
+    url: pathToFileURL(join(rendererDir, 'index.html')).toString(),
+    isDestroyed: () => false,
+    detached: false,
+  };
   const webContents = { mainFrame, send: vi.fn() };
   const window = { webContents };
   const defaultConfig = {
@@ -85,18 +89,42 @@ afterEach(async () => {
 });
 
 describe('registerIpc', () => {
-  it('rejects foreign senders, subframes, non-file URLs and files outside the renderer directory', async () => {
+  it('allows the main frame with a hash route and query string without an isMainFrame property', async () => {
+    const harness = await makeHarness();
+    harness.mainFrame.url = `${harness.mainFrame.url}?view=settings#/settings`;
+    const response = await harness.invoke('getConfig');
+    expect(response).toMatchObject({ ok: true, value: { apiUrl: 'https://example.invalid' } });
+    expect(harness.service.getConfig).toHaveBeenCalledTimes(1);
+    harness.registered.dispose();
+  });
+
+  it('rejects foreign senders, subframes, destroyed frames, non-file URLs and files outside the renderer directory', async () => {
     const harness = await makeHarness();
     const handler = harness.handlers.get('r2-vault:invoke:getConfig');
     if (!handler) throw new Error('Missing handler.');
     const foreignSender = await handler({ sender: {}, senderFrame: harness.mainFrame });
     expect(foreignSender).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
-    const childFrame = await handler({ sender: harness.webContents, senderFrame: { ...harness.mainFrame, isMainFrame: false } });
+    const childFrame = await handler({ sender: harness.webContents, senderFrame: { ...harness.mainFrame } });
     expect(childFrame).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
-    const outside = await handler({ sender: harness.webContents, senderFrame: { isMainFrame: true, url: 'file:///outside/index.html' } });
+    const trustedUrl = harness.mainFrame.url;
+    harness.mainFrame.url = 'file:///outside/index.html';
+    const outside = await handler(harness.event);
     expect(outside).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
-    const webUrl = await handler({ sender: harness.webContents, senderFrame: { isMainFrame: true, url: 'https://example.invalid/' } });
+    harness.mainFrame.url = 'https://example.invalid/';
+    const webUrl = await handler(harness.event);
     expect(webUrl).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    harness.mainFrame.url = trustedUrl.replace('/renderer/index.html', '/renderer/../outside/index.html');
+    const traversal = await handler(harness.event);
+    expect(traversal).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    harness.mainFrame.url = trustedUrl;
+    const destroyed = harness.mainFrame.isDestroyed;
+    harness.mainFrame.isDestroyed = () => true;
+    const destroyedFrame = await handler(harness.event);
+    expect(destroyedFrame).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    harness.mainFrame.isDestroyed = destroyed;
+    harness.mainFrame.detached = true;
+    const detachedFrame = await handler(harness.event);
+    expect(detachedFrame).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
     expect(harness.service.getConfig).not.toHaveBeenCalled();
     harness.registered.dispose();
   });
