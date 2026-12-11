@@ -505,6 +505,49 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     expect(report.items).toContainEqual({ path: filePath, action: 'mark-missing', size: 10 });
   });
 
+  it.each(['error', 'symlink'] as const)('protects saved UNC entries reported through %s paths', async (event) => {
+    const uncRoot = '//nas/share/Docs';
+    const unreadablePath = '//nas/share/Docs/private';
+    const scanOverride: NonNullable<VaultServiceDeps['scan']> = (_roots, options) => (async function* () {
+      if (event === 'error') {
+        options.onError?.(unreadablePath, new Error('simulated directory read error'));
+      } else {
+        const withSkip = options as typeof options & {
+          onSkip?: (path: string, reason: 'symlink' | 'pruned') => void;
+        };
+        withSkip.onSkip?.(unreadablePath, 'symlink');
+      }
+    })();
+    const f = await fixture(scanOverride, 'win32');
+    fsTestControls.lstatDirectories.add(uncRoot);
+    await authenticate(f);
+    await f.service.updateConfig({ roots: [uncRoot] });
+
+    const filePath = String.raw`\\nas\share\Docs\private\saved.jpg`;
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [filePath]: {
+          path: filePath,
+          objectKey: 'unc-private-file',
+          size: 10,
+          mtimeMs: 1,
+          sha256: '0'.repeat(64),
+          uploadedAt: generatedAt,
+          missingSince: new Date(Date.now() - 86_400_000).toISOString(),
+        },
+      },
+    };
+    f.server.seedManifest(await vaultCrypto.encryptJson(await masterKey(f), manifest));
+
+    const report = await f.service.plan();
+
+    expect(report.items.some((item) => item.path === filePath && item.action === 'mark-missing')).toBe(false);
+  });
+
   it('validates config, retains omitted fields, and keeps the previous file after an atomic replacement failure', async () => {
     const f = await fixture();
     const initial = await f.service.getConfig();

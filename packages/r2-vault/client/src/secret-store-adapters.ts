@@ -1,10 +1,9 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 const DPAPI_HEADER = Buffer.from('R2VAULT-DPAPI-1\n', 'ascii');
-const MACOS_KEYCHAIN_SERVICE = 'r2-vault-cli';
 const MAX_SECRET_BYTES = 64 * 1024;
 const MAX_PROCESS_OUTPUT_BYTES = 1024 * 1024;
 
@@ -191,10 +190,12 @@ function securityArgs(args: string[]): Promise<ProcessResult> {
   return runProcess('/usr/bin/security', args);
 }
 
-export function createMacKeychainAdapter(): SecretStoreAdapter {
+export function createMacKeychainAdapter(dir: string): SecretStoreAdapter {
+  const directoryHash = createHash('sha256').update(resolve(dir), 'utf8').digest('hex').slice(0, 16);
+  const service = `r2-vault-${directoryHash}`;
   return {
     async get(name) {
-      const result = await securityArgs(['find-generic-password', '-s', MACOS_KEYCHAIN_SERVICE, '-a', name, '-w']);
+      const result = await securityArgs(['find-generic-password', '-s', service, '-a', name, '-w']);
       if (result.code === 44) return null;
       if (result.code !== 0) throw genericSecretError();
       const encoded = result.stdout.toString('ascii').trim();
@@ -204,11 +205,11 @@ export function createMacKeychainAdapter(): SecretStoreAdapter {
     async set(name, value) {
       // Base64 has no spaces or quoting characters; `security -i` parses this stdin line itself.
       const encoded = Buffer.from(value).toString('base64');
-      const result = await securityInteractive(`add-generic-password -U -s ${MACOS_KEYCHAIN_SERVICE} -a ${name} -w ${encoded}`);
+      const result = await securityInteractive(`add-generic-password -U -s ${service} -a ${name} -w ${encoded}`);
       if (result.code !== 0) throw genericSecretError();
     },
     async delete(name) {
-      const result = await securityArgs(['delete-generic-password', '-s', MACOS_KEYCHAIN_SERVICE, '-a', name]);
+      const result = await securityArgs(['delete-generic-password', '-s', service, '-a', name]);
       if (result.code !== 0 && result.code !== 44) throw genericSecretError();
     },
   };

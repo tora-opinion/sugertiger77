@@ -61,7 +61,7 @@ export function createFileSecretStore(dir: string, options: FileSecretStoreOptio
   if (process.platform === 'win32') {
     adapter = createWindowsDpapiAdapter(resolve(dir));
   } else if (process.platform === 'darwin') {
-    adapter = createMacKeychainAdapter();
+    adapter = createMacKeychainAdapter(resolve(dir));
   } else {
     try {
       options.onWarning?.('OS secret storage is unavailable; secrets will use a permission-restricted local file.');

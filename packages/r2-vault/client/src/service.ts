@@ -124,6 +124,10 @@ function absoluteForPlatform(value: string, platform: 'win32' | 'darwin'): boole
   return platform === 'win32' ? win32.isAbsolute(value) : posix.isAbsolute(value);
 }
 
+function normalizePathForPlatform(value: string, platform: 'win32' | 'darwin'): string {
+  return platform === 'win32' ? win32.normalize(value) : value;
+}
+
 function validateGlobList(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > MAX_GLOB_COUNT) throw invalidInput();
   return value.map((item) => {
@@ -722,7 +726,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       if (signal?.aborted) throw cancelledError();
       try {
         const rootInfo = await lstat(root);
-        if (!rootInfo.isSymbolicLink()) scannedRoots.push(platform === 'win32' ? win32.normalize(root) : root);
+        if (!rootInfo.isSymbolicLink()) scannedRoots.push(normalizePathForPlatform(root, platform));
       } catch {
         // A missing or inaccessible root is deliberately outside the scan scope.
       }
@@ -787,9 +791,9 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       const scanOptions = {
         platform,
         signal,
-        onError: (path: string) => unreadable.push(path),
+        onError: (path: string) => unreadable.push(normalizePathForPlatform(path, platform)),
         onSkip: (path: string, reason: 'symlink' | 'pruned') => {
-          if (reason === 'symlink') unreadable.push(path);
+          if (reason === 'symlink') unreadable.push(normalizePathForPlatform(path, platform));
         },
       };
       for await (const entry of scanFiles(roots, scanOptions)) {
