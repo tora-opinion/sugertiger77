@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { multipartPartCount, multipartPartSize, type Manifest } from 'r2-vault-contracts';
-import { vaultCrypto } from 'r2-vault-core';
+import { scan as coreScan, vaultCrypto } from 'r2-vault-core';
 import type { SecretStore } from '../src/key-store.js';
 import { createVaultService, type VaultServiceDeps } from '../src/service.js';
 import { VaultServiceError, type VaultConfig } from '../src/types.js';
@@ -91,7 +91,6 @@ interface FakeServerSettings {
   blockNextMe: boolean;
   deleteAppliedBeforeFailure: boolean;
   deleteDropsResponse: boolean;
-  setMeErrorAfterDeleteDrop?: { status: number; code: string; message: string };
   blockAccountDelete: boolean;
 }
 
@@ -279,7 +278,6 @@ function createFakeServer(): FakeServer {
       }
       if (settings.deleteDropsResponse) {
         if (settings.deleteAppliedBeforeFailure && userId) deletedUsers.add(userId);
-        if (settings.setMeErrorAfterDeleteDrop) settings.meError = settings.setMeErrorAfterDeleteDrop;
         throw new Error('fake dropped delete response');
       }
       if (settings.accountDeleteStatus === 204) {
@@ -395,7 +393,7 @@ interface Fixture {
   service: ReturnType<typeof createVaultService>;
 }
 
-async function fixture(): Promise<Fixture> {
+async function fixture(scanOverride?: VaultServiceDeps['scan']): Promise<Fixture> {
   const root = await tempDirectory();
   const scanRoot = join(root, 'scan');
   const dataDir = join(root, 'data');
@@ -409,6 +407,7 @@ async function fixture(): Promise<Fixture> {
     homeDir: root,
     platform: process.platform as 'win32' | 'darwin',
     fetch: server.fetch,
+    ...(scanOverride === undefined ? {} : { scan: scanOverride }),
   };
   return { root, scanRoot, dataDir, secrets, server, service: createVaultService(deps) };
 }
@@ -438,6 +437,12 @@ async function masterKey(f: Fixture): Promise<Uint8Array> {
   return new Uint8Array(value);
 }
 
+async function currentManifest(f: Fixture): Promise<Manifest> {
+  const encrypted = f.server.objects.get('manifest.enc');
+  if (!encrypted) throw new Error('fake test manifest missing');
+  return vaultCrypto.decryptJson<Manifest>(await masterKey(f), encrypted);
+}
+
 async function listFiles(directory: string): Promise<string[]> {
   const result: string[] = [];
   const entries = await readdir(directory, { withFileTypes: true });
@@ -456,6 +461,8 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     expect(initial).toEqual({
       apiUrl: 'https://api.test', retentionDays: 0, roots: 'all', exclude: [], include: [], schedule: { mode: 'off' },
     });
+    const initialConfigFile = JSON.parse(await readFile(join(f.dataDir, 'config.json'), 'utf8')) as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(initialConfigFile, 'retentionDays')).toBe(false);
 
     const configured = await f.service.updateConfig({ roots: [f.scanRoot], exclude: ['**/*.skip'], schedule: { mode: 'weekly', time: '09:30', weekday: 2 } });
     const partial = await f.service.updateConfig({ retentionDays: 7 });
@@ -483,6 +490,68 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     await expect(f.service.updateConfig({ apiUrl: 'https://changed.test' })).rejects.toMatchObject({ code: 'internal' });
     expect(await readFile(configPath, 'utf8')).toBe(before);
     expect(JSON.parse(await readFile(configPath, 'utf8'))).toEqual(partial);
+  });
+
+  it.each([0, 7] as const)('keeps explicitly configured retentionDays %i through restart', async (retentionDays) => {
+    const f = await fixture();
+    await writeSource(f, 'retention.jpg', 'retention fixture');
+    await configureScanRoot(f, { retentionDays });
+    await authenticate(f);
+    await f.service.backup();
+    expect((await currentManifest(f)).retentionDays).toBe(retentionDays);
+
+    const restarted = createVaultService({
+      dataDir: f.dataDir,
+      secrets: f.secrets,
+      defaultApiUrl: 'https://api.test',
+      homeDir: f.root,
+      platform: process.platform as 'win32' | 'darwin',
+      fetch: f.server.fetch,
+    });
+    await restarted.backup();
+    expect((await currentManifest(f)).retentionDays).toBe(retentionDays);
+  });
+
+  it('omits unset retention after other config updates and inherits the manifest setting', async () => {
+    const f = await fixture();
+    const source = await writeSource(f, 'retention-inherited.jpg', 'retention fixture');
+    await configureScanRoot(f, { retentionDays: 7 });
+    await authenticate(f);
+    await f.service.backup();
+    expect((await currentManifest(f)).retentionDays).toBe(7);
+
+    const configPath = join(f.dataDir, 'config.json');
+    const savedConfig = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
+    delete savedConfig.retentionDays;
+    await writeFile(configPath, JSON.stringify(savedConfig), 'utf8');
+    const inheritedManifest = await currentManifest(f);
+    const inheritedEntry = inheritedManifest.entries[source];
+    if (!inheritedEntry) throw new Error('fake test manifest entry missing');
+    inheritedEntry.missingSince = new Date(Date.now() - 8 * 86_400_000).toISOString();
+    f.server.objects.set('manifest.enc', Buffer.from(await vaultCrypto.encryptJson(await masterKey(f), inheritedManifest)));
+    await rm(source, { force: true });
+
+    const nextDevice = createVaultService({
+      dataDir: f.dataDir,
+      secrets: f.secrets,
+      defaultApiUrl: 'https://api.test',
+      homeDir: f.root,
+      platform: process.platform as 'win32' | 'darwin',
+      fetch: f.server.fetch,
+    });
+    expect((await nextDevice.getConfig()).retentionDays).toBe(0);
+    await nextDevice.updateConfig({ schedule: { mode: 'off' } });
+    const updatedConfig = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
+    expect(Object.prototype.hasOwnProperty.call(updatedConfig, 'retentionDays')).toBe(false);
+
+    expect((await nextDevice.plan()).items).toContainEqual({
+      path: source,
+      action: 'delete-expired',
+      size: Buffer.byteLength('retention fixture'),
+    });
+    await writeFile(source, 'retention fixture', 'utf8');
+    await nextDevice.backup();
+    expect((await currentManifest(f)).retentionDays).toBe(7);
   });
 
   it('serializes concurrent config read-merge-write updates without dropping either patch', async () => {
@@ -661,6 +730,67 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     expect(await stat(join(f.dataDir, 'status.json'))).toBeTruthy();
   });
 
+  it('holds an unavailable root while marking a disappeared file inside a scanned root', async () => {
+    const f = await fixture();
+    const scannedFile = await writeSource(f, 'scanned.jpg', 'scanned root file');
+    const secondRoot = join(f.root, 'external-drive');
+    const secondFile = join(secondRoot, 'external.jpg');
+    await mkdir(secondRoot, { recursive: true });
+    await writeFile(secondFile, 'external root file', 'utf8');
+    await configureScanRoot(f, { roots: [f.scanRoot, secondRoot] });
+    await authenticate(f);
+    await f.service.backup();
+
+    await rm(scannedFile, { force: true });
+    await rm(secondRoot, { recursive: true, force: true });
+    const dryRun = await f.service.plan();
+    expect(dryRun.items).toContainEqual({ path: scannedFile, action: 'mark-missing', size: Buffer.byteLength('scanned root file') });
+    expect(dryRun.items.some((item) => item.path === secondFile)).toBe(false);
+    expect(dryRun.summary.markMissingFiles).toBe(1);
+
+    await f.service.backup();
+    await mkdir(secondRoot, { recursive: true });
+    await writeFile(secondFile, 'external root file', 'utf8');
+    const afterRestore = await f.service.plan();
+    expect(afterRestore.items).toContainEqual({ path: secondFile, action: 'unchanged', size: Buffer.byteLength('external root file') });
+    expect(afterRestore.items).toContainEqual({ path: scannedFile, action: 'mark-missing', size: Buffer.byteLength('scanned root file') });
+  });
+
+  it('holds a directory subtree reported by the scanner as unreadable', async () => {
+    const scanControl: { unreadablePath?: string } = {};
+    const scanOverride: NonNullable<VaultServiceDeps['scan']> = async function* (roots, options) {
+      for await (const entry of coreScan(roots, options)) {
+        const unreadablePath = scanControl.unreadablePath;
+        if (unreadablePath !== undefined
+          && (entry.path === unreadablePath
+            || entry.path.startsWith(`${unreadablePath}/`)
+            || entry.path.startsWith(`${unreadablePath}\\`))) continue;
+        yield entry;
+      }
+      if (scanControl.unreadablePath !== undefined) {
+        options.onError?.(scanControl.unreadablePath, new Error('simulated filesystem read error'));
+      }
+    };
+    const f = await fixture(scanOverride);
+    const protectedDir = join(f.scanRoot, 'unreadable');
+    const protectedFile = join(protectedDir, 'kept.jpg');
+    await mkdir(protectedDir, { recursive: true });
+    await writeFile(protectedFile, 'unreadable subtree fixture', 'utf8');
+    await configureScanRoot(f);
+    await authenticate(f);
+    await f.service.backup();
+
+    scanControl.unreadablePath = protectedDir;
+    expect((await f.service.plan()).items.some((item) => item.path === protectedFile)).toBe(false);
+    await f.service.backup();
+    scanControl.unreadablePath = undefined;
+    expect((await f.service.plan()).items).toContainEqual({
+      path: protectedFile,
+      action: 'unchanged',
+      size: Buffer.byteLength('unreadable subtree fixture'),
+    });
+  });
+
   it('returns a partial restore result when cancelled after restoring at least one file', async () => {
     const f = await fixture();
     await writeSource(f, 'first.jpg', 'first restore fixture');
@@ -782,34 +912,46 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     await expect(deletion).resolves.toBeUndefined();
   });
 
-  it('does not retry an uncertain account delete and cleans up when the same token now gets 401', async () => {
+  it('retains local data when the DELETE response is lost and /me would return 401', async () => {
     const f = await fixture();
     await writeSource(f, 'delete-lost-response.jpg', 'deletion response fixture');
     await configureScanRoot(f);
     await authenticate(f);
     await f.service.backup();
+    const stateDir = join(f.dataDir, 'state');
+    const meCallsBefore = f.server.meCalls;
     f.server.settings.deleteAppliedBeforeFailure = true;
     f.server.settings.deleteDropsResponse = true;
 
-    await expect(f.service.deleteAccount(FAKE_PASSWORD)).resolves.toBeUndefined();
+    await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({
+      code: 'network',
+      message: '退会が完了したか確認できません。もう一度ログインして、もう一度退会をお試しください。',
+    });
     expect(f.server.accountDeleteCalls).toBe(1);
-    expect(f.secrets.values.has('session-token')).toBe(false);
-    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(false);
-    expect(await readdir(join(f.dataDir, 'state'))).toHaveLength(0);
-    await expect(stat(join(f.dataDir, 'status.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(f.server.meCalls).toBe(meCallsBefore + 1); // pre-delete read only; no outcome probe
+    expect(f.secrets.values.has('session-token')).toBe(true);
+    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
+    expect(await readdir(stateDir)).not.toHaveLength(0);
+    expect(await stat(join(f.dataDir, 'status.json'))).toBeTruthy();
   });
 
-  it('retains local credentials and state when delete is uncertain but /me still returns 200', async () => {
+  it('retains local credentials and state on a 5xx even when /me would return 401', async () => {
     const f = await fixture();
     await writeSource(f, 'delete-still-exists.jpg', 'deletion confirmation fixture');
     await configureScanRoot(f);
     await authenticate(f);
     await f.service.backup();
     const stateDir = join(f.dataDir, 'state');
+    const meCallsBefore = f.server.meCalls;
     f.server.settings.accountDeleteStatus = 500;
+    f.server.settings.deleteAppliedBeforeFailure = true;
 
-    await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({ code: 'network' });
+    await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({
+      code: 'network',
+      message: '退会が完了したか確認できません。もう一度ログインして、もう一度退会をお試しください。',
+    });
     expect(f.server.accountDeleteCalls).toBe(1);
+    expect(f.server.meCalls).toBe(meCallsBefore + 1); // pre-delete read only; the 5xx is not probed
     expect(f.secrets.values.has('session-token')).toBe(true);
     expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
     expect(await readdir(stateDir)).not.toHaveLength(0);
@@ -824,18 +966,6 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
 
     await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({ code: 'bad_credentials' });
     expect(f.server.meCalls).toBe(meCallsBefore + 1); // pre-delete account read only; no outcome probe
-    expect(f.secrets.values.has('session-token')).toBe(true);
-    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
-  });
-
-  it('keeps local data and gives a clear network error when the deletion outcome probe fails', async () => {
-    const f = await fixture();
-    await authenticate(f);
-    f.server.settings.deleteDropsResponse = true;
-    f.server.settings.setMeErrorAfterDeleteDrop = { status: 503, code: 'internal', message: 'hidden fake error' };
-    const failure = await f.service.deleteAccount(FAKE_PASSWORD).catch((error: unknown) => error);
-
-    expect(failure).toMatchObject({ code: 'network', message: '結果を確認できませんでした。再度お試しください。' });
     expect(f.secrets.values.has('session-token')).toBe(true);
     expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
   });

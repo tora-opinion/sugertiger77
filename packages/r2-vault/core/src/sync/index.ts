@@ -522,6 +522,17 @@ export interface SyncEngineOptions {
   multipartSleep?: Sleep;
 }
 
+export interface SyncScope {
+  /** Roots that completed their initial filesystem check and were passed to the scanner. */
+  scannedRoots: string[];
+  /** Paths reported by the scanner after an I/O error. */
+  unreadable: string[];
+}
+
+export interface SyncOperationOptions {
+  scope?: SyncScope;
+}
+
 type Candidate = { entry: FileEntry; classification: Classification };
 type FileSnapshot = { size: number; mtimeMs: number; ctimeMs: number; ino: number; dev: number };
 type HashedFile = { sha256: string; size: number; mtimeMs: number; cipherSize: number; snapshot: FileSnapshot };
@@ -754,11 +765,12 @@ async function* responseBytes(response: Response): AsyncIterable<Uint8Array> {
 
 export interface SyncEngine {
   /** dry-run: 何をするかだけ返す（アップロードしない） */
-  plan(candidates: Candidate[]): Promise<SyncPlanItem[]>;
+  plan(candidates: Candidate[], options?: SyncOperationOptions): Promise<SyncPlanItem[]>;
   /** 実行。途中失敗しても次回再開できる（マニフェストはアップロード済み分だけ更新） */
   run(
     candidates: Candidate[],
     onProgress?: (done: number, total: number, path: string) => void,
+    options?: SyncOperationOptions,
   ): Promise<RunResult>;
   /** 復元。destDir 配下に元のパス構造（ドライブ文字は先頭ディレクトリ化）で書き出す */
   restore(destDir: string, filter?: RestoreFilter | RestoreOptions, asOf?: string | Date): Promise<RestoreResult>;
@@ -888,6 +900,37 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const elapsed = entry.missingSince === undefined ? Number.NaN
       : timestamp.getTime() - requireIso8601TimestampMs(entry.missingSince, 'missingSince');
     return elapsed >= grace * 86_400_000 ? 'delete-expired' : 'mark-missing';
+  }
+
+  function normalizedScope(scope: SyncScope | undefined): SyncScope | undefined {
+    if (scope === undefined) return undefined;
+    if (typeof scope !== 'object' || scope === null
+      || !Array.isArray(scope.scannedRoots) || !Array.isArray(scope.unreadable)
+      || [...scope.scannedRoots, ...scope.unreadable].some((value) => typeof value !== 'string' || value.length === 0)) {
+      throw new RangeError('Invalid sync scope');
+    }
+    return { scannedRoots: [...scope.scannedRoots], unreadable: [...scope.unreadable] };
+  }
+
+  function isWithinPath(filePath: string, rootPath: string): boolean {
+    const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/i.test(filePath) || /^(?:[a-z]:[\\/]|\\\\)/i.test(rootPath);
+    const pathApi = windowsPath ? path.win32 : path.posix;
+    let normalizedPath = pathApi.normalize(filePath);
+    let normalizedRoot = pathApi.normalize(rootPath);
+    if (windowsPath) {
+      normalizedPath = normalizedPath.toLowerCase();
+      normalizedRoot = normalizedRoot.toLowerCase();
+    }
+    const relative = pathApi.relative(normalizedRoot, normalizedPath);
+    return relative === '' || (!pathApi.isAbsolute(relative)
+      && relative !== '..'
+      && !relative.startsWith(`..${pathApi.sep}`));
+  }
+
+  function isScopeProtected(filePath: string, scope: SyncScope | undefined): boolean {
+    if (scope === undefined) return false;
+    return !scope.scannedRoots.some((root) => isWithinPath(filePath, root))
+      || scope.unreadable.some((root) => isWithinPath(filePath, root));
   }
 
   async function retryManifestMerge(
@@ -1121,7 +1164,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
   }
 
-  async function calculatePlan(candidates: Candidate[], manifest: Manifest, knownPaths: Set<string>, timestamp: Date): Promise<InternalPlan> {
+  async function calculatePlan(
+    candidates: Candidate[],
+    manifest: Manifest,
+    knownPaths: Set<string>,
+    timestamp: Date,
+    scope?: SyncScope,
+  ): Promise<InternalPlan> {
     const targets = targetCandidates(candidates);
     const items: SyncPlanItem[] = [];
     const hashes = new Map<string, HashedFile>();
@@ -1157,17 +1206,19 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
 
     for (const [filePath, existing] of Object.entries(manifest.entries)) {
+      if (isScopeProtected(filePath, scope)) continue;
       if (targets.has(filePath) || (!knownPaths.has(filePath) && existing.missingSince === undefined)) continue;
       items.push({ path: filePath, action: missingAction(existing, retention, timestamp), size: existing.size });
     }
     return { items, hashes, hashErrors };
   }
 
-  async function plan(candidates: Candidate[]): Promise<SyncPlanItem[]> {
+  async function plan(candidates: Candidate[], options?: SyncOperationOptions): Promise<SyncPlanItem[]> {
+    const scope = normalizedScope(options?.scope);
     return withStateLock(async () => {
       const state = await stateStore.load();
       const loaded = await readManifest();
-      return (await calculatePlan(candidates, loaded.manifest, new Set(state.knownPaths), now())).items;
+      return (await calculatePlan(candidates, loaded.manifest, new Set(state.knownPaths), now(), scope)).items;
     });
   }
 
@@ -1180,8 +1231,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
   }
 
-  function run(candidates: Candidate[], onProgress?: (done: number, total: number, path: string) => void): Promise<RunResult> {
-    const result = previousRun.then(() => withStateLock(() => runSync(candidates, onProgress)));
+  function run(
+    candidates: Candidate[],
+    onProgress?: (done: number, total: number, path: string) => void,
+    options?: SyncOperationOptions,
+  ): Promise<RunResult> {
+    const scope = normalizedScope(options?.scope);
+    const result = previousRun.then(() => withStateLock(() => runSync(candidates, onProgress, scope)));
     previousRun = result.then(() => undefined, () => undefined);
     return result;
   }
@@ -1189,6 +1245,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   async function runSync(
     candidates: Candidate[],
     onProgress?: (done: number, total: number, path: string) => void,
+    scope?: SyncScope,
   ): Promise<RunResult> {
     const failures: SyncFailure[] = [];
     const state = await stateStore.load();
@@ -1209,7 +1266,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       failures.push({ path: MANIFEST_OBJECT_KEY, error: backlogError });
       return { manifest: baseManifest, uploaded: 0, failed: failures, retainedVersionBytes: retainedVersionBytes(baseManifest), warnings };
     }
-    const internal = await calculatePlan(candidates, baseManifest, knownPaths, timestamp);
+    const internal = await calculatePlan(candidates, baseManifest, knownPaths, timestamp, scope);
     const total = internal.items.length;
     let done = 0;
     const progress = (filePath: string): void => {
@@ -1267,6 +1324,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
       const removals: Array<{ filePath: string; key: string; time: number; current: boolean }> = [];
       for (const [filePath, entry] of Object.entries(manifest.entries)) {
+        if (isScopeProtected(filePath, scope)) continue;
         if (unavailablePaths.has(filePath)) continue;
         let currentRemovalTime = entry.missingSince === undefined ? Infinity
           : requireIso8601TimestampMs(entry.missingSince, 'missingSince');

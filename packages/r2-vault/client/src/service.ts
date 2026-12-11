@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { access, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import {
@@ -62,6 +62,13 @@ export interface VaultServiceDeps {
   homeDir?: string;
   platform?: 'win32' | 'darwin';
   fetch?: typeof fetch;
+  /** Scanner override for deterministic I/O error handling tests. */
+  scan?: typeof scan;
+}
+
+interface ConfigState {
+  config: VaultConfig;
+  retentionDaysExplicit: boolean;
 }
 
 type Operation = RunStatus['running'];
@@ -151,7 +158,7 @@ function validateSchedule(value: unknown): VaultConfig['schedule'] {
 
 function validateConfig(value: unknown, platform: 'win32' | 'darwin'): VaultConfig {
   if (!isRecord(value)) throw invalidInput();
-  if (value.retentionDays !== 0 && value.retentionDays !== 7) throw invalidInput();
+  if (value.retentionDays !== undefined && value.retentionDays !== 0 && value.retentionDays !== 7) throw invalidInput();
   let roots: 'all' | string[];
   if (value.roots === 'all') {
     roots = 'all';
@@ -167,7 +174,7 @@ function validateConfig(value: unknown, platform: 'win32' | 'darwin'): VaultConf
   }
   return {
     apiUrl: validateApiUrl(value.apiUrl),
-    retentionDays: value.retentionDays,
+    retentionDays: value.retentionDays ?? 0,
     roots,
     exclude: validateGlobList(value.exclude),
     include: validateGlobList(value.include),
@@ -360,8 +367,9 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
   const defaultApiUrl = deps.defaultApiUrl ?? DEFAULT_API_URL;
   const homeDir = deps.homeDir ?? homedir();
   const baseFetch = deps.fetch ?? globalThis.fetch;
+  const scanFiles = deps.scan ?? scan;
 
-  let configPromise: Promise<VaultConfig> | undefined;
+  let configPromise: Promise<ConfigState> | undefined;
   let configWrite = Promise.resolve();
   let configUpdateQueue = Promise.resolve();
   let running: Operation = null;
@@ -396,15 +404,31 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     }
   }
 
-  async function readConfig(): Promise<VaultConfig> {
+  function cloneConfig(value: VaultConfig): VaultConfig {
+    return {
+      ...value,
+      roots: value.roots === 'all' ? 'all' : [...value.roots],
+      exclude: [...value.exclude],
+      include: [...value.include],
+      schedule: { ...value.schedule },
+    };
+  }
+
+  function serializeConfig(value: VaultConfig, retentionDaysExplicit: boolean): string {
+    const serialized: Record<string, unknown> = { ...value };
+    if (!retentionDaysExplicit) delete serialized.retentionDays;
+    return JSON.stringify(serialized, null, 2);
+  }
+
+  async function readConfig(): Promise<ConfigState> {
     const fallback = defaultConfig(defaultApiUrl, platform);
     let raw: string;
     try {
       raw = await readFile(configPath, 'utf8');
     } catch (error) {
       if (isRecord(error) && error.code === 'ENOENT') {
-        await atomicWrite(configPath, JSON.stringify(fallback, null, 2));
-        return fallback;
+        await atomicWrite(configPath, serializeConfig(fallback, false));
+        return { config: fallback, retentionDaysExplicit: false };
       }
       throw internalError();
     }
@@ -413,31 +437,38 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       parsed = JSON.parse(raw) as unknown;
     } catch {
       await quarantine(configPath);
-      await atomicWrite(configPath, JSON.stringify(fallback, null, 2));
-      return fallback;
+      await atomicWrite(configPath, serializeConfig(fallback, false));
+      return { config: fallback, retentionDaysExplicit: false };
     }
     try {
-      return validateConfig(parsed, platform);
+      return {
+        config: validateConfig(parsed, platform),
+        retentionDaysExplicit: isRecord(parsed) && Object.prototype.hasOwnProperty.call(parsed, 'retentionDays'),
+      };
     } catch {
       await quarantine(configPath);
-      await atomicWrite(configPath, JSON.stringify(fallback, null, 2));
-      return fallback;
+      await atomicWrite(configPath, serializeConfig(fallback, false));
+      return { config: fallback, retentionDaysExplicit: false };
     }
   }
 
-  async function getConfigInternal(): Promise<VaultConfig> {
+  async function getConfigStateInternal(): Promise<ConfigState> {
     configPromise ??= readConfig().catch((error: unknown) => {
       configPromise = undefined;
       if (error instanceof VaultServiceError) throw error;
       throw internalError();
     });
     const value = await configPromise;
-    return { ...value, roots: value.roots === 'all' ? 'all' : [...value.roots], exclude: [...value.exclude], include: [...value.include], schedule: { ...value.schedule } };
+    return { config: cloneConfig(value.config), retentionDaysExplicit: value.retentionDaysExplicit };
   }
 
-  async function setConfigInternal(value: VaultConfig): Promise<VaultConfig> {
+  async function getConfigInternal(): Promise<VaultConfig> {
+    return (await getConfigStateInternal()).config;
+  }
+
+  async function setConfigInternal(value: VaultConfig, retentionDaysExplicit: boolean): Promise<VaultConfig> {
     const next = validateConfig(value, platform);
-    const serialized = JSON.stringify(next, null, 2);
+    const serialized = serializeConfig(next, retentionDaysExplicit);
     const write = configWrite.catch(() => undefined).then(() => atomicWrite(configPath, serialized));
     configWrite = write;
     try {
@@ -447,8 +478,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       if (error instanceof VaultServiceError) throw error;
       throw internalError();
     }
-    configPromise = Promise.resolve(next);
-    return { ...next, roots: next.roots === 'all' ? 'all' : [...next.roots], exclude: [...next.exclude], include: [...next.include], schedule: { ...next.schedule } };
+    configPromise = Promise.resolve({ config: next, retentionDaysExplicit });
+    return cloneConfig(next);
   }
 
   type SecretName = 'session-token' | `master-key-${string}`;
@@ -627,20 +658,6 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     if (cleanup.some((result) => result.status === 'rejected')) throw internalError();
   }
 
-  async function confirmDeleteOutcome(apiUrl: string, token: string): Promise<'deleted' | 'exists'> {
-    let response: Response;
-    try {
-      response = await request(apiUrl, '/v1/me', 'GET', undefined, token, true);
-    } catch {
-      throw new VaultServiceError('network', '結果を確認できませんでした。再度お試しください。');
-    }
-    const status = response.status;
-    await response.body?.cancel().catch(() => undefined);
-    if ([401, 404, 410].includes(status)) return 'deleted';
-    if (status === 200) return 'exists';
-    throw new VaultServiceError('network', '結果を確認できませんでした。再度お試しください。');
-  }
-
   async function validateRestoreDestination(destDir: string): Promise<string> {
     const resolved = resolve(destDir);
     try {
@@ -691,8 +708,27 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     signal: AbortSignal | undefined,
     report: (event: ProgressEvent, force?: boolean) => void,
     tokenOverride?: string,
-  ): Promise<{ candidates: Array<{ entry: FileEntry; classification: Classification }>; scanned: number; verdicts: Record<Verdict, number>; skipReasons: Map<string, number>; largestReview: Array<{ path: string; size: number }> }> {
+  ): Promise<{
+    candidates: Array<{ entry: FileEntry; classification: Classification }>;
+    scanned: number;
+    verdicts: Record<Verdict, number>;
+    skipReasons: Map<string, number>;
+    largestReview: Array<{ path: string; size: number }>;
+    scope: { scannedRoots: string[]; unreadable: string[] };
+  }> {
     const roots = config.roots === 'all' ? await listScanRoots(platform) : config.roots;
+    const scannedRoots: string[] = [];
+    for (const root of roots) {
+      if (signal?.aborted) throw cancelledError();
+      try {
+        const rootInfo = await lstat(root);
+        if (!rootInfo.isSymbolicLink()) scannedRoots.push(root);
+      } catch {
+        // A missing or inaccessible root is deliberately outside the scan scope.
+      }
+    }
+    if (signal?.aborted) throw cancelledError();
+    const unreadable: string[] = [];
     const apiConfig = await getConfigInternal();
     const token = tokenOverride ?? await tokenValue();
     if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
@@ -748,7 +784,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     };
 
     try {
-      for await (const entry of scan(roots, { platform, signal, onError: () => undefined })) {
+      for await (const entry of scanFiles(roots, { platform, signal, onError: (path) => unreadable.push(path) })) {
         if (signal?.aborted) throw cancelledError();
         scanned += 1;
         batch.push(entry);
@@ -761,10 +797,17 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     }
     if (signal?.aborted) throw cancelledError();
     await classifyBatch();
-    return { candidates, scanned, verdicts, skipReasons, largestReview };
+    return { candidates, scanned, verdicts, skipReasons, largestReview, scope: { scannedRoots, unreadable } };
   }
 
-  function createEngine(token: string, key: Uint8Array, userId: string, config: VaultConfig, signal?: AbortSignal) {
+  function createEngine(
+    token: string,
+    key: Uint8Array,
+    userId: string,
+    config: VaultConfig,
+    retentionDaysExplicit: boolean,
+    signal?: AbortSignal,
+  ) {
     const fetchForOperation = createTimedFetch(baseFetch, signal);
     const api = createApiClient({
       baseUrl: config.apiUrl,
@@ -775,7 +818,14 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       sleep: (milliseconds) => sleep(milliseconds, signal),
     });
     const stateStore = createFileStateStore(join(dataDir, 'state'), userId);
-    return createSyncEngine({ api, crypto: vaultCrypto, key, retentionDays: config.retentionDays, stateStore, fetch: fetchForOperation });
+    return createSyncEngine({
+      api,
+      crypto: vaultCrypto,
+      key,
+      ...(retentionDaysExplicit ? { retentionDays: config.retentionDays } : {}),
+      stateStore,
+      fetch: fetchForOperation,
+    });
   }
 
   async function runExclusive<T>(
@@ -810,14 +860,15 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
   async function makePlan(
     config: VaultConfig,
     credentials: { token: string; key: Uint8Array; userId: string },
+    retentionDaysExplicit: boolean,
     signal: AbortSignal | undefined,
     report: (event: ProgressEvent, force?: boolean) => void,
   ): Promise<PlanReport> {
     const collected = await makeCandidates(config, signal, report, credentials.token);
-    const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, signal);
+    const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, signal);
     let items: SyncPlanItem[];
     try {
-      items = await engine.plan(collected.candidates);
+      items = await engine.plan(collected.candidates, { scope: collected.scope });
     } catch (error) {
       throw apiErrorToService(error);
     }
@@ -872,8 +923,10 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       const allowed = ['apiUrl', 'retentionDays', 'roots', 'exclude', 'include', 'schedule'];
       if (Object.keys(patch).some((key) => !allowed.includes(key))) throw invalidInput();
       const update = configUpdateQueue.catch(() => undefined).then(async () => {
-        const current = await getConfigInternal();
-        return setConfigInternal({ ...current, ...patch } as VaultConfig);
+        const current = await getConfigStateInternal();
+        const retentionDaysExplicit = current.retentionDaysExplicit
+          || Object.prototype.hasOwnProperty.call(patch, 'retentionDays');
+        return setConfigInternal({ ...current.config, ...patch } as VaultConfig, retentionDaysExplicit);
       });
       configUpdateQueue = update.then(() => undefined, () => undefined);
       return update;
@@ -982,31 +1035,21 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
         const account = await readAccount(undefined, token);
         const config = await getConfigInternal();
-        let response: Response | undefined;
+        let response: Response;
         try {
           response = await request(config.apiUrl, '/v1/account', 'DELETE', { password }, token, false);
         } catch (error) {
           if (!(error instanceof VaultServiceError) || error.code !== 'network') throw error;
+          throw new VaultServiceError('network', '退会が完了したか確認できません。もう一度ログインして、もう一度退会をお試しください。');
         }
 
-        let deleted = response?.ok === true;
-        if (response && !response.ok) {
-          if (response.status >= 500) await response.body?.cancel().catch(() => undefined);
-          if (response.status === 401) {
-            throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined), false, true);
-          }
-          if (response.status < 500) {
-            throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined), false, true);
-          }
+        if (response.status === 401) {
+          throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined), false, true);
         }
-        if (!deleted) {
-          const outcome = await confirmDeleteOutcome(config.apiUrl, token);
-          if (outcome === 'exists') {
-            throw new VaultServiceError('network', 'アカウントはまだ削除されていません。再度お試しください。');
-          }
-          deleted = true;
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new VaultServiceError('network', '退会が完了したか確認できません。もう一度ログインして、もう一度退会をお試しください。');
         }
-        if (!deleted) throw new VaultServiceError('network', 'サーバーに接続できませんでした。');
         pendingRecoveryPhrase = undefined;
         await cleanupDeletedAccount(account.userId);
       } finally {
@@ -1017,8 +1060,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     async plan(opts) {
       return runExclusive('plan', opts?.signal, async (report) => {
         const credentials = await requireBackupCredentials(opts?.signal);
-        const config = await getConfigInternal();
-        const plan = await makePlan(config, credentials, opts?.signal, report);
+        const { config, retentionDaysExplicit } = await getConfigStateInternal();
+        const plan = await makePlan(config, credentials, retentionDaysExplicit, opts?.signal, report);
         return plan;
       }, opts?.onProgress);
     },
@@ -1026,16 +1069,16 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       return runExclusive('backup', opts?.signal, async (report) => {
         const startedAt = new Date().toISOString();
         const credentials = await requireBackupCredentials(opts?.signal);
-        const config = await getConfigInternal();
+        const { config, retentionDaysExplicit } = await getConfigStateInternal();
         const collected = await makeCandidates(config, opts?.signal, report, credentials.token);
         if (opts?.signal?.aborted) throw cancelledError();
-        const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, opts?.signal);
+        const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal);
         let coreResult: CoreRunResult;
         report({ phase: 'upload', done: 0, total: 0 }, true);
         try {
           coreResult = await engine.run(collected.candidates, (done, total, path) => {
             report({ phase: 'upload', done, total, path });
-          });
+          }, { scope: collected.scope });
         } catch (error) {
           throw apiErrorToService(error);
         }
@@ -1071,9 +1114,9 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
           throw invalidInput();
         }
         const credentials = await requireBackupCredentials(opts?.signal);
-        const config = await getConfigInternal();
+        const { config, retentionDaysExplicit } = await getConfigStateInternal();
         const destDir = await validateRestoreDestination(req.destDir);
-        const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, opts?.signal);
+        const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal);
         const prefix = req.pathPrefix?.replace(/[\\/]+/gu, '/').replace(/\/+$/u, '');
         const filter = prefix === undefined ? undefined : (filePath: string): boolean => {
           const normalizedPath = filePath.replace(/[\\/]+/gu, '/');

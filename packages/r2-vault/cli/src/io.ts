@@ -54,6 +54,7 @@ export function createNodePrompter(): Prompter {
         const cleanup = (): void => {
           input.off('data', onData);
           input.setRawMode(false);
+          input.pause();
           process.stderr.write('\n');
         };
         const onData = (chunk: Buffer): void => {

@@ -11,6 +11,7 @@ import type {
   LlmClassifyRequest,
   LlmClassifyResponse,
   Manifest,
+  ManifestEntry,
   MasterKey,
   MultipartCompleteRequest,
 } from 'r2-vault-contracts';
@@ -369,6 +370,11 @@ function engine(storage: FakeStorage, crypto = fakeCipher(), extra: Partial<Para
     now: () => new Date('2026-01-01T00:00:00.000Z'),
     ...extra,
   });
+}
+
+async function seedManifest(storage: FakeStorage, crypto: CryptoApi, manifest: Manifest): Promise<void> {
+  storage.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await crypto.encryptJson(new Uint8Array([1]), manifest)));
+  storage.state.manifestVersion = 1;
 }
 
 function tinyMultipartSizing(partSize: number) {
@@ -1314,6 +1320,66 @@ describe('createSyncEngine', () => {
     const deleted = await sync.run([]);
     expect(deleted.manifest.entries[filePath]).toBeUndefined();
     expect(storage.commits.at(-1)?.deleted).toContain(reappeared.manifest.entries[filePath]!.objectKey);
+  });
+
+  it('keeps out-of-scope and unreadable Windows paths while processing missing paths inside scanned roots', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const scannedPath = 'C:\\data\\gone.txt';
+    const unreadablePath = 'C:\\data\\locked\\gone.txt';
+    const outsidePath = 'C:\\data2\\gone.txt';
+    const createdAt = '2025-10-01T00:00:00.000Z';
+    const oldMissingSince = '2025-11-01T00:00:00.000Z';
+    const makeEntry = (filePath: string, objectKey: string, missingSince?: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: createdAt,
+      ...(missingSince === undefined ? {} : { missingSince }),
+    });
+    const outside = makeEntry(outsidePath, 'outside-current', oldMissingSince);
+    outside.versions = [{
+      objectKey: 'outside-old-version',
+      size: 9,
+      mtimeMs: 0,
+      sha256: '1'.repeat(64),
+      uploadedAt: createdAt,
+      supersededAt: oldMissingSince,
+    }];
+    const unreadable = makeEntry(unreadablePath, 'locked-current', oldMissingSince);
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt: createdAt,
+      retentionDays: 0,
+      entries: {
+        [scannedPath]: makeEntry(scannedPath, 'scanned-current'),
+        [unreadablePath]: unreadable,
+        [outsidePath]: outside,
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      retentionDays: 0,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [scannedPath, unreadablePath, outsidePath],
+        updatedAt: '2025-10-01T00:00:00.000Z',
+      }),
+    });
+    const scope = { scannedRoots: ['c:/DATA/'], unreadable: ['C:\\data\\LOCKED\\'] };
+
+    expect(await sync.plan([], { scope })).toEqual([{ path: scannedPath, action: 'mark-missing', size: 10 }]);
+    const result = await sync.run([], undefined, { scope });
+
+    expect(result.manifest.entries[scannedPath]?.missingSince).toBe('2026-01-01T00:00:00.000Z');
+    expect(result.manifest.entries[unreadablePath]?.missingSince).toBe(oldMissingSince);
+    expect(result.manifest.entries[outsidePath]?.missingSince).toBe(oldMissingSince);
+    expect(result.manifest.entries[outsidePath]?.versions).toEqual(outside.versions);
+    expect(storage.commits.at(-1)?.deleted).not.toContain('outside-old-version');
   });
 
   it('keeps successful uploads in the manifest and resumes failed files on the next run', async () => {
