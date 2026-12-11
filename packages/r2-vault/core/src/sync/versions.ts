@@ -1,6 +1,15 @@
 // 世代保持（7日間オプション）の純粋関数群。I/Oなし・副作用なし。
 // 署名は司令塔が固定済み（J4=同期エンジンがこの署名に依存している）。署名を変えず、中身だけ実装すること。
+import { randomBytes } from 'node:crypto';
+import { RETENTION_DAYS_OPTIONS } from 'r2-vault-contracts';
 import type { Manifest, ManifestEntry, ManifestVersion, RetentionDays } from 'r2-vault-contracts';
+
+const VERSION_KEY_BYTES = 32;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_DATE_TIME_MS = 8_640_000_000_000_000;
+const OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}(\.enc)?$/;
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
+const ISO8601_TIMESTAMP_PATTERN = /^(\d{4}|[+-]\d{6})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/;
 
 /** UI/復元向けの1版の表示。current=true が現行版（supersededAt は null）。 */
 export interface VersionListing {
@@ -21,16 +30,129 @@ export interface NewVersionInput {
   uploadedAt: string; // ISO8601
 }
 
+function positiveModulo(value: number, divisor: number): number {
+  return ((value % divisor) + divisor) % divisor;
+}
+
+function isLeapYear(year: number): boolean {
+  return positiveModulo(year, 4) === 0 && (positiveModulo(year, 100) !== 0 || positiveModulo(year, 400) === 0);
+}
+
+function iso8601TimestampMs(value: string): number | null {
+  const match = ISO8601_TIMESTAMP_PATTERN.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  if (match[1].startsWith('-') && year === 0) return null;
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fractionalSecond = match[7];
+  const zone = match[8];
+  const daysInMonth = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth[month - 1]!) return null;
+  if (hour > 23 || minute > 59 || second > 59 || !zone) return null;
+
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, 0);
+  let time = date.getTime();
+  if (!Number.isFinite(time)) return null;
+
+  if (zone !== 'Z') {
+    const offsetHour = Number(zone.slice(1, 3));
+    const offsetMinute = Number(zone.slice(4, 6));
+    if (offsetHour > 23 || offsetMinute > 59) return null;
+    const sign = zone.startsWith('-') ? -1 : 1;
+    time -= sign * (offsetHour * 60 + offsetMinute) * 60 * 1000;
+  }
+  if (fractionalSecond) time += Number(`0.${fractionalSecond}`) * 1000;
+  if (!Number.isFinite(time) || Math.abs(time) > MAX_DATE_TIME_MS) return null;
+  return time;
+}
+
+function requireIso8601TimestampMs(value: string, field: string): number {
+  if (typeof value !== 'string') throw new RangeError(`Invalid ${field}`);
+  const time = iso8601TimestampMs(value);
+  if (time === null) throw new RangeError(`Invalid ${field}`);
+  return time;
+}
+
+function requireDateMs(value: Date, field: string): number {
+  const time = value instanceof Date ? value.getTime() : NaN;
+  if (!Number.isFinite(time)) throw new RangeError(`Invalid ${field}`);
+  return time;
+}
+
+function requireObjectKey(objectKey: unknown, field: string): void {
+  if (typeof objectKey !== 'string' || !OBJECT_KEY_PATTERN.test(objectKey)) {
+    throw new RangeError(`Invalid ${field}`);
+  }
+}
+
+function requireVersionMetadata(version: NewVersionInput, field: string): void {
+  if (typeof version !== 'object' || version === null) throw new RangeError(`Invalid ${field}`);
+  requireObjectKey(version.objectKey, `${field}.objectKey`);
+  if (!Number.isSafeInteger(version.size) || version.size < 0) {
+    throw new RangeError(`Invalid ${field}.size`);
+  }
+  if (typeof version.mtimeMs !== 'number' || !Number.isFinite(version.mtimeMs)) {
+    throw new RangeError(`Invalid ${field}.mtimeMs`);
+  }
+  if (typeof version.sha256 !== 'string' || !SHA256_HEX_PATTERN.test(version.sha256)) {
+    throw new RangeError(`Invalid ${field}.sha256`);
+  }
+  requireIso8601TimestampMs(version.uploadedAt, `${field}.uploadedAt`);
+}
+
+function requireManifestVersion(version: ManifestVersion, field: string): void {
+  requireVersionMetadata(version, field);
+  requireIso8601TimestampMs(version.supersededAt, `${field}.supersededAt`);
+}
+
+function requireManifestEntry(entry: ManifestEntry): void {
+  requireVersionMetadata(entry, 'entry');
+  if (entry.versions !== undefined && !Array.isArray(entry.versions)) {
+    throw new RangeError('Invalid entry.versions');
+  }
+  const objectKeys = new Set<string>([entry.objectKey]);
+  for (const [index, version] of (entry.versions ?? []).entries()) {
+    requireManifestVersion(version, `entry.versions[${index}]`);
+    if (objectKeys.has(version.objectKey)) throw new Error('Duplicate version object key');
+    objectKeys.add(version.objectKey);
+  }
+}
+
+function isUint8Array(value: unknown): value is Uint8Array {
+  return Object.prototype.toString.call(value) === '[object Uint8Array]';
+}
+
 /** 版ごとに一意の不変objectKey。32バイトの乱数を base64url（43文字、パディング無し）にしたもの。objectKey規則 `^[A-Za-z0-9_-]{1,128}(\.enc)?$` に合う。`random` はテスト用の注入。 */
 export function newVersionObjectKey(random?: (bytes: number) => Uint8Array): string {
-  void random;
-  throw new Error('not implemented');
+  const bytes = (random ?? ((byteCount) => randomBytes(byteCount)))(VERSION_KEY_BYTES);
+  if (!isUint8Array(bytes) || bytes.byteLength !== VERSION_KEY_BYTES) {
+    throw new RangeError('Version object key requires 32 random bytes');
+  }
+  const keyBytes = Buffer.from(bytes);
+  if (keyBytes.byteLength !== VERSION_KEY_BYTES) {
+    throw new RangeError('Version object key requires 32 random bytes');
+  }
+  return keyBytes.toString('base64url');
 }
 
 /** 現行版 + versions を新しい順に並べる（現行が先頭）。入力を変更しない。 */
 export function listVersions(entry: ManifestEntry): VersionListing[] {
-  void entry;
-  throw new Error('not implemented');
+  requireManifestEntry(entry);
+  const { objectKey, size, mtimeMs, sha256, uploadedAt, versions = [] } = entry;
+  const history = versions
+    .map((version, index) => ({ version, index, uploadedAtMs: requireIso8601TimestampMs(version.uploadedAt, 'uploadedAt') }))
+    .sort((left, right) => right.uploadedAtMs - left.uploadedAtMs || left.index - right.index)
+    .map(({ version }) => ({ ...version, current: false }));
+  return [
+    { objectKey, size, mtimeMs, sha256, uploadedAt, supersededAt: null, current: true },
+    ...history,
+  ];
 }
 
 /**
@@ -38,14 +160,47 @@ export function listVersions(entry: ManifestEntry): VersionListing[] {
  * `missingSince` は外す。入力を変更しない。replacement.objectKey が既存の現行/過去版のkeyと同じなら例外（不変性の違反）。
  */
 export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionInput, now: Date): ManifestEntry {
-  void entry; void replacement; void now;
-  throw new Error('not implemented');
+  requireManifestEntry(entry);
+  requireVersionMetadata(replacement, 'replacement');
+  const supersededAt = new Date(requireDateMs(now, 'now')).toISOString();
+  const { versions: history = [], missingSince: _missingSince, ...currentEntry } = entry;
+  const { objectKey, size, mtimeMs, sha256, uploadedAt } = replacement;
+  if (objectKey === entry.objectKey || history.some((version) => version.objectKey === objectKey)) {
+    throw new Error('Version object key already in use');
+  }
+
+  const previous: ManifestVersion = {
+    objectKey: entry.objectKey,
+    size: entry.size,
+    mtimeMs: entry.mtimeMs,
+    sha256: entry.sha256,
+    uploadedAt: entry.uploadedAt,
+    supersededAt,
+  };
+  return {
+    ...currentEntry,
+    objectKey,
+    size,
+    mtimeMs,
+    sha256,
+    uploadedAt,
+    versions: [previous, ...history.map((version) => ({ ...version }))],
+  };
 }
 
 /** `asOf` 時点で最新だった版（uploadedAt <= asOf の中で最新）。無ければ null。現行版も候補。 */
 export function selectVersionAsOf(entry: ManifestEntry, asOf: Date): VersionListing | null {
-  void entry; void asOf;
-  throw new Error('not implemented');
+  const cutoff = requireDateMs(asOf, 'asOf');
+  let latestTime = -Infinity;
+  let latest: VersionListing | null = null;
+  for (const version of listVersions(entry)) {
+    const uploadedAt = requireIso8601TimestampMs(version.uploadedAt, 'uploadedAt');
+    if (uploadedAt <= cutoff && uploadedAt > latestTime) {
+      latest = version;
+      latestTime = uploadedAt;
+    }
+  }
+  return latest;
 }
 
 /**
@@ -58,12 +213,33 @@ export function pruneExpiredVersions(
   retentionDays: RetentionDays,
   now: Date,
 ): { entry: ManifestEntry; removed: ManifestVersion[] } {
-  void entry; void retentionDays; void now;
-  throw new Error('not implemented');
+  if (!RETENTION_DAYS_OPTIONS.includes(retentionDays)) {
+    throw new RangeError('Invalid retentionDays');
+  }
+  const nowMs = requireDateMs(now, 'now');
+  requireManifestEntry(entry);
+  const { versions = [], ...current } = entry;
+  const kept: ManifestVersion[] = [];
+  const removed: ManifestVersion[] = [];
+  for (const version of versions) {
+    const expired = retentionDays === 0
+      || nowMs - requireIso8601TimestampMs(version.supersededAt, 'supersededAt') > retentionDays * DAY_MS;
+    (expired ? removed : kept).push({ ...version });
+  }
+  return { entry: kept.length > 0 ? { ...current, versions: kept } : current, removed };
 }
 
 /** マニフェスト全体で、保持中の過去版（現行版を除く）の合計サイズ(バイト)。 */
 export function retainedVersionBytes(manifest: Manifest): number {
-  void manifest;
-  throw new Error('not implemented');
+  let total = 0;
+  for (const entry of Object.values(manifest.entries)) {
+    for (const version of entry.versions ?? []) {
+      if (!Number.isSafeInteger(version.size) || version.size < 0) {
+        throw new RangeError('Invalid retained version size');
+      }
+      total += version.size;
+    }
+  }
+  if (!Number.isSafeInteger(total)) throw new RangeError('Retained version total exceeds safe integer range');
+  return total;
 }
