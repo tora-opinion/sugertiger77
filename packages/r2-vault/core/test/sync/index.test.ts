@@ -11,6 +11,7 @@ import type {
   LlmClassifyRequest,
   LlmClassifyResponse,
   Manifest,
+  ManifestEntry,
   MasterKey,
   MultipartCompleteRequest,
 } from 'r2-vault-contracts';
@@ -369,6 +370,11 @@ function engine(storage: FakeStorage, crypto = fakeCipher(), extra: Partial<Para
     now: () => new Date('2026-01-01T00:00:00.000Z'),
     ...extra,
   });
+}
+
+async function seedManifest(storage: FakeStorage, crypto: CryptoApi, manifest: Manifest): Promise<void> {
+  storage.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await crypto.encryptJson(new Uint8Array([1]), manifest)));
+  storage.state.manifestVersion = 1;
 }
 
 function tinyMultipartSizing(partSize: number) {
@@ -1314,6 +1320,434 @@ describe('createSyncEngine', () => {
     const deleted = await sync.run([]);
     expect(deleted.manifest.entries[filePath]).toBeUndefined();
     expect(storage.commits.at(-1)?.deleted).toContain(reappeared.manifest.entries[filePath]!.objectKey);
+  });
+
+  it('keeps out-of-scope and unreadable Windows paths while processing missing paths inside scanned roots', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const scannedPath = 'C:\\data\\gone.txt';
+    const unreadablePath = 'C:\\data\\locked\\gone.txt';
+    const outsidePath = 'C:\\data2\\gone.txt';
+    const createdAt = '2025-10-01T00:00:00.000Z';
+    const oldMissingSince = '2025-11-01T00:00:00.000Z';
+    const makeEntry = (filePath: string, objectKey: string, missingSince?: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: createdAt,
+      ...(missingSince === undefined ? {} : { missingSince }),
+    });
+    const outside = makeEntry(outsidePath, 'outside-current', oldMissingSince);
+    outside.versions = [{
+      objectKey: 'outside-old-version',
+      size: 9,
+      mtimeMs: 0,
+      sha256: '1'.repeat(64),
+      uploadedAt: createdAt,
+      supersededAt: oldMissingSince,
+    }];
+    const unreadable = makeEntry(unreadablePath, 'locked-current', oldMissingSince);
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt: createdAt,
+      retentionDays: 0,
+      entries: {
+        [scannedPath]: makeEntry(scannedPath, 'scanned-current'),
+        [unreadablePath]: unreadable,
+        [outsidePath]: outside,
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      retentionDays: 0,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [scannedPath, unreadablePath, outsidePath],
+        updatedAt: '2025-10-01T00:00:00.000Z',
+      }),
+    });
+    const scope = { scannedRoots: ['c:/DATA/'], unreadable: ['C:\\data\\LOCKED\\'] };
+
+    expect(await sync.plan([], { scope })).toEqual([{ path: scannedPath, action: 'mark-missing', size: 10 }]);
+    const result = await sync.run([], undefined, { scope });
+
+    expect(result.manifest.entries[scannedPath]?.missingSince).toBe('2026-01-01T00:00:00.000Z');
+    expect(result.manifest.entries[unreadablePath]?.missingSince).toBe(oldMissingSince);
+    expect(result.manifest.entries[outsidePath]?.missingSince).toBe(oldMissingSince);
+    expect(result.manifest.entries[outsidePath]?.versions).toEqual(outside.versions);
+    expect(storage.commits.at(-1)?.deleted).not.toContain('outside-old-version');
+  });
+
+  it.each([
+    {
+      label: 'Windows roots do not claim POSIX manifest paths',
+      scannedRoot: 'C:\\',
+      inScopePath: 'C:\\Users\\aki\\same-format.txt',
+      foreignNewPath: '/Users/aki/photo.jpg',
+      foreignExpiredPath: '/Users/aki/expired.jpg',
+    },
+    {
+      label: 'POSIX roots do not claim Windows manifest paths',
+      scannedRoot: '/',
+      inScopePath: '/Users/aki/same-format.txt',
+      foreignNewPath: 'C:\\Users\\a\\photo.jpg',
+      foreignExpiredPath: 'C:\\Users\\a\\expired.jpg',
+    },
+  ])('protects foreign path formats from $label', async ({ scannedRoot, inScopePath, foreignNewPath, foreignExpiredPath }) => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const oldMissingSince = '2025-11-01T00:00:00.000Z';
+    const makeEntry = (filePath: string, objectKey: string, missingSince?: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: generatedAt,
+      ...(missingSince === undefined ? {} : { missingSince }),
+    });
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [inScopePath]: makeEntry(inScopePath, 'same-format'),
+        [foreignNewPath]: makeEntry(foreignNewPath, 'foreign-new'),
+        [foreignExpiredPath]: makeEntry(foreignExpiredPath, 'foreign-expired', oldMissingSince),
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      retentionDays: 0,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [inScopePath, foreignNewPath, foreignExpiredPath],
+        updatedAt: generatedAt,
+      }),
+    });
+    const scope = { scannedRoots: [scannedRoot], unreadable: [] };
+
+    expect(await sync.plan([], { scope })).toEqual([{ path: inScopePath, action: 'mark-missing', size: 10 }]);
+    const result = await sync.run([], undefined, { scope });
+
+    expect(result.manifest.entries[inScopePath]?.missingSince).toBe('2026-01-01T00:00:00.000Z');
+    expect(result.manifest.entries[foreignNewPath]?.missingSince).toBeUndefined();
+    expect(result.manifest.entries[foreignExpiredPath]?.missingSince).toBe(oldMissingSince);
+    expect(result.manifest.entries[foreignExpiredPath]).toBeDefined();
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).not.toContain('foreign-expired');
+  });
+
+  it('respects UNC server and share boundaries while matching paths in the scanned share', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const oldMissingSince = '2025-11-01T00:00:00.000Z';
+    const insidePath = '\\\\srv\\a\\gone.txt';
+    const neighboringSharePath = '\\\\srv\\ab\\gone.txt';
+    const makeEntry = (filePath: string, objectKey: string, missingSince?: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: generatedAt,
+      ...(missingSince === undefined ? {} : { missingSince }),
+    });
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [insidePath]: makeEntry(insidePath, 'inside-share'),
+        [neighboringSharePath]: makeEntry(neighboringSharePath, 'neighboring-share', oldMissingSince),
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [insidePath, neighboringSharePath],
+        updatedAt: generatedAt,
+      }),
+    });
+
+    expect(await sync.plan([], { scope: { scannedRoots: ['\\\\srv\\a'], unreadable: [] } }))
+      .toEqual([{ path: insidePath, action: 'mark-missing', size: 10 }]);
+    const result = await sync.run([], undefined, { scope: { scannedRoots: ['\\\\srv\\a'], unreadable: [] } });
+    expect(result.manifest.entries[neighboringSharePath]?.missingSince).toBe(oldMissingSince);
+    expect(result.manifest.entries[neighboringSharePath]).toBeDefined();
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).not.toContain('neighboring-share');
+  });
+
+  it('matches unreadable paths without case or Unicode normalization differences and keeps segment boundaries', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const casePath = '/vault/Folder/gone.txt';
+    const unicodePath = '/vault/Caf\u00e9/gone.txt';
+    const boundaryPath = '/vault/data2/gone.txt';
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const missingSince = '2025-11-01T00:00:00.000Z';
+    const makeEntry = (filePath: string, objectKey: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: generatedAt,
+      missingSince,
+    });
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [casePath]: makeEntry(casePath, 'case-current'),
+        [unicodePath]: makeEntry(unicodePath, 'unicode-current'),
+        [boundaryPath]: makeEntry(boundaryPath, 'boundary-current'),
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      retentionDays: 0,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [casePath, unicodePath, boundaryPath],
+        updatedAt: generatedAt,
+      }),
+    });
+
+    const items = await sync.plan([], {
+      scope: {
+        scannedRoots: ['/vault'],
+        unreadable: ['/VAULT/fOLDER', '/vault/cafe\u0301', '/vault/data'],
+      },
+    });
+
+    expect(items).toEqual([{ path: boundaryPath, action: 'delete-expired', size: 10 }]);
+  });
+
+  it('does not treat an NFD Windows directory as scanned when only its NFC form was scanned', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const root = 'C:\\資料\\\u30AC';
+    const nfdPath = 'C:\\資料\\カ\u3099\\old.txt';
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const oldMissingSince = '2025-11-01T00:00:00.000Z';
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [nfdPath]: {
+          path: nfdPath,
+          objectKey: 'nfd-old-file',
+          size: 10,
+          mtimeMs: 1,
+          sha256: '0'.repeat(64),
+          uploadedAt: generatedAt,
+          missingSince: oldMissingSince,
+        },
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      retentionDays: 0,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [nfdPath],
+        updatedAt: generatedAt,
+      }),
+    });
+    const scope = { scannedRoots: [root], unreadable: [] };
+
+    expect(await sync.plan([], { scope })).toEqual([]);
+    const result = await sync.run([], undefined, { scope });
+    expect(result.manifest.entries[nfdPath]).toEqual(manifest.entries[nfdPath]);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).not.toContain('nfd-old-file');
+  });
+
+  it('protects NFC and NFD Windows paths under unreadable roots in either Unicode form', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const nfcPath = 'C:\\資料\\\u30AC\\one.txt';
+    const nfdPath = 'C:\\資料\\カ\u3099\\two.txt';
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const missingSince = '2025-11-01T00:00:00.000Z';
+    const makeEntry = (filePath: string, objectKey: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: generatedAt,
+      missingSince,
+    });
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [nfcPath]: makeEntry(nfcPath, 'nfc-locked'),
+        [nfdPath]: makeEntry(nfdPath, 'nfd-locked'),
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      retentionDays: 0,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [nfcPath, nfdPath],
+        updatedAt: generatedAt,
+      }),
+    });
+
+    expect(await sync.plan([], {
+      scope: {
+        scannedRoots: ['C:\\資料'],
+        unreadable: ['C:\\資料\\カ\u3099', 'C:\\資料\\\u30AC'],
+      },
+    })).toEqual([]);
+  });
+
+  it('does not normalize UNC server or share names when matching scanned roots', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const nfcServerRoot = '\\\\\u30AC\\share';
+    const nfdServerPath = '\\\\カ\u3099\\share\\old-server.txt';
+    const nfcShareRoot = '\\\\nas\\\u30AC';
+    const nfdSharePath = '\\\\nas\\カ\u3099\\old-share.txt';
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const oldMissingSince = '2025-11-01T00:00:00.000Z';
+    const makeEntry = (filePath: string, objectKey: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: generatedAt,
+      missingSince: oldMissingSince,
+    });
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [nfdServerPath]: makeEntry(nfdServerPath, 'nfd-unc-server'),
+        [nfdSharePath]: makeEntry(nfdSharePath, 'nfd-unc-share'),
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      retentionDays: 0,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [nfdServerPath, nfdSharePath],
+        updatedAt: generatedAt,
+      }),
+    });
+
+    const result = await sync.run([], undefined, {
+      scope: { scannedRoots: [nfcServerRoot, nfcShareRoot], unreadable: [] },
+    });
+
+    expect(result.manifest.entries[nfdServerPath]).toEqual(manifest.entries[nfdServerPath]);
+    expect(result.manifest.entries[nfdSharePath]).toEqual(manifest.entries[nfdSharePath]);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).not.toEqual(expect.arrayContaining(['nfd-unc-server', 'nfd-unc-share']));
+  });
+
+  it('normalizes UNC server and share names when protecting unreadable paths', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const nfdServerRoot = '\\\\カ\u3099\\share';
+    const nfcServerPath = '\\\\\u30AC\\share\\server.txt';
+    const nfdShareRoot = '\\\\nas\\カ\u3099';
+    const nfcSharePath = '\\\\nas\\\u30AC\\share.txt';
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const missingSince = '2025-11-01T00:00:00.000Z';
+    const makeEntry = (filePath: string, objectKey: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: generatedAt,
+      missingSince,
+    });
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [nfcServerPath]: makeEntry(nfcServerPath, 'nfc-unc-server-locked'),
+        [nfcSharePath]: makeEntry(nfcSharePath, 'nfc-unc-share-locked'),
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      retentionDays: 0,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [nfcServerPath, nfcSharePath],
+        updatedAt: generatedAt,
+      }),
+    });
+
+    expect(await sync.plan([], {
+      scope: {
+        scannedRoots: [nfdServerRoot, nfdShareRoot],
+        unreadable: ['\\\\\u30AC\\share', '\\\\nas\\\u30AC'],
+      },
+    })).toEqual([]);
+  });
+
+  it('treats double-slash roots as POSIX paths when the manifest path is POSIX', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const root = '//a/b';
+    const filePath = '//a/b/gone.txt';
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [filePath]: {
+          path: filePath,
+          objectKey: 'posix-double-slash',
+          size: 10,
+          mtimeMs: 1,
+          sha256: '0'.repeat(64),
+          uploadedAt: generatedAt,
+        },
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({ version: 1, knownPaths: [filePath], updatedAt: generatedAt }),
+    });
+
+    expect(await sync.plan([], { scope: { scannedRoots: [root], unreadable: [] } }))
+      .toEqual([{ path: filePath, action: 'mark-missing', size: 10 }]);
   });
 
   it('keeps successful uploads in the manifest and resumes failed files on the next run', async () => {

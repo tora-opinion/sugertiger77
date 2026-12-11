@@ -12,11 +12,40 @@ interface ScanRootFileSystem {
   realpath(path: string): Promise<string>;
 }
 
+interface ScanStat {
+  size: number;
+  mtimeMs: number;
+  isSymbolicLink(): boolean;
+  isDirectory(): boolean;
+  isFile(): boolean;
+}
+
+interface ScanFileSystem {
+  access(path: string, mode?: number): Promise<void>;
+  readdir(path: string, options: { withFileTypes: true }): Promise<Array<{ name: string; isSymbolicLink(): boolean }>>;
+  lstat(path: string): Promise<ScanStat>;
+}
+
+type SkipReason = 'symlink' | 'pruned';
+type ScanOptionsWithSkip = ScanOptions & { onSkip?: (path: string, reason: SkipReason) => void };
+
+declare module './index.js' {
+  interface ScanOptions {
+    onSkip?: (path: string, reason: 'symlink' | 'pruned') => void;
+  }
+}
+
 const defaultScanRootFileSystem: ScanRootFileSystem = {
   access: (path, mode) => access(path, mode),
   readdir: (path, options) => readdir(path, options),
   lstat: (path) => lstat(path),
   realpath: (path) => realpath(path),
+};
+
+const defaultScanFileSystem: ScanFileSystem = {
+  access: (path, mode) => access(path, mode),
+  readdir: (path, options) => readdir(path, options),
+  lstat: (path) => lstat(path),
 };
 
 export const PRUNED_DIRECTORY_NAMES = [
@@ -116,27 +145,39 @@ export async function listScanRootsImpl(
   return roots;
 }
 
-export async function* scanImpl(roots: string[], opts: ScanOptions): AsyncIterable<FileEntry> {
+export async function* scanImpl(
+  roots: string[],
+  opts: ScanOptionsWithSkip,
+  fileSystem: ScanFileSystem = defaultScanFileSystem,
+): AsyncIterable<FileEntry> {
   if (opts.signal?.aborted) return;
   for (const root of roots) {
     if (opts.signal?.aborted) return;
-    yield* walk(root, opts);
+    yield* walk(root, opts, fileSystem);
   }
 }
 
-async function* walk(path: string, opts: ScanOptions): AsyncIterable<FileEntry> {
-  if (opts.signal?.aborted || shouldPruneDirectory(path, opts.platform)) return;
-  const statResult = await settleIo(lstat(path), opts.signal);
+async function* walk(path: string, opts: ScanOptionsWithSkip, fileSystem: ScanFileSystem): AsyncIterable<FileEntry> {
+  if (opts.signal?.aborted) return;
+  if (shouldPruneDirectory(path, opts.platform)) {
+    reportSkip(opts.onSkip, path, 'pruned');
+    return;
+  }
+  const statResult = await settleIo(fileSystem.lstat(path), opts.signal);
   if (statResult.status === 'aborted') return;
   if (statResult.status === 'error') {
     if (!opts.signal?.aborted) reportError(opts.onError, path, statResult.error);
     return;
   }
   const info = statResult.value;
-  if (opts.signal?.aborted || info.isSymbolicLink()) return;
+  if (opts.signal?.aborted) return;
+  if (info.isSymbolicLink()) {
+    reportSkip(opts.onSkip, path, 'symlink');
+    return;
+  }
 
   if (info.isDirectory()) {
-    const readResult = await settleIo(readdir(path, { withFileTypes: true }), opts.signal);
+    const readResult = await settleIo(fileSystem.readdir(path, { withFileTypes: true }), opts.signal);
     if (readResult.status === 'aborted') return;
     if (readResult.status === 'error') {
       if (!opts.signal?.aborted) reportError(opts.onError, path, readResult.error);
@@ -145,14 +186,17 @@ async function* walk(path: string, opts: ScanOptions): AsyncIterable<FileEntry> 
     for (const child of readResult.value) {
       if (opts.signal?.aborted) return;
       const childPath = join(path, child.name);
-      if (child.isSymbolicLink() || shouldPruneDirectory(childPath, opts.platform)) continue;
-      yield* walk(childPath, opts);
+      if (child.isSymbolicLink()) {
+        reportSkip(opts.onSkip, childPath, 'symlink');
+        continue;
+      }
+      yield* walk(childPath, opts, fileSystem);
     }
     return;
   }
 
   if (info.isFile()) {
-    const accessResult = await settleIo(access(path, constants.R_OK), opts.signal);
+    const accessResult = await settleIo(fileSystem.access(path, constants.R_OK), opts.signal);
     if (accessResult.status === 'aborted') return;
     if (accessResult.status === 'error') {
       if (!opts.signal?.aborted) reportError(opts.onError, path, accessResult.error);
@@ -160,6 +204,14 @@ async function* walk(path: string, opts: ScanOptions): AsyncIterable<FileEntry> 
     }
     if (opts.signal?.aborted) return;
     yield { path, size: info.size, mtimeMs: info.mtimeMs, isSymlink: false };
+  }
+}
+
+function reportSkip(callback: ScanOptionsWithSkip['onSkip'], path: string, reason: SkipReason): void {
+  try {
+    callback?.(path, reason);
+  } catch {
+    // A skip notification must not change scanner behavior.
   }
 }
 

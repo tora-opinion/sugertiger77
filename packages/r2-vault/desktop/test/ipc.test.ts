@@ -1,0 +1,219 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { VaultServiceError } from 'r2-vault-client';
+import type { VaultConfig, VaultService } from 'r2-vault-client';
+import { IPC_EVENT_CHANNEL, registerIpc } from '../src/main/ipc.js';
+
+const tempDirs: string[] = [];
+
+async function makeHarness(serviceOverrides: Partial<VaultService> = {}) {
+  const base = await mkdtemp(join(tmpdir(), 'r2-vault-ipc-'));
+  tempDirs.push(base);
+  const rendererDir = join(base, 'renderer');
+  const mainFrame = {
+    url: pathToFileURL(join(rendererDir, 'index.html')).toString(),
+    isDestroyed: () => false,
+    detached: false,
+  };
+  const webContents = { mainFrame, send: vi.fn() };
+  const window = { webContents };
+  const defaultConfig = {
+    apiUrl: 'https://example.invalid', retentionDays: 0 as const, roots: 'all' as const,
+    exclude: [], include: [], schedule: { mode: 'off' as const },
+  };
+  const result = {
+    startedAt: '2026-04-12T12:00:00.000Z', finishedAt: '2026-04-12T12:00:05.000Z',
+    uploaded: 2, failed: [], retainedVersionBytes: 0, warnings: [],
+  };
+  const service = {
+    getConfig: vi.fn(async () => defaultConfig),
+    updateConfig: vi.fn(async (patch: Partial<VaultConfig>) => ({ ...defaultConfig, ...patch })),
+    getSession: vi.fn(async () => null),
+    hasKey: vi.fn(async () => false),
+    signUp: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
+    signIn: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
+    signOut: vi.fn(async () => {}),
+    beginKeySetup: vi.fn(async () => ({ recoveryPhrase: '' })),
+    confirmRecoveryPhrase: vi.fn(async () => {}),
+    restoreKeyFromPhrase: vi.fn(async () => {}),
+    getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
+    getBillingUrl: vi.fn(async () => 'https://example.invalid/billing'),
+    deleteAccount: vi.fn(async () => {}),
+    plan: vi.fn(async (options?: Parameters<VaultService['plan']>[0]) => {
+      options?.onProgress?.({ phase: 'scan', done: 1, total: 1 });
+      return { items: [], summary: { scannedFiles: 0, verdicts: { keep: 0, skip: 0, review: 0 }, uploadFiles: 0, uploadBytes: 0, unchangedFiles: 0, markMissingFiles: 0, deleteExpiredFiles: 0 }, topSkipReasons: [], largestReview: [] };
+    }),
+    backup: vi.fn(async (options?: Parameters<VaultService['backup']>[0]) => {
+      options?.onProgress?.({ phase: 'upload', done: 2, total: 2, path: 'C:\\example\\item.dat' });
+      return result;
+    }),
+    restore: vi.fn(async () => ({ restored: 0, errors: [], skipped: [] })),
+    getStatus: vi.fn(async () => ({ running: null })),
+    ...serviceOverrides,
+  } as unknown as VaultService;
+  const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>();
+  const ipcMain = {
+    handle: vi.fn((channel: string, listener: (event: unknown, ...args: unknown[]) => Promise<unknown>) => handlers.set(channel, listener)),
+    removeHandler: vi.fn((channel: string) => handlers.delete(channel)),
+  };
+  const shell = { openExternal: vi.fn(async () => {}) };
+  const app = {
+    getVersion: () => '0.1.0',
+    getLoginItemSettings: () => ({ openAtLogin: false }),
+    setLoginItemSettings: vi.fn(),
+  };
+  const dialog = { showOpenDialog: vi.fn(async (_options: { properties: Array<'openDirectory'> }) => ({ canceled: false, filePaths: [join(base, 'picked')] })) };
+  const registered = registerIpc(service, {
+    ipcMain,
+    getWindow: () => window,
+    rendererDir,
+    dialog,
+    shell,
+    app,
+    platform: 'win32',
+  });
+  const event = { sender: webContents, senderFrame: mainFrame };
+  const invoke = async (method: string, ...args: unknown[]) => {
+    const handler = handlers.get(`r2-vault:invoke:${method}`);
+    if (!handler) throw new Error('Missing handler.');
+    return handler(event, ...args);
+  };
+  return { base, mainFrame, webContents, service, handlers, ipcMain, shell, app, dialog, registered, event, invoke, result };
+}
+
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+});
+
+describe('registerIpc', () => {
+  it('allows the main frame with a hash route and query string without an isMainFrame property', async () => {
+    const harness = await makeHarness();
+    harness.mainFrame.url = `${harness.mainFrame.url}?view=settings#/settings`;
+    const response = await harness.invoke('getConfig');
+    expect(response).toMatchObject({ ok: true, value: { apiUrl: 'https://example.invalid' } });
+    expect(harness.service.getConfig).toHaveBeenCalledTimes(1);
+    harness.registered.dispose();
+  });
+
+  it('rejects foreign senders, subframes, destroyed frames, non-file URLs and files outside the renderer directory', async () => {
+    const harness = await makeHarness();
+    const handler = harness.handlers.get('r2-vault:invoke:getConfig');
+    if (!handler) throw new Error('Missing handler.');
+    const foreignSender = await handler({ sender: {}, senderFrame: harness.mainFrame });
+    expect(foreignSender).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    const childFrame = await handler({ sender: harness.webContents, senderFrame: { ...harness.mainFrame } });
+    expect(childFrame).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    const trustedUrl = harness.mainFrame.url;
+    harness.mainFrame.url = 'file:///outside/index.html';
+    const outside = await handler(harness.event);
+    expect(outside).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    harness.mainFrame.url = 'https://example.invalid/';
+    const webUrl = await handler(harness.event);
+    expect(webUrl).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    harness.mainFrame.url = trustedUrl.replace('/renderer/index.html', '/renderer/../outside/index.html');
+    const traversal = await handler(harness.event);
+    expect(traversal).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    harness.mainFrame.url = trustedUrl;
+    const destroyed = harness.mainFrame.isDestroyed;
+    harness.mainFrame.isDestroyed = () => true;
+    const destroyedFrame = await handler(harness.event);
+    expect(destroyedFrame).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    harness.mainFrame.isDestroyed = destroyed;
+    harness.mainFrame.detached = true;
+    const detachedFrame = await handler(harness.event);
+    expect(detachedFrame).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    expect(harness.service.getConfig).not.toHaveBeenCalled();
+    harness.registered.dispose();
+  });
+
+  it('validates path-bearing arguments before calling the service', async () => {
+    const harness = await makeHarness();
+    const response = await harness.invoke('updateConfig', { roots: ['relative\\folder'] });
+    expect(response).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    expect(harness.service.updateConfig).not.toHaveBeenCalled();
+    const restoreResponse = await harness.invoke('restore', { destDir: '..\\outside' });
+    expect(restoreResponse).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    expect(harness.service.restore).not.toHaveBeenCalled();
+    harness.registered.dispose();
+  });
+
+  it('serializes service errors without a stack and preserves the VaultServiceError code', async () => {
+    const service = { getConfig: vi.fn(async () => { throw new VaultServiceError('network', 'Network unavailable.'); }) } as unknown as Partial<VaultService>;
+    const harness = await makeHarness(service);
+    const response = await harness.invoke('getConfig');
+    expect(response).toEqual({ ok: false, error: { name: 'VaultServiceError', code: 'network', message: 'Network unavailable.' } });
+    expect(JSON.stringify(response)).not.toContain('stack');
+    harness.registered.dispose();
+  });
+
+  it('supports cancel through its AbortController', async () => {
+    let started: (() => void) | undefined;
+    const startedPromise = new Promise<void>((resolve) => { started = resolve; });
+    const service = {
+      backup: vi.fn(async (options: { signal?: AbortSignal }) => new Promise((_resolve, reject) => {
+        started?.();
+        options.signal?.addEventListener('abort', () => reject(new VaultServiceError('cancelled', 'Operation cancelled.')), { once: true });
+      })),
+    } as unknown as Partial<VaultService>;
+    const harness = await makeHarness(service);
+    const backupPromise = harness.invoke('backup');
+    await startedPromise;
+    expect(harness.registered.isBusy()).toBe(true);
+    expect(harness.webContents.send).toHaveBeenCalledWith(IPC_EVENT_CHANNEL, expect.objectContaining({ type: 'status' }));
+    await harness.invoke('cancel');
+    const response = await backupPromise;
+    expect(response).toMatchObject({ ok: false, error: { code: 'cancelled' } });
+    expect(harness.registered.isBusy()).toBe(false);
+    expect(harness.webContents.send).toHaveBeenCalledWith(IPC_EVENT_CHANNEL, expect.objectContaining({ type: 'backup-failed', trigger: 'manual' }));
+    harness.registered.dispose();
+  });
+
+  it('pushes progress and backup completion to the renderer', async () => {
+    const harness = await makeHarness();
+    const response = await harness.invoke('backup');
+    expect(response).toMatchObject({ ok: true, value: { uploaded: 2 } });
+    expect(harness.webContents.send).toHaveBeenCalledWith(IPC_EVENT_CHANNEL, expect.objectContaining({
+      type: 'progress', operation: 'backup', progress: expect.objectContaining({ phase: 'upload', done: 2, total: 2 }),
+    }));
+    expect(harness.webContents.send).toHaveBeenCalledWith(IPC_EVENT_CHANNEL, expect.objectContaining({
+      type: 'backup-finished', trigger: 'manual',
+    }));
+    harness.registered.dispose();
+  });
+
+  it('reserves the heavy-operation slot before persisting a scheduled start', async () => {
+    const harness = await makeHarness();
+    const onStart = vi.fn(async () => {
+      expect(harness.registered.isBusy()).toBe(true);
+    });
+
+    await harness.registered.runScheduledBackup(onStart);
+    expect(onStart).toHaveBeenCalledTimes(1);
+    expect(harness.service.backup).toHaveBeenCalledTimes(1);
+    expect(harness.registered.isBusy()).toBe(false);
+    harness.registered.dispose();
+  });
+
+  it('restricts external URLs to https and passes --hidden to login-at-startup', async () => {
+    const harness = await makeHarness();
+    expect(await harness.invoke('openExternal', 'http://example.invalid')).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    expect(harness.shell.openExternal).not.toHaveBeenCalled();
+    expect(await harness.invoke('openExternal', 'https://example.invalid/path')).toEqual({ ok: true, value: undefined });
+    expect(harness.shell.openExternal).toHaveBeenCalledWith('https://example.invalid/path');
+    await harness.invoke('setLaunchAtLogin', true);
+    expect(harness.app.setLoginItemSettings).toHaveBeenCalledWith({ openAtLogin: true, args: ['--hidden'] });
+    harness.registered.dispose();
+  });
+
+  it('returns the selected absolute directory or null when the picker is canceled', async () => {
+    const harness = await makeHarness();
+    const response = await harness.invoke('pickDirectory');
+    expect(response).toEqual({ ok: true, value: join(harness.base, 'picked') });
+    harness.dialog.showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] });
+    expect(await harness.invoke('pickDirectory')).toEqual({ ok: true, value: null });
+    harness.registered.dispose();
+  });
+});

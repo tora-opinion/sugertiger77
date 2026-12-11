@@ -1,0 +1,119 @@
+name: r2-vault desktop release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - r2vault-v*
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Install core dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: packages/r2-vault/core
+
+      - name: Install client dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: packages/r2-vault/client
+
+      - name: Install desktop dependencies
+        # Keep install scripts enabled: Electron downloads the runtime binary used by electron-builder.
+        run: npm ci --no-audit --no-fund
+        working-directory: packages/r2-vault/desktop
+
+      - name: Check client
+        run: npm run typecheck && npm test
+        working-directory: packages/r2-vault/client
+
+      - name: Check desktop
+        run: npm run typecheck && npm test
+        working-directory: packages/r2-vault/desktop
+
+      - name: Build desktop application
+        run: npm run build
+        working-directory: packages/r2-vault/desktop
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        run: npm run dist:win -- --publish never
+        working-directory: packages/r2-vault/desktop
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGN_PUBLISHER_NAME: ${{ vars.AZURE_SIGN_PUBLISHER_NAME }}
+          AZURE_SIGN_ENDPOINT: ${{ vars.AZURE_SIGN_ENDPOINT }}
+          AZURE_SIGN_ACCOUNT_NAME: ${{ vars.AZURE_SIGN_ACCOUNT_NAME }}
+          AZURE_SIGN_PROFILE_NAME: ${{ vars.AZURE_SIGN_PROFILE_NAME }}
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: npm run dist:mac -- --publish never
+        working-directory: packages/r2-vault/desktop
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+
+      - name: Upload build artifacts and updater metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r2-vault-${{ runner.os }}
+          path: packages/r2-vault/desktop/release/*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/r2vault-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: r2-vault-*
+          merge-multiple: true
+          path: packages/r2-vault/desktop/release
+
+      - name: Create draft release
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mapfile -t assets < <(find packages/r2-vault/desktop/release -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.zip' -o -name '*.blockmap' -o -name 'latest*.yml' \))
+          if (( ${#assets[@]} == 0 )); then
+            echo "No release assets were found." >&2
+            exit 1
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag "${assets[@]}"
