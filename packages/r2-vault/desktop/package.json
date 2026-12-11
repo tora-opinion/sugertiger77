@@ -1,0 +1,22 @@
+{
+  "name": "r2-vault-desktop",
+  "productName": "r2-vault",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "r2-vault desktop app (Electron)",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "r2-vault-client": "file:../client",
+    "r2-vault-contracts": "file:../contracts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
