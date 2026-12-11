@@ -1382,6 +1382,112 @@ describe('createSyncEngine', () => {
     expect(storage.commits.at(-1)?.deleted).not.toContain('outside-old-version');
   });
 
+  it.each([
+    {
+      label: 'Windows roots do not claim POSIX manifest paths',
+      scannedRoot: 'C:\\',
+      inScopePath: 'C:\\Users\\aki\\same-format.txt',
+      foreignNewPath: '/Users/aki/photo.jpg',
+      foreignExpiredPath: '/Users/aki/expired.jpg',
+    },
+    {
+      label: 'POSIX roots do not claim Windows manifest paths',
+      scannedRoot: '/',
+      inScopePath: '/Users/aki/same-format.txt',
+      foreignNewPath: 'C:\\Users\\a\\photo.jpg',
+      foreignExpiredPath: 'C:\\Users\\a\\expired.jpg',
+    },
+  ])('protects foreign path formats from $label', async ({ scannedRoot, inScopePath, foreignNewPath, foreignExpiredPath }) => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const oldMissingSince = '2025-11-01T00:00:00.000Z';
+    const makeEntry = (filePath: string, objectKey: string, missingSince?: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: generatedAt,
+      ...(missingSince === undefined ? {} : { missingSince }),
+    });
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [inScopePath]: makeEntry(inScopePath, 'same-format'),
+        [foreignNewPath]: makeEntry(foreignNewPath, 'foreign-new'),
+        [foreignExpiredPath]: makeEntry(foreignExpiredPath, 'foreign-expired', oldMissingSince),
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      retentionDays: 0,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [inScopePath, foreignNewPath, foreignExpiredPath],
+        updatedAt: generatedAt,
+      }),
+    });
+    const scope = { scannedRoots: [scannedRoot], unreadable: [] };
+
+    expect(await sync.plan([], { scope })).toEqual([{ path: inScopePath, action: 'mark-missing', size: 10 }]);
+    const result = await sync.run([], undefined, { scope });
+
+    expect(result.manifest.entries[inScopePath]?.missingSince).toBe('2026-01-01T00:00:00.000Z');
+    expect(result.manifest.entries[foreignNewPath]?.missingSince).toBeUndefined();
+    expect(result.manifest.entries[foreignExpiredPath]?.missingSince).toBe(oldMissingSince);
+    expect(result.manifest.entries[foreignExpiredPath]).toBeDefined();
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).not.toContain('foreign-expired');
+  });
+
+  it('respects UNC server and share boundaries while matching paths in the scanned share', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const oldMissingSince = '2025-11-01T00:00:00.000Z';
+    const insidePath = '\\\\srv\\a\\gone.txt';
+    const neighboringSharePath = '\\\\srv\\ab\\gone.txt';
+    const makeEntry = (filePath: string, objectKey: string, missingSince?: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: generatedAt,
+      ...(missingSince === undefined ? {} : { missingSince }),
+    });
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [insidePath]: makeEntry(insidePath, 'inside-share'),
+        [neighboringSharePath]: makeEntry(neighboringSharePath, 'neighboring-share', oldMissingSince),
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [insidePath, neighboringSharePath],
+        updatedAt: generatedAt,
+      }),
+    });
+
+    expect(await sync.plan([], { scope: { scannedRoots: ['\\\\srv\\a'], unreadable: [] } }))
+      .toEqual([{ path: insidePath, action: 'mark-missing', size: 10 }]);
+    const result = await sync.run([], undefined, { scope: { scannedRoots: ['\\\\srv\\a'], unreadable: [] } });
+    expect(result.manifest.entries[neighboringSharePath]?.missingSince).toBe(oldMissingSince);
+    expect(result.manifest.entries[neighboringSharePath]).toBeDefined();
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).not.toContain('neighboring-share');
+  });
+
   it('matches unreadable paths without case or Unicode normalization differences and keeps segment boundaries', async () => {
     const crypto = fakeCipher();
     const storage = makeFakeStorage(crypto);
