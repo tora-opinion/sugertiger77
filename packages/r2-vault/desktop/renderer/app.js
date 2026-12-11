@@ -94,7 +94,9 @@
   }
   async function refreshStatus() { state.status = (await guard(() => api.getStatus())).value ?? null; }
   async function refreshCore() {
-    const [session, hasKey, config] = await Promise.all([api.getSession(), api.hasKey(), api.getConfig()]);
+    const [session, config] = await Promise.all([api.getSession(), api.getConfig()]);
+    // 鍵はアカウントごと。未ログインで hasKey() を呼ぶと not_signed_in で失敗するので、セッションがあるときだけ問い合わせる
+    const hasKey = session ? await api.hasKey() : false;
     state.session = session;
     state.hasKey = hasKey;
     state.config = config;
