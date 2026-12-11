@@ -304,7 +304,7 @@
         <div class="field"><label for="dest">復元先フォルダー</label>
           <div class="row"><input id="dest" type="text" placeholder="例: D:\\restore" autocomplete="off"><button class="btn" type="button" data-action="pick-dest">選ぶ…</button></div>
           <span class="help">空のフォルダーを推奨します。</span></div>
-        ${ret ? `<div class="field"><label for="asof">どの時点に戻しますか</label><select id="asof"><option value="">最新の状態</option><option value="1">1日前</option><option value="3">3日前</option><option value="7">7日前</option></select><span class="help">旧版を残す設定（7日間）が有効なので、過去の状態にも戻せます。</span></div>` : ''}
+        <div class="field"><label for="asof">どの時点に戻しますか</label><select id="asof"><option value="">最新の状態</option><option value="1">1日前</option><option value="3">3日前</option><option value="7">7日前</option></select><span class="help">${ret ? '旧版を残す設定（7日間）が有効なので、過去の状態にも戻せます。' : '旧版は、7日間保持が有効なアカウントでのみ残っています（別のパソコンで設定した場合も含みます）。残っていなければ復元されません。'}</span></div>
         <div class="field"><label for="prefix">一部だけ復元（任意）</label><input id="prefix" type="text" placeholder="例: C:/Users/~/Documents" autocomplete="off"><span class="help">このパスで始まるファイルだけを復元します。空なら全部。</span></div>
         <div id="progressHost"></div>
         <div class="row"><button class="btn primary" type="submit" ${state.busy || (state.status && state.status.running) ? 'disabled' : ''}>復元する</button>${state.status && state.status.running ? '<button class="btn" type="button" data-action="cancel">中断する</button>' : ''}</div>
@@ -343,7 +343,7 @@
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>バックアップの範囲</h2></div><div class="form">
         <label class="check"><input type="radio" name="rootmode" value="all" ${roots ? '' : 'checked'}><span><span class="t">すべてのドライブ（おすすめ）</span><br><span class="d">不要なもの（再入手できるもの）は自動で外します</span></span></label>
         <label class="check"><input type="radio" name="rootmode" value="custom" ${roots ? 'checked' : ''}><span><span class="t">選んだフォルダーだけ</span></span></label>
-        <div class="roots" id="rootList">${(roots ?? []).map((p, i) => `<div class="r"><span class="path">${esc(p)}</span><button class="inline-link" type="button" data-action="root-del" data-i="${i}">削除</button></div>`).join('')}</div>
+        <div class="roots" id="rootList">${roots && !roots.length ? '<p class="help" style="margin:6px 0">フォルダーが選ばれていません。このままではバックアップされません。フォルダーを追加するか、「すべてのドライブ」に切り替えてください。</p>' : ''}${(roots ?? []).map((p, i) => `<div class="r"><span class="path">${esc(p)}</span><button class="inline-link" type="button" data-action="root-del" data-i="${i}">削除</button></div>`).join('')}</div>
         <div class="row" ${roots ? '' : 'hidden'} id="rootAdd"><button class="btn" type="button" data-action="root-add">フォルダーを追加…</button></div>
       </div></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>除外・必ず保存のルール</h2></div><form class="form" id="rulesForm">
@@ -437,7 +437,8 @@
     else if (act === 'root-del') {
       const cur = state.config.roots === 'all' ? [] : state.config.roots;
       const next = cur.filter((_, i) => i !== Number(t.dataset.i));
-      await saveConfig({ roots: next.length ? next : 'all' });
+      // 最後の1つを外しても「すべてのドライブ」へ勝手に広げない（対象が広がるのは意図しないアップロードになる）
+      await saveConfig({ roots: next });
     }
     else if (act === 'billing-checkout' || act === 'billing-portal') {
       const r = await guard(() => api.getBillingUrl(act === 'billing-checkout' ? 'checkout' : 'portal', t.dataset.plan));
