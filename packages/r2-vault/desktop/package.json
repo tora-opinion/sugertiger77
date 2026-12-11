@@ -8,14 +8,19 @@
   "main": "dist/main.cjs",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "dist": "node build/run-electron-builder.mjs",
+    "dist:win": "node build/run-electron-builder.mjs --win",
+    "dist:mac": "node build/run-electron-builder.mjs --mac"
   },
   "dependencies": {
+    "electron-updater": "6.8.11",
     "r2-vault-client": "file:../client",
     "r2-vault-contracts": "file:../contracts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "electron-builder": "26.18.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }
