@@ -16,14 +16,14 @@ Node.js 22 以降が必要です。PowerShell ではリポジトリのルート�
 cd packages/r2-vault/core
 npm ci
 cd ../client
-npm install --ignore-scripts --no-package-lock
+npm ci --ignore-scripts
 cd ../desktop
-npm install --no-package-lock
+npm ci
 npm run build
 npm run dist:win
 ```
 
-macOS では同じ依存関係を準備してから `npm run dist:mac` を実行します。`npm run dist` は現在のOS向けに作ります。`npm install` はデスクトップの lockfile を生成しない設定です。依存の lockfile はパッケージ統合後にリポジトリ管理者が再生成します。
+macOS では同じ依存関係を準備してから `npm run dist:mac` を実行します。`npm run dist` は現在のOS向けに作ります。各 `npm ci` はそのパッケージの lockfile に固定された依存を使います。`client` と `desktop` は `contracts` と `core` をローカル `file:` 依存として lockfile から導入します。`contracts` 自体には lockfile や外部依存がないため、単独の `npm ci` は実行しません。`desktop` の `npm ci` は Electron の install script を実行して、electron-builder が使う実行バイナリを取得します。
 
 署名用の変数が設定されていなければ、Windows は署名なしでビルドします。macOS も署名・公証を省略して成果物を作れますが、Gatekeeper の警告が出る場合があります。配布前に実機で起動確認してください。
 
@@ -53,7 +53,7 @@ Apple Developer Program に参加し、Certificates, Identifiers & Profiles か�
 
 Workflow は値をソースに書かず、GitHub Actions の `secrets.*` と `vars.*` から受け取ります。Windows 署名・Azure 署名・macOS 署名は、それぞれ必要な方式だけ登録してください。
 
-ビルドと公開は別ジョブです。Windows / macOS のビルドジョブだけが署名用 Secrets を受け取り、`--publish never` でインストーラー、`latest*.yml`、ブロックマップを Actions artifact に保存します。公開ジョブはタグ push のときだけ動き、artifact をダウンロードして draft release を作ります。公開ジョブはリポジトリを checkout せず、npm スクリプトも実行しません。トップレベルとビルドジョブの権限は `contents: read`、公開ジョブだけ `contents: write` です。
+ビルドと公開は別ジョブです。Windows / macOS のビルドジョブだけが署名用 Secrets を受け取り、`--publish never` でインストーラー、`latest*.yml`、ブロックマップを Actions artifact に保存します。core / client / desktop は lockfile に対して `npm ci` で依存を導入します。client と desktop の local `file:` dependencies を通じて contracts も導入されます。公開ジョブはタグ push のときだけ動き、artifact をダウンロードして通常ファイルのうち `.exe`、`.dmg`、`.zip`、`.blockmap`、`latest*.yml` だけを draft release に添付します。対象ファイルがなければ失敗します。公開ジョブはリポジトリを checkout せず、npm スクリプトも実行しません。トップレベルとビルドジョブの権限は `contents: read`、公開ジョブだけ `contents: write` です。
 
 | 用途 | GitHub 登録名 |
 | --- | --- |

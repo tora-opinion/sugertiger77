@@ -145,6 +145,7 @@ describe('desktop packaging configuration', () => {
     };
     visit(workflow);
     expect(workflowSource).toContain('npm ci --ignore-scripts');
+    expect(workflowSource).not.toMatch(/\bnpm\s+install\b/);
     expect(workflowSource).toContain('--publish');
 
     const jobs = record(workflow.jobs);
@@ -156,6 +157,11 @@ describe('desktop packaging configuration', () => {
     const matrix = record(strategy.matrix);
     expect(matrix.os).toEqual(['windows-latest', 'macos-latest']);
     const steps = build.steps as Array<Record<string, unknown>>;
+    const dependencyInstallSteps = steps.filter((step) => typeof step.run === 'string' && /^npm\s+ci\b/.test(step.run));
+    expect(dependencyInstallSteps.map((step) => step.name)).toEqual([
+      'Install core dependencies', 'Install client dependencies', 'Install desktop dependencies',
+    ]);
+    expect(dependencyInstallSteps.every((step) => !/\bnpm\s+install\b/.test(step.run as string))).toBe(true);
     const checkout = steps.find((step) => typeof step.uses === 'string' && step.uses.startsWith('actions/checkout@'));
     expect(record(checkout?.with)['persist-credentials']).toBe(false);
     const packageSteps = steps.filter((step) => typeof step.run === 'string' && step.run.includes('dist:'));
@@ -181,7 +187,14 @@ describe('desktop packaging configuration', () => {
     expect(record(download?.with).pattern).toBe('r2-vault-*');
     const createRelease = releaseSteps.find((step) => typeof step.run === 'string');
     expect(createRelease).toBeDefined();
-    expect(createRelease?.run).toContain('gh release create "$TAG" --draft --verify-tag');
+    expect(createRelease?.run).toContain('gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag');
+    expect(createRelease?.run).toContain('find packages/r2-vault/desktop/release -type f');
+    expect(createRelease?.run).toContain("-name '*.exe'");
+    expect(createRelease?.run).toContain("-name '*.dmg'");
+    expect(createRelease?.run).toContain("-name '*.zip'");
+    expect(createRelease?.run).toContain("-name '*.blockmap'");
+    expect(createRelease?.run).toContain("-name 'latest*.yml'");
+    expect(createRelease?.run).toContain('${#assets[@]} == 0');
     expect(record(createRelease?.env).TAG).toBe('${{ github.ref_name }}');
     expect(record(createRelease?.env).GH_TOKEN).toBe('${{ secrets.GITHUB_TOKEN }}');
     expect(releaseSteps.some((step) => typeof step.uses === 'string' && step.uses.startsWith('actions/checkout@'))).toBe(false);
