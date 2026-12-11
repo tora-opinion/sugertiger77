@@ -122,11 +122,33 @@ export interface ManifestEntry {
   uploadedAt: string; // ISO8601
   /** ローカルから消えたファイルの猶予期間マーカー。猶予(N日)を過ぎたらR2から削除 */
   missingSince?: string; // ISO8601
+  /**
+   * 過去版（世代保持が有効なときだけ）。新しい順。各版は**不変**のobjectKey（版ごとにランダム生成）で保存され、
+   * 上書きされない。`supersededAt` から `retentionDays` 日を過ぎた版は、マニフェスト確定後にR2から削除する。
+   */
+  versions?: ManifestVersion[];
+}
+
+/** 保持できる世代期間（日）。0 = 最新版のみ（同期型・既定）。7 = 変更/削除したファイルの旧版を7日間保持（オプション） */
+export const RETENTION_DAYS_OPTIONS = [0, 7] as const;
+export type RetentionDays = (typeof RETENTION_DAYS_OPTIONS)[number];
+
+export interface ManifestVersion {
+  objectKey: string;
+  size: number;
+  mtimeMs: number;
+  /** 平文のsha256(hex)。復元時の照合用 */
+  sha256: string;
+  uploadedAt: string; //   ISO8601
+  /** この版が最新でなくなった（更新された/削除が確定した）時刻。保持期限の起点 */
+  supersededAt: string; // ISO8601
 }
 
 export interface Manifest {
   version: 1;
   generatedAt: string; // ISO8601
+  /** 世代保持の設定。端末間で共有するためマニフェストに持つ。省略 = 0（最新版のみ） */
+  retentionDays?: RetentionDays;
   entries: Record<string, ManifestEntry>; // key = path
 }
 
