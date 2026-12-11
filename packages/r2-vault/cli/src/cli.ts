@@ -70,14 +70,12 @@ export async function runCli(argv: string[], dependencies: CliDependencies): Pro
 
 async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<number> {
   const { command, positionals, options } = parsed;
-  if (!command) throw new CliArgumentError();
-  if (!['signup', 'login', 'logout', 'whoami', 'plan', 'backup', 'restore', 'status', 'config', 'billing', 'account'].includes(command)) {
-    throw new CliArgumentError();
-  }
+  validateCommandArguments(parsed, deps.now?.() ?? new Date());
+  const requestedApiUrl = options.apiUrl ?? deps.apiUrlOverride;
+  const apiUrlOverride = requestedApiUrl === undefined ? undefined : normalizeApiUrl(requestedApiUrl);
   const service = deps.service;
   if (!service) throw new Error('サービスを初期化できませんでした。');
-  const apiUrlOverride = options.apiUrl ?? deps.apiUrlOverride;
-  if (apiUrlOverride !== undefined) await applyApiUrlOverride(service, normalizeApiUrl(apiUrlOverride), deps.output.stderr);
+  if (apiUrlOverride !== undefined) await applyApiUrlOverride(service, apiUrlOverride, deps.output.stderr);
 
   switch (command) {
     case 'signup':
@@ -99,7 +97,7 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
     }
     case 'plan': {
       requireCount(positionals, 0);
-      const report = await service.plan();
+      const report = await service.plan({ signal: deps.abortSignal });
       writeData(deps.output, options.json, report, formatPlan(report));
       return 0;
     }
@@ -144,6 +142,103 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
     default:
       throw new CliArgumentError();
   }
+}
+
+function validateCommandArguments(parsed: ParsedCliArgs, now: Date): void {
+  const { command, positionals, options } = parsed;
+  if (!command || !['signup', 'login', 'logout', 'whoami', 'plan', 'backup', 'restore', 'status', 'config', 'billing', 'account'].includes(command)) {
+    throw new CliArgumentError();
+  }
+
+  switch (command) {
+    case 'signup':
+    case 'login':
+    case 'logout':
+    case 'whoami':
+    case 'plan':
+    case 'backup':
+    case 'status':
+      requireCount(positionals, 0);
+      return;
+    case 'restore':
+      requireCount(positionals, 1);
+      if (!positionals[0]) throw new CliArgumentError('復元先ディレクトリを指定してください。');
+      if (options.asOf !== undefined) parseAsOf(options.asOf, now);
+      if (options.prefix !== undefined && !options.prefix) throw new CliArgumentError('--prefix にパスを指定してください。');
+      return;
+    case 'config':
+      validateConfigArguments(positionals, options);
+      return;
+    case 'billing':
+      validateBillingArguments(positionals);
+      return;
+    case 'account':
+      if (positionals.length !== 1 || positionals[0] !== 'delete') throw new CliArgumentError();
+      return;
+  }
+}
+
+function validateConfigArguments(args: string[], options: ParsedCliArgs['options']): void {
+  if (args.length < 1 || args.length > 4) throw new CliArgumentError();
+  const action = args[0];
+  if (action === 'get') {
+    if (args.length > 2 || options.remove) throw new CliArgumentError();
+    if (args[1] !== undefined) validateConfigKey(args[1]);
+    return;
+  }
+  if (action !== 'set' || args.length < 2) throw new CliArgumentError();
+
+  const key = args[1]!;
+  if (key === 'retention') {
+    if (args.length !== 3 || options.remove || (args[2] !== '0' && args[2] !== '7')) {
+      throw new CliArgumentError('retention は 0 または 7 を指定してください。');
+    }
+    return;
+  }
+  if (key === 'roots') {
+    if (args.length !== 3 || options.remove) throw new CliArgumentError('roots は all またはカンマ区切りの絶対パスを指定してください。');
+    const roots = args[2] === 'all' ? 'all' : args[2]!.split(',').map((part) => part.trim());
+    if (roots !== 'all' && roots.some((part) => part.length === 0 || !isAbsolute(part))) {
+      throw new CliArgumentError('roots は all またはカンマ区切りの絶対パスを指定してください。');
+    }
+    return;
+  }
+  if (key === 'api-url') {
+    if (args.length !== 3 || options.remove) throw new CliArgumentError('api-url の値を指定してください。');
+    normalizeApiUrl(args[2]!);
+    return;
+  }
+  if (key === 'include' || key === 'exclude') {
+    if (args.length === 3 && args[2] === 'list' && !options.remove) return;
+    let glob: string | undefined;
+    if (args.length === 4 && (args[2] === 'add' || args[2] === 'delete') && !options.remove) {
+      glob = args[3];
+    } else if (args.length === 3 && args[2] !== 'add' && args[2] !== 'delete') {
+      glob = args[2];
+    }
+    if (!glob || glob.length === 0 || (options.remove && args.length !== 3)) {
+      throw new CliArgumentError(`${key} は glob の追加または削除を指定してください。`);
+    }
+    return;
+  }
+  throw new CliArgumentError('設定キーは retention、roots、exclude、include、api-url です。');
+}
+
+function validateConfigKey(key: string): void {
+  if (!['retention', 'roots', 'exclude', 'include', 'api-url'].includes(key)) {
+    throw new CliArgumentError('設定キーは retention、roots、exclude、include、api-url です。');
+  }
+}
+
+function validateBillingArguments(args: string[]): void {
+  if (args[0] === 'checkout' && args.length === 2) {
+    if (args[1] !== 'basic' && args[1] !== 'plus' && args[1] !== 'pro') {
+      throw new CliArgumentError('プランは basic、plus、pro のいずれかです。');
+    }
+    return;
+  }
+  if (args[0] === 'portal' && args.length === 1) return;
+  throw new CliArgumentError();
 }
 
 async function applyApiUrlOverride(

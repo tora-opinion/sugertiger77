@@ -10,10 +10,17 @@ import { createVaultService, type VaultServiceDeps } from '../src/service.js';
 import { VaultServiceError, type VaultConfig } from '../src/types.js';
 
 const renameFailure = vi.hoisted(() => ({ target: '' }));
+const fsTestControls = vi.hoisted(() => ({ lstatDirectories: new Set<string>() }));
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
+    async lstat(...args: Parameters<typeof actual.lstat>) {
+      if (fsTestControls.lstatDirectories.has(String(args[0]))) {
+        return { isSymbolicLink: () => false } as Awaited<ReturnType<typeof actual.lstat>>;
+      }
+      return actual.lstat(...args);
+    },
     async rename(oldPath: Parameters<typeof actual.rename>[0], newPath: Parameters<typeof actual.rename>[1]) {
       if (renameFailure.target !== '' && String(newPath) === renameFailure.target) {
         renameFailure.target = '';
@@ -40,6 +47,7 @@ async function tempDirectory(): Promise<string> {
 
 afterEach(async () => {
   renameFailure.target = '';
+  fsTestControls.lstatDirectories.clear();
   await Promise.all(tempDirs.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
@@ -108,6 +116,7 @@ interface FakeServer {
   llmRequests: unknown[];
   multipartPaths: string[];
   manifestVersion: number;
+  seedManifest(contents: Uint8Array): void;
   blockStarted: Promise<void>;
   accountDeleteStarted: Promise<void>;
   releaseAccountDelete(): void;
@@ -371,6 +380,10 @@ function createFakeServer(): FakeServer {
     llmRequests,
     multipartPaths,
     get manifestVersion() { return manifestVersion; },
+    seedManifest(contents) {
+      objects.set('manifest.enc', Buffer.from(contents));
+      manifestVersion += 1;
+    },
     blockStarted,
     accountDeleteStarted,
     releaseAccountDelete() { releaseDelete?.(); },
@@ -393,7 +406,10 @@ interface Fixture {
   service: ReturnType<typeof createVaultService>;
 }
 
-async function fixture(scanOverride?: VaultServiceDeps['scan']): Promise<Fixture> {
+async function fixture(
+  scanOverride?: VaultServiceDeps['scan'],
+  platform: 'win32' | 'darwin' = process.platform as 'win32' | 'darwin',
+): Promise<Fixture> {
   const root = await tempDirectory();
   const scanRoot = join(root, 'scan');
   const dataDir = join(root, 'data');
@@ -405,7 +421,7 @@ async function fixture(scanOverride?: VaultServiceDeps['scan']): Promise<Fixture
     secrets,
     defaultApiUrl: 'https://api.test',
     homeDir: root,
-    platform: process.platform as 'win32' | 'darwin',
+    platform,
     fetch: server.fetch,
     ...(scanOverride === undefined ? {} : { scan: scanOverride }),
   };
@@ -455,6 +471,40 @@ async function listFiles(directory: string): Promise<string[]> {
 }
 
 describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
+  it('normalizes slash-form UNC roots on Windows before syncing missing manifest entries', async () => {
+    const uncRoot = '//nas/share/Docs';
+    const emptyScan: VaultServiceDeps['scan'] = () => (async function* () {})();
+    const f = await fixture(emptyScan, 'win32');
+    fsTestControls.lstatDirectories.add(uncRoot);
+    await authenticate(f);
+    await f.service.updateConfig({ roots: [uncRoot] });
+    const filePath = '\\\\nas\\share\\Docs\\old.txt';
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [filePath]: {
+          path: filePath,
+          objectKey: 'unc-old-file',
+          size: 10,
+          mtimeMs: 1,
+          sha256: '0'.repeat(64),
+          uploadedAt: generatedAt,
+          missingSince: new Date(Date.now() - 86_400_000).toISOString(),
+        },
+      },
+    };
+    f.server.seedManifest(await vaultCrypto.encryptJson(await masterKey(f), manifest));
+    expect(f.server.manifestVersion).toBe(1);
+    expect(await currentManifest(f)).toEqual(manifest);
+
+    const report = await f.service.plan();
+
+    expect(report.items).toContainEqual({ path: filePath, action: 'mark-missing', size: 10 });
+  });
+
   it('validates config, retains omitted fields, and keeps the previous file after an atomic replacement failure', async () => {
     const f = await fixture();
     const initial = await f.service.getConfig();

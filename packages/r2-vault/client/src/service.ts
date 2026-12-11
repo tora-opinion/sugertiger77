@@ -722,7 +722,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       if (signal?.aborted) throw cancelledError();
       try {
         const rootInfo = await lstat(root);
-        if (!rootInfo.isSymbolicLink()) scannedRoots.push(root);
+        if (!rootInfo.isSymbolicLink()) scannedRoots.push(platform === 'win32' ? win32.normalize(root) : root);
       } catch {
         // A missing or inaccessible root is deliberately outside the scan scope.
       }
