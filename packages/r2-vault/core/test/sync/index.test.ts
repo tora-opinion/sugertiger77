@@ -1985,7 +1985,7 @@ describe('createSyncEngine', () => {
     expect(await readFile(outputPath, 'utf8')).toBe('local edits');
   });
 
-  it.each(['concurrent writer', 'unsupported hard link'] as const)('preserves the destination on publication failure: %s', async (mode) => {
+  it.each(['concurrent writer', 'unsupported hard link'] as const)('publishes safely when hard links fail: %s', async (mode) => {
     const dir = await makeTempDir();
     const source = path.join(dir, 'publish.txt');
     const dest = path.join(dir, 'publish-output');
@@ -2009,8 +2009,10 @@ describe('createSyncEngine', () => {
         expect(await readFile(outputPath, 'utf8')).toBe('concurrent contents');
         expect(await readdir(path.dirname(outputPath))).toEqual([path.basename(outputPath)]);
       } else {
-        expect(result).toEqual({ restored: 0, errors: [{ path: source, error: 'Hard links are unsupported' }] });
-        expect(await readdir(path.dirname(outputPath))).toEqual([]);
+        // exFAT/FAT32-style filesystems: fall back to an exclusive copy of the verified temp file.
+        expect(result).toEqual({ restored: 1 });
+        expect(await readFile(outputPath, 'utf8')).toBe('verified vault contents');
+        expect(await readdir(path.dirname(outputPath))).toEqual([path.basename(outputPath)]);
       }
     } finally {
       beforeRestoreLink.delete(outputPath);

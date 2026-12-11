@@ -1,7 +1,7 @@
 // 担当C: 同期エンジン + APIクライアント。このファイルとサブディレクトリ sync/ 配下だけ編集してよい。
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { link, mkdir, rm, lstat, open, realpath } from 'node:fs/promises';
+import { constants as fsConstants, createReadStream, createWriteStream } from 'node:fs';
+import { copyFile, link, mkdir, rm, lstat, open, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -141,6 +141,9 @@ function assertApiResponse<T>(value: unknown, label: string): T {
   if (!isRecord(value)) throw new VaultApiError('internal', `Malformed ${label} response`);
   return value as T;
 }
+
+/** errno codes meaning the destination filesystem cannot create hard links. */
+const HARD_LINK_UNSUPPORTED = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EMLINK', 'EXDEV']);
 
 function validObjectKey(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}(?:\.enc)?$/.test(value);
@@ -1670,7 +1673,19 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           // Directory-handle-relative operations are needed to fully close the remaining TOCTOU window.
           await validateParent();
           try {
-            await link(temporaryPath, outputPath);
+            try {
+              await link(temporaryPath, outputPath);
+            } catch (linkError) {
+              // exFAT/FAT32 and some network shares have no hard links: fall back to an
+              // exclusive copy of the already-verified temporary file (never overwrites).
+              if (!HARD_LINK_UNSUPPORTED.has((linkError as NodeJS.ErrnoException).code ?? '')) throw linkError;
+              try {
+                await copyFile(temporaryPath, outputPath, fsConstants.COPYFILE_EXCL);
+              } catch (copyError) {
+                if ((copyError as NodeJS.ErrnoException).code !== 'EEXIST') await rm(outputPath, { force: true }).catch(() => undefined);
+                throw copyError;
+              }
+            }
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
             skipped.push({ path: entry.path, reason: 'conflict' });
