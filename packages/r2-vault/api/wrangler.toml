@@ -5,11 +5,11 @@ compatibility_date = "2026-12-01"
 [triggers]
 crons = ["17 * * * *"]
 
-# 本番のIDはデプロイ時にユーザーが設定する。ここはローカル開発用のプレースホルダ。
+# D1 の database_id は Cloudflare 上の r2-vault（2026-12-12 作成）。
 [[d1_databases]]
 binding = "DB"
 database_name = "r2-vault"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "260c1ab0-a84c-4ed8-bbf4-4e0f7483b41a"
 migrations_dir = "migrations"
 
 [[r2_buckets]]
@@ -20,7 +20,7 @@ bucket_name = "r2-vault-data"
 #   JWT_SECRET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY,
 #   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, OPENAI_API_KEY
 [vars]
-R2_ACCOUNT_ID = ""
+R2_ACCOUNT_ID = "512ccceb61c39a4a475bc22f6c0c3792"
 R2_BUCKET_NAME = "r2-vault-data"
 APP_URL = "http://localhost:8787"
 LLM_MODEL = "gpt-6-luna"
