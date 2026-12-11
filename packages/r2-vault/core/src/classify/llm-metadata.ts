@@ -1,4 +1,5 @@
 import type { LlmClassifyItem, LlmClassifyRequest } from 'r2-vault-contracts';
+import { isWindowsPath } from './paths.js';
 
 export const MAX_LLM_PARENT_DIR_LENGTH = 1024;
 
@@ -17,12 +18,14 @@ export function projectLlmClassifyRequest(
   items: readonly LlmClassifyItem[],
   homeDir: string,
 ): LlmClassifyRequest {
+  return { items: items.map((item) => projectLlmClassifyItem(item, homeDir)) };
+}
+
+export function projectLlmClassifyItem(item: LlmClassifyItem, homeDir: string): LlmClassifyItem {
   return {
-    items: items.map((item) => ({
-      ext: sanitizeLlmExtension(item.ext),
-      size: item.size,
-      parentDir: sanitizeLlmParentDir(item.parentDir, homeDir),
-    })),
+    ext: sanitizeLlmExtension(item.ext),
+    size: item.size,
+    parentDir: sanitizeLlmParentDir(item.parentDir, homeDir),
   };
 }
 
@@ -34,30 +37,36 @@ export function sanitizeLlmExtension(value: string): string {
 export function sanitizeLlmParentDir(value: string, homeDir: string): string {
   const folder = parseFolderPath(value);
   const home = parseFolderPath(homeDir);
-  const homeUserName = home.segments.at(-1)?.toLowerCase();
+  const homeUserName = home.segments.at(-1)?.replaceAll('\\', '_').toLowerCase();
   let sanitized: string;
 
   if (isWithinHome(folder, home)) {
     const suffix = redactUserSegments(folder.segments.slice(home.segments.length), homeUserName);
     sanitized = suffix.length === 0 ? '~' : `~/${suffix.join('/')}`;
   } else {
-    const segments = [...folder.segments];
+    const segments = redactUserSegments(folder.segments, homeUserName);
     if (folder.uncUserShare && segments.length > 0) segments[0] = '~';
-    sanitized = redactUserSegments(segments, homeUserName).join('/') || '.';
+    sanitized = segments.join('/') || '.';
   }
 
-  return truncateLeadingPath(sanitized, MAX_LLM_PARENT_DIR_LENGTH);
+  let truncated = truncateLeadingPath(sanitized, MAX_LLM_PARENT_DIR_LENGTH);
+  if (needsRelativePrefix(truncated)) {
+    truncated = truncateLeadingPath(truncated, MAX_LLM_PARENT_DIR_LENGTH - 2);
+    if (needsRelativePrefix(truncated)) return './' + truncated;
+  }
+  return truncated;
+}
+
+function needsRelativePrefix(path: string): boolean {
+  return isWindowsPath(path) || (path.startsWith('~') && path !== '~' && !path.startsWith('~/'));
 }
 
 function redactUserSegments(segments: readonly string[], homeUserName?: string): string[] {
-  const redacted = [...segments];
-  for (let index = 0; index < redacted.length; index += 1) {
-    if (homeUserName !== undefined && (redacted[index] ?? '').toLowerCase() === homeUserName) redacted[index] = '~';
-  }
-  for (let index = 0; index + 1 < redacted.length; index += 1) {
-    if (USER_DIRECTORY_MARKERS.has((redacted[index] ?? '').toLowerCase())) redacted[index + 1] = '~';
-  }
-  return redacted;
+  return segments.map((segment, index) => {
+    const safeSegment = segment.replaceAll('\\', '_');
+    const previous = segments[index - 1]?.toLowerCase() ?? '';
+    return safeSegment.toLowerCase() === homeUserName || USER_DIRECTORY_MARKERS.has(previous) ? '~' : safeSegment;
+  });
 }
 
 /** Final boundary check for a projected request; it never includes input values in diagnostics. */
@@ -71,22 +80,25 @@ export function isSafeLlmClassifyRequest(value: unknown): value is LlmClassifyRe
       || item.parentDir.length < 1
       || item.parentDir.length > MAX_LLM_PARENT_DIR_LENGTH
       || hasControlCharacters(item.parentDir)
-      || isAbsoluteFolderPath(item.parentDir)
+      || item.parentDir.startsWith('/')
+      || isWindowsPath(item.parentDir)
       || sanitizeLlmParentDir(item.parentDir, '') !== item.parentDir) return false;
     return true;
   });
 }
 
 function parseFolderPath(value: string): ParsedFolderPath {
-  let normalized = value.replace(CONTROL_CHARACTERS, '').replace(/\\/g, '/');
-  const extendedPrefix = /^\/+[.?]\/+(.+)$/.exec(normalized);
+  const windows = isWindowsPath(value);
+  let normalized = value.replace(CONTROL_CHARACTERS, '');
+  if (windows) normalized = normalized.replace(/\\/g, '/');
+  const extendedPrefix = windows ? /^\/+[.?]\/+(.+)$/.exec(normalized) : null;
   if (extendedPrefix !== null) {
     const body = extendedPrefix[1] ?? '';
     if (/^unc\//i.test(body)) normalized = `//${body.slice(4)}`;
     else if (/^[A-Za-z]:(?:\/|$)/.test(body)) normalized = body;
   }
-  const isUnc = /^\/{2,}[^/]/.test(normalized);
-  const drive = /^\/?([A-Za-z]:)(?:\/|$)?/.exec(normalized);
+  const isUnc = windows && /^\/{2,}[^/]/.test(normalized);
+  const drive = windows ? /^([A-Za-z]:)\/?/.exec(normalized) : null;
   let root = 'relative';
   let absolute = false;
   let remainder = normalized;
@@ -127,10 +139,6 @@ function parseFolderPath(value: string): ParsedFolderPath {
 function isWithinHome(folder: ParsedFolderPath, home: ParsedFolderPath): boolean {
   if (!folder.absolute || !home.absolute || folder.root !== home.root || folder.segments.length < home.segments.length) return false;
   return home.segments.every((segment, index) => segment.toLowerCase() === folder.segments[index]?.toLowerCase());
-}
-
-function isAbsoluteFolderPath(value: string): boolean {
-  return value.startsWith('/') || /^[A-Za-z]:/.test(value) || /^\\\\/.test(value);
 }
 
 function truncateLeadingPath(value: string, maximum: number): string {

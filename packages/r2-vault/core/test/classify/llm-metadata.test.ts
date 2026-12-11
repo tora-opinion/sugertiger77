@@ -5,6 +5,7 @@ import {
   sanitizeLlmExtension,
   sanitizeLlmParentDir,
 } from '../../src/classify/llm-metadata.js';
+import { fileExtension, isWindowsPath, parentPath } from '../../src/classify/paths.js';
 
 describe('LLM metadata privacy projection', () => {
   it('redacts home and marker usernames while preserving the other folder segments', () => {
@@ -65,6 +66,55 @@ describe('LLM metadata privacy projection', () => {
     }
     expect(sanitizeLlmParentDir('\u0000/\u007f\u0085', 'C:\\Users\\Alice')).toBe('.');
     expect(sanitizeLlmParentDir('safe\u0085/folder', 'C:\\Users\\Alice')).toBe('safe/folder');
+  });
+
+  it.each([
+    ['/home/bob/a\\\u0000b', '~/a_b'],
+    ['~/a\\b', '~/a_b'],
+    ['\\leading/a\\b', '_leading/a_b'],
+    ['//archive/share\\name/a', 'archive/share_name/a'],
+    ['/C:\\folder/sub', './C:_folder/sub'],
+    ['~\\folder/sub', './~_folder/sub'],
+    ['/home/bo\\b/folder', 'home/~/folder'],
+    ['\\\\.\\C:\\outside\\a', 'outside/a'],
+  ])('projects %j idempotently with slash separators', (parentDir, expected) => {
+    const home = '/home/bob';
+    const output = sanitizeLlmParentDir(parentDir, home);
+    expect(output).toBe(expected);
+    expect(sanitizeLlmParentDir(output, home)).toBe(output);
+    expect(isSafeLlmClassifyRequest({ items: [{ parentDir: output, size: 1, ext: '' }] })).toBe(true);
+    expect(isSafeLlmClassifyRequest({ items: [{ parentDir, size: 1, ext: '' }] })).toBe(false);
+  });
+
+  it('projects only the parent and extension from a macOS Documents path with literal backslashes', () => {
+    const path = '/Users/alice/Documents/report\\final\\v2.txt';
+    const parent = parentPath(path);
+    const ext = fileExtension(path);
+    expect(parent).toBe('/Users/alice/Documents');
+    expect(ext).toBe('.txt');
+    expect(sanitizeLlmParentDir(parent, '/Users/alice')).toBe('~/Documents');
+
+    const request = projectLlmClassifyRequest([{ parentDir: parent, ext, size: 7 }], '/Users/alice');
+    expect(request.items).toEqual([{ parentDir: '~/Documents', ext: '.txt', size: 7 }]);
+    const serialized = JSON.stringify(request);
+    for (const fragment of ['report', 'final', 'v2']) expect(serialized).not.toContain(fragment);
+  });
+
+  it.each([
+    ['\\'.repeat(3) + 'report\\part\\final\\v2.private\\', '.private\\'],
+    ['\\\\server', ''],
+    ['\\\\server.zzz', '.zzz'],
+    ['\\\\server\\', ''],
+  ])('extracts the POSIX parent and extension from %j', (path, ext) => {
+    expect(isWindowsPath(path)).toBe(false);
+    expect(parentPath(path)).toBe('.');
+    expect(fileExtension(path)).toBe(ext);
+  });
+
+  it('masks usernames after nested markers using the original segments', () => {
+    const parentDir = sanitizeLlmParentDir('/external/home/home/alice', '/home/bob');
+    expect(parentDir).toBe('external/home/~/~');
+    expect(isSafeLlmClassifyRequest({ items: [{ parentDir, size: 1, ext: '' }] })).toBe(true);
   });
 
   it('projects only safe, relative metadata and rejects unprojected absolute paths', () => {

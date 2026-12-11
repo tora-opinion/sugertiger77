@@ -1,7 +1,9 @@
 import { stat } from 'node:fs/promises';
+import { posix, win32 } from 'node:path';
 import type {
   Classification,
   FileEntry,
+  LlmClassifyItem,
   LlmClient,
   LlmClassifyRequest,
   Platform,
@@ -10,14 +12,16 @@ import type {
 } from 'r2-vault-contracts';
 import type { Classifier, ClassifierOptions } from './index.js';
 import { CLASSIFIER_RULES } from './rules/index.js';
-import { isSafeLlmClassifyRequest, projectLlmClassifyRequest } from './llm-metadata.js';
+import { isSafeLlmClassifyRequest, projectLlmClassifyItem } from './llm-metadata.js';
 import {
   fileExtension,
   globMatchNormalizedPath,
   isPathWithin,
   normalizeClassifierPath,
+  parentDirectories,
   parentPath,
   pathSegments,
+  pathSyntax,
 } from './paths.js';
 
 const SECRET_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.kdbx', '.jks', '.keystore', '.ppk']);
@@ -80,11 +84,8 @@ const BROWSER_PROFILE_MARKERS = [
 ] as const;
 
 interface LlmGroup {
-  key: string;
-  ext: string;
-  parentDir: string;
+  item: LlmClassifyItem;
   indices: number[];
-  size: number;
 }
 
 type LlmOutcome = { verdict: Verdict; confidence: number; detail: string; reason: 'llm' | 'low-confidence' };
@@ -103,6 +104,7 @@ export function createClassifierImpl(opts: ClassifierOptions): Classifier {
 
       for (let index = 0; index < entries.length; index += 1) {
         const path = normalizedPaths[index] ?? '';
+        const ext = fileExtension(entries[index]!.path).toLowerCase();
         const userDecision = classifyUserRule(path, userRules, platform);
         if (userDecision !== null) {
           decisions[index] = makeClassification(
@@ -111,17 +113,17 @@ export function createClassifierImpl(opts: ClassifierOptions): Classifier {
             'user-rule',
             'ユーザーが指定したルールに一致',
             1,
-            userDecision === 'keep' && isSecret(path),
+            userDecision === 'keep' && isSecret(path, ext),
           );
           continue;
         }
 
-        if (isSecret(path)) {
+        if (isSecret(path, ext)) {
           decisions[index] = makeClassification(entries[index]!.path, 'keep', 'secret', '認証情報や秘密鍵を含む可能性があるため保護', 0.97, true);
           continue;
         }
 
-        if (isTemporaryFile(path)) {
+        if (ext === '.tmp' || ext === '.temp') {
           if (isKnownDisposableTempLocation(path, platform)) {
             decisions[index] = makeClassification(entries[index]!.path, 'skip', 'heuristic', 'キャッシュ、一時ファイル、または再生成できるデータ', 0.92, false);
           } else {
@@ -144,7 +146,6 @@ export function createClassifierImpl(opts: ClassifierOptions): Classifier {
           continue;
         }
 
-        const ext = fileExtension(path);
         const sourceCandidate = SOURCE_EXTENSIONS.has(ext);
         const segments = pathSegments(path);
         const mayNeedRepoContext = sourceCandidate || segments.some((segment) => REPO_NONPERSONAL_DIRECTORY_NAMES.has(segment));
@@ -169,7 +170,7 @@ export function createClassifierImpl(opts: ClassifierOptions): Classifier {
           continue;
         }
 
-        if (inInstallBody && isInstallEmbeddedUserData(path)) {
+        if (inInstallBody && isInstallEmbeddedUserData(path, ext)) {
           decisions[index] = makeClassification(
             entries[index]!.path,
             'review',
@@ -199,7 +200,7 @@ export function createClassifierImpl(opts: ClassifierOptions): Classifier {
           continue;
         }
 
-        if (isHeuristicSkip(path, home, definiteGeneratedInRepo, platform)) {
+        if (isHeuristicSkip(path, home, definiteGeneratedInRepo, platform, ext)) {
           decisions[index] = makeClassification(entries[index]!.path, 'skip', 'heuristic', 'キャッシュ、一時ファイル、または再生成できるデータ', 0.92, false);
           continue;
         }
@@ -216,11 +217,11 @@ export function createClassifierImpl(opts: ClassifierOptions): Classifier {
         }
       }
 
-      const undecidedGroups = groupUndecided(entries, normalizedPaths, decisions);
       if (opts.llm !== undefined) {
+        const undecidedGroups = groupUndecided(entries, decisions, opts.homeDir);
         for (let offset = 0; offset < undecidedGroups.length; offset += LLM_BATCH_SIZE) {
           const batch = undecidedGroups.slice(offset, offset + LLM_BATCH_SIZE);
-          const outcomes = await classifyBatch(opts.llm, batch, opts.homeDir);
+          const outcomes = await classifyBatch(opts.llm, batch);
           for (const [batchIndex, group] of batch.entries()) {
             const outcome = outcomes.get(batchIndex) ?? fallbackLlmOutcome();
             for (const index of group.indices) {
@@ -257,10 +258,9 @@ function classifyUserRule(path: string, rules: UserRules | undefined, platform: 
   return null;
 }
 
-function isSecret(path: string): boolean {
+function isSecret(path: string, ext: string): boolean {
   const segments = pathSegments(path);
   const basename = segments.at(-1) ?? '';
-  const ext = fileExtension(path);
   if (SECRET_FILE_NAMES.has(basename)) return true;
   if (basename.startsWith('.env')) return true;
   if (SECRET_EXTENSIONS.has(ext)) return true;
@@ -286,9 +286,8 @@ function matchesAnyInstallBody(path: string, platform: Platform): boolean {
   return INSTALL_BODY_PATTERNS.some((pattern) => globMatchNormalizedPath(path, pattern, platform));
 }
 
-function isInstallEmbeddedUserData(path: string): boolean {
+function isInstallEmbeddedUserData(path: string, ext: string): boolean {
   const segments = pathSegments(path);
-  const ext = fileExtension(path);
   return INSTALL_EMBEDDED_SAVE_EXTENSIONS.has(ext) ||
     INSTALL_EMBEDDED_CONFIG_EXTENSIONS.has(ext) ||
     segments.some((segment) => INSTALL_EMBEDDED_SAVE_DIRECTORY_NAMES.has(segment));
@@ -317,9 +316,8 @@ function hasExplicitSaveOrConfigRule(path: string, platform: Platform): boolean 
   return EXPLICIT_SAVE_OR_CONFIG_PATTERNS.some((pattern) => globMatchNormalizedPath(path, pattern, platform));
 }
 
-function isHeuristicSkip(path: string, home: string, definiteGeneratedInRepo: boolean, platform: Platform): boolean {
+function isHeuristicSkip(path: string, home: string, definiteGeneratedInRepo: boolean, platform: Platform, ext: string): boolean {
   if (isKnownDisposableTempLocation(path, platform)) return true;
-  const ext = fileExtension(path);
   if (isPathWithin(path, appendPath(home, 'downloads')) && ['.exe', '.msi', '.dmg', '.pkg'].includes(ext)) return true;
   return definiteGeneratedInRepo;
 }
@@ -334,11 +332,6 @@ function isKnownDisposableTempLocation(path: string, platform: Platform): boolea
   if (isBrowserProfilePath(path) && segments.some((segment) => BROWSER_CACHE_DIRECTORY_NAMES.has(segment))) return true;
   if (hasPathSequence(segments, ['library', 'caches']) || hasPathSequence(segments, ['appdata', 'local', 'temp'])) return true;
   return isRootLevelTempPath(segments, platform);
-}
-
-function isTemporaryFile(path: string): boolean {
-  const ext = fileExtension(path);
-  return ext === '.tmp' || ext === '.temp';
 }
 
 function isRootLevelTempPath(segments: readonly string[], platform: Platform): boolean {
@@ -401,39 +394,22 @@ async function findFilesystemRepoRoot(
   cache: Map<string, Promise<boolean>>,
 ): Promise<string | null> {
   if (process.platform !== platform) return null;
-  const originalParents = parentDirectories(originalPath, platform);
-  for (const directory of originalParents) {
-    const normalizedDirectory = normalizeClassifierPath(directory, platform);
+  const syntax = pathSyntax(originalPath);
+  if (syntax !== (process.platform === 'win32' ? win32 : posix)) return null;
+  for (const directory of parentDirectories(originalPath)) {
+    const normalizedDirectory = normalizeClassifierPath(directory);
     const cached = cache.get(normalizedDirectory);
     if (cached !== undefined) {
       if (await cached) return normalizedDirectory;
       continue;
     }
-    const result = stat(`${directory.replace(/[\\/]+$/, '')}/.git`)
+    const result = stat(syntax.join(directory, '.git'))
       .then((info) => info.isDirectory() || info.isFile())
       .catch(() => false);
     cache.set(normalizedDirectory, result);
     if (await result) return normalizedDirectory;
   }
   return null;
-}
-
-function parentDirectories(path: string, platform: Platform): string[] {
-  const slashPath = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/$/, '');
-  const segments = slashPath.split('/').filter(Boolean);
-  if (segments.length === 0) return [];
-  const isDrivePath = platform === 'win32' && /^[A-Za-z]:$/.test(segments[0] ?? '');
-  const parents: string[] = [];
-  let count = segments.length - 1;
-  while (count >= (isDrivePath ? 1 : 0)) {
-    const parts = segments.slice(0, count);
-    let parent = (slashPath.startsWith('/') ? '/' : '') + parts.join('/');
-    if (isDrivePath && parts.length === 1) parent += '/';
-    if (!parent && slashPath.startsWith('/')) parent = '/';
-    if (parent) parents.push(parent);
-    count -= 1;
-  }
-  return parents;
 }
 
 function pathFromSegments(path: string, segments: readonly string[]): string {
@@ -448,58 +424,39 @@ function pathFromSegments(path: string, segments: readonly string[]): string {
 
 function groupUndecided(
   entries: readonly FileEntry[],
-  normalizedPaths: readonly string[],
   decisions: readonly (Classification | null)[],
+  homeDir: string,
 ): LlmGroup[] {
   const groups = new Map<string, LlmGroup>();
-  for (let index = 0; index < entries.length; index += 1) {
+  for (const [index, entry] of entries.entries()) {
     if (decisions[index] !== null) continue;
-    const path = normalizedPaths[index] ?? '';
-    const ext = fileExtension(path);
-    const normalizedParentDir = parentPath(path);
-    const sourceSize = entries[index]!.size;
-    const size = Number.isSafeInteger(sourceSize) && sourceSize >= 0 ? sourceSize : 0;
+    const size = Number.isSafeInteger(entry.size) && entry.size >= 0 ? entry.size : 0;
+    const item = projectLlmClassifyItem({
+      ext: fileExtension(entry.path),
+      size,
+      parentDir: parentPath(entry.path),
+    }, homeDir);
     const sizeBand = Math.floor(Math.log2(Math.max(1, size)));
-    const key = JSON.stringify([ext, normalizedParentDir, sizeBand]);
+    const key = JSON.stringify([item.ext, item.parentDir, sizeBand]);
     const existing = groups.get(key);
     if (existing !== undefined) {
       existing.indices.push(index);
       continue;
     }
-    groups.set(key, {
-      key,
-      ext,
-      size,
-      parentDir: originalParentDir(entries[index]!.path),
-      indices: [index],
-    });
+    groups.set(key, { item, indices: [index] });
   }
   return [...groups.values()];
-}
-
-function originalParentDir(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/, '');
-  if (trimmed.length === 0) return '.';
-  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-  if (slash < 0) return '.';
-  if (slash === 0) return trimmed.slice(0, 1);
-  if (slash === 2 && /^[A-Za-z]:/.test(trimmed)) return trimmed.slice(0, 3);
-  return trimmed.slice(0, slash);
 }
 
 async function classifyBatch(
   llm: LlmClient,
   batch: readonly LlmGroup[],
-  homeDir: string,
 ): Promise<Map<number, LlmOutcome>> {
   const fallback = fallbackLlmOutcome();
   const fallbackAll = (): Map<number, LlmOutcome> => new Map(batch.map((_, index) => [index, fallback]));
   let response: unknown;
   try {
-    const request: LlmClassifyRequest = projectLlmClassifyRequest(
-      batch.map((group) => ({ ext: group.ext, size: group.size, parentDir: group.parentDir })),
-      homeDir,
-    );
+    const request: LlmClassifyRequest = { items: batch.map((group) => group.item) };
     if (!isSafeLlmClassifyRequest(request)) return fallbackAll();
     response = await withTimeout(Promise.resolve(llm.classify(request)), LLM_TIMEOUT_MS);
   } catch {

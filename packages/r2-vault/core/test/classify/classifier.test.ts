@@ -86,6 +86,17 @@ describe('classifier', () => {
     expect(macResults[1]).toMatchObject({ verdict: 'keep', reason: 'personal-file' });
   });
 
+  it('keeps a literal POSIX backslash directory distinct from a hierarchy when finding repository roots', async () => {
+    const results = await createClassifier({ platform: 'darwin', homeDir: '/home/me' }).classify([
+      entry('/Volumes/work/repo\\name/.git/HEAD'),
+      entry('/Volumes/work/repo\\name/src/tool.ts'),
+      entry('/Volumes/work/repo/name/src/tool.ts'),
+    ]);
+
+    expect(results[1]).toMatchObject({ verdict: 'keep', reason: 'personal-file' });
+    expect(results[2]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
+  });
+
   it('reviews ambiguous repository build directories instead of skipping possible hand-written files', async () => {
     const classifier = createClassifier({ platform: 'win32', homeDir: 'C:\\Users\\me' });
     const results = await classifier.classify([
@@ -120,6 +131,12 @@ describe('classifier', () => {
       expect(results[0]).toMatchObject({ verdict: 'keep', reason: 'personal-file' });
       expect(results[1]).toMatchObject({ verdict: 'skip', reason: 'heuristic' });
       expect(results[2]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
+
+      const otherPlatform = platform === 'win32' ? 'darwin' : 'win32';
+      const mismatchedResults = await createClassifier({ platform: otherPlatform, homeDir: directory }).classify([
+        entry(join(repo, 'src', 'main.ts')),
+      ]);
+      expect(mismatchedResults[0]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -324,22 +341,29 @@ describe('classifier', () => {
     }
   });
 
-  it('reuses one LLM result for identical extension and parent groups', async () => {
+  it('groups LLM items by projected parent, extension, and size band using the first size', async () => {
     const batches: LlmClassifyRequest[] = [];
     const llm = {
       async classify(request: LlmClassifyRequest): Promise<LlmClassifyResponse> {
         batches.push(request);
-        return { results: [{ index: 0, verdict: 'skip', confidence: 0.8 }] };
+        return { results: [
+          { index: 0, verdict: 'skip', confidence: 0.8 },
+          { index: 1, verdict: 'keep', confidence: 0.9 },
+        ] };
       },
     };
     const results = await createClassifier({ platform: 'darwin', homeDir: '/Users/me', llm }).classify([
-      entry('/Volumes/Data/Folder/a.unknown'), entry('/Volumes/Data/Folder/b.unknown'),
+      entry('/Users/alice/Notes/a.UNKNOWN'),
+      entry('/Users/bob/Notes/b.unknown', 6),
+      entry('/Users/bob/Notes/c.unknown', 8),
     ]);
     expect(batches).toHaveLength(1);
-    expect(batches[0]?.items).toHaveLength(1);
-    expect(batches[0]?.items[0]?.parentDir).toBe('Volumes/Data/Folder');
-    expect(results.map((result) => result.verdict)).toEqual(['skip', 'skip']);
-    expect(results.map((result) => result.reason)).toEqual(['llm', 'llm']);
+    expect(batches[0]?.items).toEqual([
+      { parentDir: 'Users/~/Notes', ext: '.unknown', size: 7 },
+      { parentDir: 'Users/~/Notes', ext: '.unknown', size: 8 },
+    ]);
+    expect(results.map((result) => result.verdict)).toEqual(['skip', 'skip', 'keep']);
+    expect(results.map((result) => result.reason)).toEqual(['llm', 'llm', 'llm']);
   });
 
   it('sends only anonymized parent metadata to injected LLM clients', async () => {
@@ -384,6 +408,78 @@ describe('classifier', () => {
     expect(serialized).not.toMatch(/[A-Za-z]:/);
     expect(serialized).toContain('AliceData');
     for (const item of batches[0]?.items ?? []) expect(Object.keys(item).sort()).toEqual(['ext', 'parentDir', 'size']);
+  });
+
+  it('keeps the normal personal-folder decision for a macOS Documents file with literal backslashes', async () => {
+    const classify = vi.fn(async () => ({ results: [] }));
+    const results = await createClassifier({
+      platform: 'darwin', homeDir: '/Users/alice', llm: { classify },
+    }).classify([entry('/Users/alice/Documents/report\\final\\v2.txt')]);
+
+    expect(results[0]).toMatchObject({ reason: 'personal-file', verdict: 'keep' });
+    expect(classify).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['macOS Notes', '/Users/alice', '/Users/alice/Notes/report\\final\\v2.txt', '~/Notes', '.txt', ['report', 'final', 'v2']],
+    ['Linux home folder', '/home/bob', '/home/bob/a\\b/file.txt', '~/a_b', '.txt', ['file']],
+    ['POSIX final dot', '/home/bob', '/home/bob/a\\b/name\\with.dot\\file.txt', '~/a_b', '.txt', ['name', 'with', 'dot', 'file']],
+    ['relative filename', '/home/bob', '\\report\\final.txt', '.', '.txt', ['report', 'final']],
+    ['triple-leading backslashes with a valid extension', '/home/bob', '\\'.repeat(3) + 'report\\part\\final\\v2.txt', '.', '.txt', ['report', 'part', 'final', 'v2']],
+    ['triple-leading backslashes with a trailing backslash', '/home/bob', '\\'.repeat(3) + 'report\\part\\final\\v2.private\\', '.', '', ['report', 'part', 'final', 'v2', 'private']],
+    ['UNC-like server without a share', '/home/bob', '\\\\server', '.', '', ['server']],
+    ['UNC-like dotted server without a share', '/home/bob', '\\\\server.zzz', '.', '.zzz', ['server']],
+    ['UNC-like dot-dot share', '/home/bob', '\\\\server\\..\\private\\stem.txt', '.', '.txt', ['private', 'stem']],
+    ['UNC-like share containing a colon', '/home/bob', '\\\\server\\bad:share\\private\\stem.txt', '.', '.txt', ['private', 'stem']],
+    ['UNC-like server containing whitespace', '/home/bob', '\\\\bad server\\share\\private\\stem.txt', '.', '.txt', ['private', 'stem']],
+    ['UNC-like server containing an asterisk', '/home/bob', '\\\\bad*host\\share\\private\\stem.zzz', '.', '.zzz', ['bad*host', 'share', 'private', 'stem']],
+    ['home-relative path', '/home/bob', '~/a\\b/report\\final.TXT', '~/a_b', '.txt', ['report', 'final']],
+    ['POSIX outside home', '/home/bob', '/home/alice/arc\\hive/report\\final.txt', 'home/~/arc_hive', '.txt', ['alice', 'report', 'final']],
+    ['POSIX extension containing a backslash', '/home/bob', '/arc/report.dot\\final', 'arc', '', ['report', 'dot', 'final']],
+    ['POSIX extension with lookalike Unicode', '/home/bob', '/arc/report\\final.\u212a', 'arc', '', ['report', 'final']],
+    ['Windows drive', 'C:\\Users\\Alice', 'C:\\Users\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['Alice']],
+    ['Windows extended drive', 'C:\\Users\\Alice', '\\\\?\\C:\\Users\\Alice\\x.txt', '~', '.txt', ['Alice']],
+    ['Windows extended device drive with mixed slashes', 'C:\\Users\\Alice', '\\\\./C:\\Users\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['Alice']],
+    ['Windows UNC', '\\\\NAS\\share\\Alice', '\\\\NAS\\share\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['NAS', 'share', 'Alice']],
+    ['Windows UNC with mixed slashes', '\\\\NAS\\share\\Alice', '\\\\NAS/share\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['NAS', 'share', 'Alice']],
+    ['Windows UNC with a dotted server and Unicode share', '/home/bob', '\\\\server.local\\資料-1.0 Backup_$\\Notes\\stem.txt', 'Notes', '.txt', ['server.local', 'Backup', 'stem']],
+    ['Windows extended UNC', '\\\\NAS\\share\\Alice', '\\\\?\\UNC\\NAS\\share\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['NAS', 'share', 'Alice']],
+    ['Windows outside home', 'C:\\Users\\Alice', 'D:/Users/Bob/Notes/x.txt', 'Users/~/Notes', '.txt', ['Bob']],
+  ] as const)('projects true basename metadata for %s', async (_label, homeDir, path, parentDir, ext, privateParts) => {
+    const classify = vi.fn(async (_request: LlmClassifyRequest): Promise<LlmClassifyResponse> => ({
+      results: [{ index: 0, verdict: 'keep', confidence: 0.9 }],
+    }));
+    const results = await createClassifier({ platform: 'darwin', homeDir, llm: { classify } })
+      .classify([entry(path)]);
+
+    expect(results[0]).toMatchObject({ reason: 'llm', verdict: 'keep' });
+    expect(classify).toHaveBeenCalledExactlyOnceWith({ items: [{ parentDir, ext, size: 7 }] });
+    const serialized = JSON.stringify(classify.mock.calls[0]?.[0]);
+    for (const privatePart of privateParts) expect(serialized).not.toContain(privatePart);
+  });
+
+  it.each([false, true])('keeps UNC and POSIX double-slash metadata distinct (reversed = %s)', async (reverse) => {
+    const paths = ['\\\\nas\\share\\notes\\x.zzz', '//nas/share/notes/y.zzz'];
+    const items = [
+      { parentDir: 'notes', ext: '.zzz', size: 7 },
+      { parentDir: 'nas/share/notes', ext: '.zzz', size: 7 },
+    ];
+    if (reverse) {
+      paths.reverse();
+      items.reverse();
+    }
+    const classify = vi.fn(async (_request: LlmClassifyRequest): Promise<LlmClassifyResponse> => ({
+      results: [
+        { index: 0, verdict: 'keep', confidence: 0.9 },
+        { index: 1, verdict: 'skip', confidence: 0.9 },
+      ],
+    }));
+
+    const results = await createClassifier({ platform: 'darwin', homeDir: '/Users/alice', llm: { classify } })
+      .classify(paths.map((path) => entry(path)));
+
+    expect(classify).toHaveBeenCalledExactlyOnceWith({ items });
+    expect(results.map(({ verdict, reason }) => [verdict, reason])).toEqual([['keep', 'llm'], ['skip', 'llm']]);
   });
 
   it('maps LLM results by index and reviews duplicate, missing, and out-of-range indices', async () => {
