@@ -119,6 +119,14 @@
     if (location.hash === `#/${route}`) render(); else location.hash = `#/${route}`;
   }
   window.addEventListener('hashchange', render);
+  // 外部ブラウザで支払いを済ませて戻ってきたら、契約状態を取り直す（取り直さないとホームが旧状態のまま）
+  window.addEventListener('focus', async () => {
+    if (!state.session) return;
+    const before = JSON.stringify(state.account);
+    await refreshAccount();
+    // 入力途中のフォームを消さないよう、契約状態が変わったときだけ描画し直す
+    if (JSON.stringify(state.account) !== before) render();
+  });
 
   function renderNavFoot() {
     const a = state.account;
@@ -507,7 +515,11 @@
       document.getElementById('wdayField').hidden = t.value !== 'weekly';
     } else if (t.name === 'rootmode') {
       if (t.value === 'all') await saveConfig({ roots: 'all' });
-      else { document.getElementById('rootAdd').hidden = false; }
+      else {
+        // 「選んだフォルダーだけ」を選んだ時点で保存する。保存しないまま閉じると、設定は「すべて」のまま定期バックアップが走ってしまう
+        if (state.config.roots === 'all') await saveConfig({ roots: [] });
+        const add = document.getElementById('rootAdd'); if (add) add.hidden = false;
+      }
     } else if (t.id === 'login') {
       const r = await guard(() => api.setLaunchAtLogin(t.checked));
       if (!r.ok) { t.checked = !t.checked; toast(errText(r.error)); } else state.appInfo.launchAtLogin = t.checked;
