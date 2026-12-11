@@ -354,10 +354,14 @@ async function handleRegister(req: Request, env: Env): Promise<Response> {
   return Response.json({ token: await issueToken(userId, env.JWT_SECRET), userId }, { status: 201 });
 }
 
-async function checkLoginAttempts(req: Request, env: Env, email: string) {
+function requestLoginAttemptKeys(req: Request, email: string) {
   const rawIp = req.headers.get('CF-Connecting-IP')?.trim() || 'unknown';
   const ip = rawIp.length <= 128 ? rawIp : 'invalid-ip';
-  const attemptKeys = loginAttemptKeys(email, ip);
+  return loginAttemptKeys(email, ip);
+}
+
+async function checkLoginAttempts(req: Request, env: Env, email: string) {
+  const attemptKeys = requestLoginAttemptKeys(req, email);
   const now = Math.floor(Date.now() / 1000);
   const priorAttempts = await Promise.all(attemptKeys.map(({ key }) =>
     env.DB.prepare('SELECT count, window_started_at FROM login_attempts WHERE key = ?')
@@ -394,6 +398,31 @@ async function recordLoginFailure(env: Env, attemptKeys: ReturnType<typeof login
   })) {
     throw new AuthError(429, 'rate_limited', 'too many login attempts');
   }
+}
+
+async function reserveDeletionAttempt(req: Request, env: Env, email: string) {
+  const keys = requestLoginAttemptKeys(req, email);
+  const now = Math.floor(Date.now() / 1000);
+  const reserved = await env.DB.prepare(
+    `WITH requested AS MATERIALIZED (
+       SELECT json_extract(value, '$.key') AS key, json_extract(value, '$.limit') AS max_count
+       FROM json_each(?1)
+     ), eligible AS MATERIALIZED (
+       SELECT 1 WHERE NOT EXISTS (
+         SELECT 1 FROM requested JOIN login_attempts USING (key)
+         WHERE window_started_at > ?2 - ${LOGIN_WINDOW_SECONDS} AND count >= max_count
+       )
+     )
+     INSERT INTO login_attempts (key, count, window_started_at)
+     SELECT key, 1, ?2 FROM requested CROSS JOIN eligible WHERE 1
+     ON CONFLICT(key) DO UPDATE SET
+       count = CASE WHEN window_started_at <= ?2 - ${LOGIN_WINDOW_SECONDS} THEN 1 ELSE count + 1 END,
+       window_started_at = CASE WHEN window_started_at <= ?2 - ${LOGIN_WINDOW_SECONDS} THEN ?2 ELSE window_started_at END`,
+  ).bind(JSON.stringify(keys), now).run();
+  if (reserved.meta.changes !== keys.length) {
+    throw new AuthError(429, 'rate_limited', 'too many login attempts');
+  }
+  return keys;
 }
 
 async function clearLoginPair(env: Env, key: string): Promise<void> {
@@ -467,9 +496,8 @@ async function handleAccountDelete(
     await verifyPassword(password, null);
     throw new AuthError(401, 'unauthorized', 'unauthorized');
   }
-  const attemptKeys = await checkLoginAttempts(req, env, account.email);
+  const attemptKeys = await reserveDeletionAttempt(req, env, account.email);
   if (!await verifyPassword(password, account)) {
-    await recordLoginFailure(env, attemptKeys);
     throw new AuthError(401, 'unauthorized', 'unauthorized');
   }
 
@@ -502,8 +530,6 @@ async function handleAccountDelete(
       if (!isMissingR2MultipartUpload(error)) throw error;
     }
   }
-  await env.DB.prepare('DELETE FROM multipart_uploads WHERE user_id = ?').bind(userId).run();
-
   const prefix = `u/${userId}/`;
   let cursor: string | undefined;
   const seenCursors = new Set<string>();
@@ -520,6 +546,7 @@ async function handleAccountDelete(
     cursor = page.cursor;
   }
 
+  await env.DB.prepare('DELETE FROM multipart_uploads WHERE user_id = ?').bind(userId).run();
   await env.DB.prepare('DELETE FROM llm_usage WHERE user_id = ?').bind(userId).run();
   await env.DB.prepare('DELETE FROM llm_cache WHERE cache_key LIKE ?').bind(`u:${userId}:%`).run();
 

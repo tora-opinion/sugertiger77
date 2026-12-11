@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { MULTIPART_THRESHOLD_BYTES } from 'r2-vault-contracts';
+import { MANIFEST_QUOTA_ALLOWANCE_BYTES, MULTIPART_THRESHOLD_BYTES } from 'r2-vault-contracts';
 import { handleStorage, sweepOrphans } from '../../src/storage/index.js';
 import { scheduled } from '../../src/index.js';
 import { createAuthHandler } from '../../src/auth/index.js';
@@ -13,6 +13,7 @@ import {
 
 vi.mock('r2-vault-contracts', () => ({
   MANIFEST_OBJECT_KEY: 'manifest.enc',
+  MANIFEST_QUOTA_ALLOWANCE_BYTES: 64 * 1024 ** 2,
   MULTIPART_THRESHOLD_BYTES: 64 * 1024 ** 2,
   MULTIPART_MAX_OBJECT_BYTES: 10_000 * 90 * 1024 ** 2,
   multipartPartSize: (size: number) => Math.max(4, Math.ceil(size / 100) * 4),
@@ -242,6 +243,44 @@ describe('storage endpoints', () => {
     expect(user.bytes_used).toBe(4);
   });
 
+  it('blocks single-PUT recovery before HEAD when the account is being deleted', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const objectKey = 'retiring-put.enc';
+    const upload = await reserveObject(setup, user.id, objectKey, 4);
+    const row = setup.reservations.get(`${user.id}\0${objectKey}`)!;
+    row.put_started_at = new Date().toISOString();
+    setup.bucket.objects.set(`u/${user.id}/${objectKey}`, { size: 4, uploaded: new Date() });
+    user.deletion_started_at = new Date().toISOString();
+
+    const request = putRequest(upload.url, 4);
+    expect((await put(setup, request))?.status).toBe(410);
+    expect(request.bodyUsed).toBe(false);
+    expect(setup.bucket.heads).toEqual([]);
+    expect(row.put_at).toBeNull();
+  });
+
+  it('cannot recover completion when deletion starts between the account check and D1 update', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const objectKey = 'recover-during-deletion.enc';
+    const upload = await reserveObject(setup, user.id, objectKey, 4);
+    const row = setup.reservations.get(`${user.id}\0${objectKey}`)!;
+    const r2Key = `u/${user.id}/${objectKey}`;
+    const startedAt = new Date();
+    row.put_started_at = startedAt.toISOString();
+    setup.bucket.objects.set(r2Key, { size: 4, uploaded: startedAt });
+    const head = setup.bucket.head.bind(setup.bucket);
+    vi.spyOn(setup.bucket, 'head').mockImplementationOnce(async (key) => {
+      user.deletion_started_at = new Date().toISOString();
+      return head(key);
+    });
+
+    expect((await put(setup, putRequest(upload.url, 4)))?.status).toBe(409);
+    expect(row.put_at).toBeNull();
+    expect(setup.bucket.deletes).toEqual([]);
+  });
+
   it('deletes the just-written object if the reservation disappears before completion', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser();
@@ -330,70 +369,53 @@ describe('storage endpoints', () => {
     }
   });
 
-  it('applies only the single-PUT overwrite delta at the quota boundary', async () => {
+  it('rejects single PUT overwrites without touching the finalized object', async () => {
     const setup = makeEnv();
     const quota = TEST_PLAN_QUOTA_BYTES.basic;
     const user = setup.db.addUser({ bytes_used: quota - 1 });
     const objectKey = 'delta.enc';
+    const r2Key = `u/${user.id}/${objectKey}`;
     setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
       user_id: user.id, object_key: objectKey, size: 8, updated_at: new Date().toISOString(),
     });
+    setup.bucket.objects.set(r2Key, { size: 8 });
     const reserve = (size: number) => requestFor(setup, user.id, '/v1/storage/upload-urls', { objects: [{ objectKey, size }] });
-    expect((await reserve(10))?.status).toBe(413);
-    const boundary = await firstUploadUrl(await reserve(9));
-    expect((await put(setup, putRequest(boundary.url, 9)))?.status).toBe(200);
-    const commit = await requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] });
-    expect(await commit!.json()).toMatchObject({ usage: { bytesUsed: quota } });
+    for (const size of [10, 9, 8, 1]) {
+      const response = await reserve(size);
+      expect(response?.status).toBe(400);
+      const error = await errorJson(response);
+      expect(error).toEqual({ error: { code: 'invalid_request', message: 'finalized object key cannot be reused' } });
+    }
+    expect(setup.bucket.objects.get(r2Key)?.size).toBe(8);
+    expect(setup.reservations.size).toBe(0);
+    expect(user.bytes_used).toBe(quota - 1);
   });
 
-  it('makes capacity from a single-PUT shrink available only after commit', async () => {
+  it('makes capacity available only after a finalized key is deleted', async () => {
     const setup = makeEnv();
-    const mib = 1024 ** 2;
     const quota = TEST_PLAN_QUOTA_BYTES.basic;
-    const user = setup.db.addUser({ bytes_used: quota - 10 * mib });
+    const user = setup.db.addUser({ bytes_used: quota });
     const objectKey = 'old.enc';
-    const oldKey = `${user.id}\0${objectKey}`;
-    const storedKey = `u/${user.id}/${objectKey}`;
-    const now = new Date();
-    setup.db.objectUsage.set(oldKey, {
-      user_id: user.id, object_key: objectKey, size: 50 * mib, updated_at: now.toISOString(),
+    setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
+      user_id: user.id, object_key: objectKey, size: 50, updated_at: new Date().toISOString(),
     });
-    setup.bucket.objects.set(storedKey, { size: 50 * mib, uploaded: now });
-    const shrink = { objectKey, size: mib };
-    const firstGrowth = { objectKey: 'first.enc', size: 10 * mib };
-    const secondGrowth = { objectKey: 'second.enc', size: mib };
-    const reserve = (objects: Array<{ objectKey: string; size: number }>) =>
-      requestFor(setup, user.id, '/v1/storage/upload-urls', { objects });
+    setup.bucket.objects.set(`u/${user.id}/${objectKey}`, { size: 50 });
+    const reserve = () => requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'new.enc', size: 50 }],
+    });
+    expect((await reserve())?.status).toBe(413);
 
-    const rejectedBatch = await reserve([shrink, firstGrowth, secondGrowth]);
-    expect(rejectedBatch?.status).toBe(413);
-    expect(await errorJson(rejectedBatch)).toMatchObject({ error: { code: 'quota_exceeded' } });
-    expect(setup.reservations.size).toBe(0);
-
-    expect((await reserve([shrink]))?.status).toBe(200);
-    expect((await reserve([firstGrowth]))?.status).toBe(200);
-    expect((await reserve([secondGrowth]))?.status).toBe(413);
-
-    // Record a completed PUT in the fakes without allocating a MiB of body data.
-    const reservation = setup.reservations.get(oldKey)!;
-    reservation.put_started_at = now.toISOString();
-    reservation.put_at = now.toISOString();
-    setup.bucket.objects.set(storedKey, { size: shrink.size, uploaded: now });
-    expect((await reserve([secondGrowth]))?.status).toBe(413);
-    expect(setup.reservations.has(`${user.id}\0${secondGrowth.objectKey}`)).toBe(false);
-    expect(user.bytes_used).toBe(quota - 10 * mib);
-
-    const commit = await requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] });
+    const commit = await requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [], deleted: [objectKey] });
     expect(commit?.status).toBe(200);
-    expect(await commit!.json()).toMatchObject({ usage: { bytesUsed: quota - 59 * mib } });
-    expect((await reserve([secondGrowth]))?.status).toBe(200);
+    expect(await commit!.json()).toMatchObject({ usage: { bytesUsed: quota - 50 } });
+    expect((await reserve())?.status).toBe(200);
   });
 
   it.each([
-    { freeMiB: 0, sizeMiB: 50, extraBytes: 0, status: 200 },
-    { freeMiB: 10, sizeMiB: 60, extraBytes: 0, status: 200 },
-    { freeMiB: 10, sizeMiB: 60, extraBytes: 1, status: 413 },
-  ])('reserves a $sizeMiB MiB single-PUT overwrite with $freeMiB MiB free plus $extraBytes bytes with status $status',
+    { freeMiB: 0, sizeMiB: 50, extraBytes: 0, status: 400 },
+    { freeMiB: 10, sizeMiB: 60, extraBytes: 0, status: 400 },
+    { freeMiB: 10, sizeMiB: 60, extraBytes: 1, status: 400 },
+  ])('rejects a $sizeMiB MiB finalized single-PUT key with $freeMiB MiB free plus $extraBytes bytes with status $status',
     async ({ freeMiB, sizeMiB, extraBytes, status }) => {
       const setup = makeEnv();
       const mib = 1024 ** 2;
@@ -675,7 +697,7 @@ describe('storage endpoints', () => {
     const { urls } = await response!.json() as { urls: UploadUrl[] };
     expect(urls).toHaveLength(2);
     expect(urls[0]).toEqual(urls[1]);
-    expect(setup.bucket.heads).toEqual([r2Key]);
+    expect(setup.bucket.heads).toEqual([r2Key, r2Key]);
     expect(setup.bucket.deletes).toEqual([r2Key]);
     expect(reservationAtDelete).toEqual(expired);
     expect(setup.bucket.objects.has(r2Key)).toBe(false);
@@ -693,40 +715,35 @@ describe('storage endpoints', () => {
     expect(setup.bucket.heads).toEqual([]);
   });
 
-  it('blocks replacement of expired completed overwrites and allows commit until sweep wins', async () => {
+  it('preserves finalized keys with legacy expired reservations and sweeps expired unfinalized keys', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser();
-    const keys = ['committed-late.enc', 'abandoned.enc'];
+    const finalized = 'finalized.enc';
+    const abandoned = 'abandoned.enc';
     const commit = (uploaded: string[]) => requestFor(setup, user.id, '/v1/storage/commit', { uploaded, deleted: [] });
-    for (const objectKey of keys) await uploadObject(setup, user.id, objectKey, 1);
-    expect((await commit(keys))?.status).toBe(200);
-    expect(user.bytes_used).toBe(2);
+    await uploadObject(setup, user.id, finalized, 1);
+    const legacy = { ...setup.reservations.get(`${user.id}\0${finalized}`)! };
+    expect((await commit([finalized]))?.status).toBe(200);
 
-    for (const objectKey of keys) {
-      await uploadObject(setup, user.id, objectKey, 64);
-      const row = setup.reservations.get(`${user.id}\0${objectKey}`)!;
-      row.expires_at = new Date(Date.now() - 1).toISOString();
-      const generation = { ...row };
-      for (const size of [64, 2]) {
-        expect((await requestFor(setup, user.id, '/v1/storage/upload-urls', { objects: [{ objectKey, size }] }))?.status).toBe(409);
-      }
-      expect((await requestFor(setup, user.id, '/v1/storage/multipart/create', {
-        objectKey, size: MULTIPART_THRESHOLD_BYTES + 1,
-      }))?.status).toBe(409);
-      expect(row).toEqual(generation);
-    }
-    expect((await commit([keys[0]]))?.status).toBe(200);
-    expect(user.bytes_used).toBe(65);
+    const expired = new Date(Date.now() - 1).toISOString();
+    setup.reservations.set(`${user.id}\0${finalized}`, { ...legacy, expires_at: expired });
+    await uploadObject(setup, user.id, abandoned, 64);
+    setup.reservations.get(`${user.id}\0${abandoned}`)!.expires_at = expired;
+    expect((await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: abandoned, size: 64 }],
+    }))?.status).toBe(409);
+
     await sweepOrphans(setup.env, new Date());
-    expect(user.bytes_used).toBe(64);
-    expect(setup.db.objectUsage.get(`${user.id}\0${keys[0]}`)?.size).toBe(64);
-    expect(setup.bucket.objects.get(`u/${user.id}/${keys[0]}`)?.size).toBe(64);
-    expect(setup.db.objectUsage.has(`${user.id}\0${keys[1]}`)).toBe(false);
-    expect(setup.reservations.has(`${user.id}\0${keys[1]}`)).toBe(false);
-    expect(setup.bucket.objects.has(`u/${user.id}/${keys[1]}`)).toBe(false);
+    expect(user.bytes_used).toBe(1);
+    expect(setup.db.objectUsage.get(`${user.id}\0${finalized}`)?.size).toBe(1);
+    expect(setup.bucket.objects.get(`u/${user.id}/${finalized}`)?.size).toBe(1);
+    expect(setup.reservations.get(`${user.id}\0${finalized}`)?.expires_at).toBe(expired);
+    expect(setup.reservations.has(`${user.id}\0${abandoned}`)).toBe(false);
+    expect(setup.bucket.objects.has(`u/${user.id}/${abandoned}`)).toBe(false);
+    expect(await (await commit([abandoned]))!.json()).toMatchObject({ missingObjectKeys: [abandoned] });
   });
 
-  it('collects repeated abandoned overwrites even when immediate R2 cleanup fails', async () => {
+  it('collects repeated abandoned uploads even when immediate R2 cleanup fails', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser();
     const objectKey = 'repeated.enc';
@@ -734,9 +751,6 @@ describe('storage endpoints', () => {
     const r2Key = `u/${user.id}/${objectKey}`;
     const deleteObject = setup.bucket.delete.bind(setup.bucket);
     for (let cycle = 0; cycle < 2; cycle += 1) {
-      await uploadObject(setup, user.id, objectKey, 1);
-      expect((await requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] }))?.status).toBe(200);
-      expect(user.bytes_used).toBe(1);
       await uploadObject(setup, user.id, objectKey, 64);
       setup.reservations.get(key)!.expires_at = new Date(Date.now() - 1).toISOString();
       setup.bucket.delete = async () => { throw new Error('simulated R2 delete failure'); };
@@ -757,8 +771,6 @@ describe('storage endpoints', () => {
     const user = setup.db.addUser();
     const objectKey = 'sweep-wins.enc';
     const commit = () => requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] });
-    await uploadObject(setup, user.id, objectKey, 1);
-    expect((await commit())?.status).toBe(200);
     await uploadObject(setup, user.id, objectKey, 64);
     setup.reservations.get(`${user.id}\0${objectKey}`)!.expires_at = new Date(Date.now() - 1).toISOString();
     const head = setup.bucket.head;
@@ -921,7 +933,73 @@ describe('storage endpoints', () => {
     expect(setup.bucket.objects.has(`u/${otherDeletedUserId}/stale.enc`)).toBe(false);
   });
 
-  it('limits scheduled sweeps to 200 users and resumes the next page on the next run', async () => {
+  it('retries the same deleted-user prefix when the listing consumes the deadline', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const setup = makeEnv();
+      const now = new Date();
+      const uploaded = new Date(now.getTime() - 3 * 3_600_000);
+      const first = 'u/a-deleted/old.enc';
+      const second = 'u/b-deleted/old.enc';
+      setup.bucket.objects.set(first, { size: 1, uploaded });
+      setup.bucket.objects.set(second, { size: 1, uploaded });
+      const list = setup.bucket.list.bind(setup.bucket);
+      vi.spyOn(setup.bucket, 'list').mockImplementationOnce(async (options) => {
+        const page = await list(options);
+        expect(page.delimitedPrefixes).toEqual(['u/a-deleted/']);
+        expect(page.truncated).toBe(true);
+        vi.setSystemTime(now.getTime() + 9 * 60_000);
+        return page;
+      });
+
+      await sweepOrphans(setup.env, now);
+      expect(setup.db.lifecycleSweepState.deleted_prefix_cursor).toBeNull();
+      expect(setup.bucket.objects.has(first)).toBe(true);
+      await sweepOrphans(setup.env, new Date());
+      expect(setup.bucket.deletes).toEqual([first, second]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('excludes overlapping cron invocations and takes over an expired lease', async () => {
+    const setup = makeEnv();
+    setup.db.cronLeases.set('storage-orphans', { holder: 'expired-fixture', expiresAt: Date.now() - 1 });
+    const list = setup.bucket.list.bind(setup.bucket);
+    const listSpy = vi.spyOn(setup.bucket, 'list').mockImplementationOnce(async (options) => {
+      expect(setup.db.cronLeases.get('storage-orphans')?.holder).not.toBe('expired-fixture');
+      await sweepOrphans(setup.env, new Date());
+      expect(listSpy).toHaveBeenCalledOnce();
+      return list(options);
+    });
+    await sweepOrphans(setup.env, new Date());
+    expect(setup.db.cronLeases.size).toBe(0);
+  });
+
+  it('rechecks R2 generation and D1 protection after listing an orphan', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const now = new Date();
+    const old = new Date(now.getTime() - 3 * 3_600_000);
+    const keys = ['changed.enc', 'claimed.enc', 'orphan.enc'];
+    for (const key of keys) setup.bucket.objects.set(`u/${user.id}/${key}`, { size: 4, uploaded: old });
+    const head = setup.bucket.head.bind(setup.bucket);
+    vi.spyOn(setup.bucket, 'head').mockImplementation(async (key) => {
+      if (key.endsWith('/changed.enc')) setup.bucket.objects.set(key, { size: 4, uploaded: now });
+      if (key.endsWith('/claimed.enc')) {
+        setup.db.objectUsage.set(`${user.id}\0claimed.enc`, {
+          user_id: user.id, object_key: 'claimed.enc', size: 4, updated_at: now.toISOString(),
+        });
+      }
+      return head(key);
+    });
+    await sweepOrphans(setup.env, now);
+    expect(setup.bucket.deletes).toEqual([`u/${user.id}/orphan.enc`]);
+    expect(setup.bucket.objects.get(`u/${user.id}/changed.enc`)?.uploaded).toEqual(now);
+    expect(setup.bucket.objects.has(`u/${user.id}/claimed.enc`)).toBe(true);
+  });
+
+  it('checkpoints each user and resumes when the D1 budget is reached', async () => {
     const setup = makeEnv();
     const users = Array.from({ length: 201 }, (_, index) => setup.db.addUser({
       id: `${String(index).padStart(3, '0')}-0000-4000-8000-${String(index).padStart(12, '0')}`,
@@ -929,13 +1007,19 @@ describe('storage endpoints', () => {
     }));
     const oldUploaded = new Date(Date.now() - 3 * 60 * 60 * 1000);
     for (const user of users) setup.bucket.objects.set(`u/${user.id}/old.enc`, { size: 1, uploaded: oldUploaded });
+    const deletedPrefix = 'u/000-0000-4000-8000-000000000000-deleted/late.enc';
+    setup.bucket.objects.set(deletedPrefix, { size: 1, uploaded: oldUploaded });
     const orderedIds = users.map(({ id }) => id).sort();
     const controller = { scheduledTime: Date.now() } as ScheduledController;
 
     await scheduled(controller, setup.env, executionContext());
     const remainingAfterFirstRun = users.filter(({ id }) => setup.bucket.objects.has(`u/${id}/old.enc`));
-    expect(remainingAfterFirstRun.map(({ id }) => id)).toEqual([orderedIds[200]]);
-    expect(setup.db.lifecycleSweepState.user_cursor).toBe(orderedIds[199]);
+    const completed = users.length - remainingAfterFirstRun.length;
+    expect(completed).toBeGreaterThan(0);
+    expect(completed).toBeLessThan(200);
+    expect(setup.bucket.objects.has(deletedPrefix)).toBe(false);
+    expect(remainingAfterFirstRun.map(({ id }) => id)).toEqual(orderedIds.slice(completed));
+    expect(setup.db.lifecycleSweepState.user_cursor).toBe(orderedIds[completed - 1]);
 
     await scheduled(controller, setup.env, executionContext());
     expect(users.some(({ id }) => setup.bucket.objects.has(`u/${id}/old.enc`))).toBe(false);
@@ -950,6 +1034,108 @@ describe('storage endpoints', () => {
     });
     expect(response?.status).toBe(400);
     expect(await errorJson(response)).toMatchObject({ error: { code: 'invalid_request' } });
+  });
+
+  it('caps staging across batches and upload modes without granting capacity to data keys', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic });
+    const max = MANIFEST_QUOTA_ALLOWANCE_BYTES;
+    const key = (index: number) => `manifest-${String(index).padStart(16, '0')}.enc`;
+    const reserve = (objects: Array<{ objectKey: string; size: number }>) =>
+      requestFor(setup, user.id, '/v1/storage/upload-urls', { objects });
+    const multipart = (objectKey: string, size: number) =>
+      requestFor(setup, user.id, '/v1/storage/multipart/create', { objectKey, size });
+
+    const tooMany = Array.from({ length: 200 }, (_, index) => ({ objectKey: key(index), size: max }));
+    expect((await reserve(tooMany))?.status).toBe(413);
+    expect(setup.reservations.size).toBe(0);
+    expect((await reserve([{ objectKey: key(0), size: 1 }, { objectKey: 'data.enc', size: 1 }]))?.status).toBe(413);
+    expect(setup.reservations.size).toBe(0);
+    expect((await multipart('manifest-short.enc', 1))?.status).toBe(413);
+    expect((await reserve([{ objectKey: key(0), size: max - 1 }]))?.status).toBe(200);
+    expect((await multipart(key(1), 2))?.status).toBe(413);
+    const accepted = await multipart(key(1), 1);
+    expect(accepted?.status).toBe(200);
+    const { uploadId } = await accepted!.json() as { uploadId: string };
+    setup.db.multipartUploads.get(uploadId)!.created_at = new Date(Date.now() - 25 * 3_600_000).toISOString();
+    expect((await reserve([{ objectKey: key(2), size: 1 }]))?.status).toBe(413);
+    expect((await reserve([{ objectKey: key(0), size: max - 1 }]))?.status).toBe(200);
+    const aborted = await requestFor(setup, user.id, '/v1/storage/multipart/abort', { objectKey: key(1), uploadId });
+    expect(aborted?.status).toBe(200);
+    expect((await reserve([{ objectKey: key(2), size: 1 }]))?.status).toBe(200);
+  });
+
+  it('charges oversized manifest reservations to the plan across both upload modes', async () => {
+    const setup = makeEnv();
+    const max = MANIFEST_QUOTA_ALLOWANCE_BYTES;
+    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic - (max + 1) });
+    const large = 'manifest-abcdefghijklmnop.enc';
+    const small = 'manifest-qrstuvwxyzABCDEF.enc';
+    const multipart = (objectKey: string, size: number) =>
+      requestFor(setup, user.id, '/v1/storage/multipart/create', { objectKey, size });
+    const reserve = (objectKey: string, size: number) =>
+      requestFor(setup, user.id, '/v1/storage/upload-urls', { objects: [{ objectKey, size }] });
+
+    expect((await reserve('data.enc', 1))?.status).toBe(200);
+    expect((await multipart(large, max + 1))?.status).toBe(413);
+    expect((await multipart(large, max))?.status).toBe(200);
+
+    const otherUser = setup.db.addUser({ bytes_used: user.bytes_used });
+    const accepted = await requestFor(setup, otherUser.id, '/v1/storage/multipart/create', {
+      objectKey: large, size: max + 1,
+    });
+    expect(accepted?.status).toBe(200);
+    expect((await requestFor(setup, otherUser.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: small, size: max }],
+    }))?.status).toBe(200);
+    expect((await requestFor(setup, otherUser.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'data.enc', size: 1 }],
+    }))?.status).toBe(413);
+    expect((await requestFor(setup, otherUser.id, '/v1/storage/multipart/create', {
+      objectKey: 'data.enc', size: 1,
+    }))?.status).toBe(413);
+  });
+
+  it('allows a full-quota manifest swap and then reclaims a finalized data key', async () => {
+    const setup = makeEnv();
+    const quota = TEST_PLAN_QUOTA_BYTES.basic;
+    const user = setup.db.addUser({ bytes_used: quota });
+    const oldManifest = 'manifest-abcdefghijklmnop.enc';
+    const staged = 'manifest-qrstuvwxyzABCDEF.enc';
+    const data = 'old-data.enc';
+    setup.manifestStates.set(user.id, { user_id: user.id, version: 1, object_key: oldManifest, object_size: 3 });
+    setup.bucket.objects.set(`u/${user.id}/${oldManifest}`, { size: 19 });
+    setup.bucket.objects.set(`u/${user.id}/${data}`, { size: 8 });
+    setup.db.objectUsage.set(`${user.id}\0${data}`, {
+      user_id: user.id, object_key: data, size: 8, updated_at: new Date().toISOString(),
+    });
+    const reserve = (objectKey: string, size: number) => requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey, size }],
+    });
+    expect((await reserve('manifest-short.enc', 1))?.status).toBe(413);
+    expect((await reserve('data.enc', 1))?.status).toBe(413);
+    expect((await requestFor(setup, user.id, '/v1/storage/multipart/create', {
+      objectKey: staged, size: MANIFEST_QUOTA_ALLOWANCE_BYTES + 1,
+    }))?.status).toBe(413);
+    await uploadObject(setup, user.id, staged, 4);
+    const applied = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [], manifest: { stagingKey: staged, baseVersion: 1 },
+    });
+    expect(await applied!.json()).toMatchObject({ usage: { bytesUsed: quota + 1 }, manifest: { status: 'applied', version: 2 } });
+
+    const anotherUser = setup.db.addUser({ email: 'another-tenant@example.test' });
+    const foreign = `u/${anotherUser.id}/foreign.enc`;
+    setup.bucket.objects.set(foreign, { size: 9 });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await requestFor(setup, user.id, '/v1/storage/commit', {
+        uploaded: [], deleted: [staged, data, foreign, 'missing.enc'],
+      });
+      expect(response?.status).toBe(200);
+      expect(await response!.json()).toMatchObject({ usage: { bytesUsed: quota - 7 } });
+    }
+    expect(setup.bucket.objects.has(foreign)).toBe(true);
+    expect(setup.bucket.objects.has(`u/${user.id}/${staged}`)).toBe(true);
+    expect((await reserve('data.enc', 7))?.status).toBe(200);
   });
 
   it('applies a first manifest commit at base version 0 using the reserved R2 size', async () => {
@@ -982,13 +1168,13 @@ describe('storage endpoints', () => {
     expect(reuseActiveKey?.status).toBe(400);
   });
 
-  it('replaces the previous manifest, deletes its R2 object, and adjusts usage by HEAD sizes', async () => {
+  it('replaces the previous manifest, deletes its R2 object, and adjusts usage by the staged HEAD and recorded old size', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser({ bytes_used: 17 });
     const previousKey = 'manifest-abcdefghijklmnop.enc';
     const stagingKey = 'manifest-qrstuvwxyzABCDEF.enc';
-    setup.manifestStates.set(user.id, { user_id: user.id, version: 4, object_key: previousKey });
-    setup.bucket.objects.set(`u/${user.id}/${previousKey}`, { size: 17 });
+    setup.manifestStates.set(user.id, { user_id: user.id, version: 4, object_key: previousKey, object_size: 17 });
+    setup.bucket.objects.set(`u/${user.id}/${previousKey}`, { size: 99 });
     setup.bucket.objects.set(`u/${user.id}/${stagingKey}`, { size: 21 });
     setup.reservations.set(`${user.id}\0${stagingKey}`, {
       user_id: user.id,
@@ -1137,6 +1323,35 @@ describe('storage endpoints', () => {
     expect(setup.reservations.has(`${user.id}\0${stageB}`)).toBe(false);
   });
 
+  it('conflicts when a future manifest base version becomes current after the state read', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const firstKey = 'manifest-abcdefghijklmnop.enc';
+    const futureKey = 'manifest-qrstuvwxyzABCDEF.enc';
+    await uploadObject(setup, user.id, firstKey, 5);
+    await uploadObject(setup, user.id, futureKey, 7);
+    const commit = (stagingKey: string, baseVersion: number) => requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [], manifest: { stagingKey, baseVersion },
+    });
+
+    let firstCommit: Response | null = null;
+    const head = setup.bucket.head.bind(setup.bucket);
+    vi.spyOn(setup.bucket, 'head').mockImplementation(async (key) => {
+      if (key === `u/${user.id}/${futureKey}`) firstCommit = await commit(firstKey, 0);
+      return head(key);
+    });
+
+    const futureCommit = await commit(futureKey, 1);
+    expect(await firstCommit!.json()).toMatchObject({ manifest: { status: 'applied', version: 1 } });
+    expect(futureCommit?.status).toBe(200);
+    expect(await futureCommit!.json()).toMatchObject({
+      manifest: { status: 'conflict', version: 1 },
+      usage: { bytesUsed: 5 },
+    });
+    expect(user.bytes_used).toBe(5);
+    expect(setup.manifestStates.get(user.id)).toMatchObject({ object_key: firstKey, object_size: 5 });
+  });
+
   it('rejects manifest aliases or staging keys in uploaded and preserves manifest fields on 413', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic - 1 });
@@ -1174,7 +1389,7 @@ describe('storage endpoints', () => {
     expect(setup.reservations.has(`${user.id}\0${stagingKey}`)).toBe(false);
   });
 
-  it('protects active and committing manifest keys while allowing stale staging deletion', async () => {
+  it('protects active and committing manifest keys while leaving unfinalized cleanup to cron', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser();
     const activeKey = 'manifest-abcdefghijklmnop.enc';
@@ -1195,21 +1410,21 @@ describe('storage endpoints', () => {
     const deleteActive = await requestFor(setup, user.id, '/v1/storage/commit', {
       uploaded: [], deleted: [activeKey],
     });
-    expect(deleteActive?.status).toBe(400);
+    expect(deleteActive?.status).toBe(200);
     expect(setup.bucket.objects.has(`u/${user.id}/${activeKey}`)).toBe(true);
 
     const deleteSameCommit = await requestFor(setup, user.id, '/v1/storage/commit', {
       uploaded: [], deleted: [stagedKey], manifest: { stagingKey: stagedKey, baseVersion: 1 },
     });
-    expect(deleteSameCommit?.status).toBe(400);
+    expect(deleteSameCommit?.status).toBe(200);
     expect(setup.bucket.objects.has(`u/${user.id}/${stagedKey}`)).toBe(true);
 
     const deleteStale = await requestFor(setup, user.id, '/v1/storage/commit', {
       uploaded: [], deleted: [staleKey],
     });
     expect(deleteStale?.status).toBe(200);
-    expect(setup.bucket.objects.has(`u/${user.id}/${staleKey}`)).toBe(false);
-    expect(setup.bucket.objects.has(`u/${user.id}/${activeKey}`)).toBe(true);
+    expect(setup.bucket.objects.has(`u/${user.id}/${staleKey}`)).toBe(true);
+    expect(setup.bucket.objects.has(`u/${user.id}/${stagedKey}`)).toBe(true);
   });
 
   it('deletes the manifest object and state during account deletion', async () => {
@@ -1274,7 +1489,7 @@ describe('storage endpoints', () => {
     expect(setup.reservations.has(`${user.id}\0during-deletion.enc`)).toBe(false);
   });
 
-  it('commits actual HEAD sizes, deduplicates keys, and applies overwrite deltas', async () => {
+  it('commits actual HEAD sizes, deduplicates keys, and rejects overwrites', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser({ bytes_used: 0 });
     const ownKey = `u/${user.id}/file.enc`;
@@ -1305,14 +1520,8 @@ describe('storage endpoints', () => {
     const overwriteReservation = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
       objects: [{ objectKey: 'file.enc', size: 150 }],
     });
-    expect((await put(setup, putRequest((await firstUploadUrl(overwriteReservation)).url, 150)))?.status).toBe(200);
-    const overwrite = await requestFor(setup, user.id, '/v1/storage/commit', {
-      uploaded: ['file.enc'],
-      deleted: [],
-    });
-    expect(overwrite?.status).toBe(200);
-    expect(await overwrite!.json()).toEqual({ usage: { bytesUsed: 150, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic }, missingObjectKeys: [] });
-    expect(setup.db.objectUsage.get(`${user.id}\0file.enc`)?.size).toBe(150);
+    expect(overwriteReservation?.status).toBe(400);
+    expect(setup.db.objectUsage.get(`${user.id}\0file.enc`)?.size).toBe(120);
     expect(setup.bucket.objects.get(`u/${other.id}/file.enc`)?.size).toBe(999);
   });
 
@@ -1347,9 +1556,27 @@ describe('storage endpoints', () => {
     expect(setup.bucket.objects.has(`u/${user.id}/${objectKey}`)).toBe(true);
   });
 
-  it('removes a finalized recommit and its recorded usage when the new size exceeds quota', async () => {
+  it('recommits a same-size finalized key above quota without deleting it', async () => {
     const setup = makeEnv();
-    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic - 1 });
+    const user = setup.db.addUser();
+    const key = 'retained.enc';
+    await uploadObject(setup, user.id, key, 4);
+    const commit = () => requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [key], deleted: [] });
+    expect((await commit())?.status).toBe(200);
+    user.bytes_used = TEST_PLAN_QUOTA_BYTES.basic + 4;
+    const response = await commit();
+    expect(response?.status).toBe(200);
+    expect(await response!.json()).toEqual({
+      usage: { bytesUsed: TEST_PLAN_QUOTA_BYTES.basic + 4, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+      missingObjectKeys: [],
+    });
+    expect(setup.bucket.deletes).toEqual([]);
+    expect(setup.db.objectUsage.get(`${user.id}\0${key}`)?.size).toBe(4);
+  });
+
+  it('keeps a finalized recommit and logs a fixed category when its HEAD size differs', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic + 1 });
     const objectKey = 'finalized-overflow.enc';
     setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
       user_id: user.id,
@@ -1359,13 +1586,15 @@ describe('storage endpoints', () => {
     });
     setup.bucket.objects.set(`u/${user.id}/${objectKey}`, { size: 5 });
 
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const response = await requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] });
 
-    expect(response?.status).toBe(413);
-    expect(await response!.json()).toMatchObject({ rejectedObjectKeys: [objectKey] });
-    expect(setup.bucket.objects.has(`u/${user.id}/${objectKey}`)).toBe(false);
-    expect(setup.db.objectUsage.has(`${user.id}\0${objectKey}`)).toBe(false);
-    expect(user.bytes_used).toBe(TEST_PLAN_QUOTA_BYTES.basic - 3);
+    expect(response?.status).toBe(200);
+    expect(warn.mock.calls).toEqual([['finalized_object_size_mismatch']]);
+    warn.mockRestore();
+    expect(setup.bucket.objects.get(`u/${user.id}/${objectKey}`)?.size).toBe(5);
+    expect(setup.db.objectUsage.get(`${user.id}\0${objectKey}`)?.size).toBe(2);
+    expect(user.bytes_used).toBe(TEST_PLAN_QUOTA_BYTES.basic + 1);
   });
 
   it('allows finalized recommit cleanup after subscription expiry but blocks a new commit', async () => {
@@ -1395,14 +1624,17 @@ describe('storage endpoints', () => {
       user_id: user.id, object_key: objectKey, size: 10, updated_at: new Date().toISOString(),
     });
     setup.bucket.objects.set(`u/${user.id}/${objectKey}`, { size: 10 });
-    setup.bucket.delete = async () => {
-      expect(setup.db.objectUsage.has(`${user.id}\0${objectKey}`)).toBe(false);
+    let trackedAtDelete: boolean | undefined;
+    const deleteObject = vi.spyOn(setup.bucket, 'delete').mockImplementation(async () => {
+      trackedAtDelete = setup.db.objectUsage.has(`${user.id}\0${objectKey}`);
       throw new Error('simulated R2 delete failure');
-    };
+    });
 
     const response = await requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [], deleted: [objectKey] });
 
     expect(response?.status).toBe(200);
+    expect(deleteObject).toHaveBeenCalledExactlyOnceWith([`u/${user.id}/${objectKey}`]);
+    expect(trackedAtDelete).toBe(false);
     expect(user.bytes_used).toBe(0);
     expect(setup.db.objectUsage.has(`${user.id}\0${objectKey}`)).toBe(false);
   });
@@ -1513,7 +1745,7 @@ describe('storage endpoints', () => {
     expect(setup.bucket.deletes).toHaveLength(0);
   });
 
-  it('reports missing uploaded objects idempotently and still rejects overlapping keys', async () => {
+  it('reports missing uploads idempotently and ignores deletion for keys being committed', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser({ bytes_used: 55 });
     const missing = await requestFor(setup, user.id, '/v1/storage/commit', { uploaded: ['missing'], deleted: [] });
@@ -1522,9 +1754,72 @@ describe('storage endpoints', () => {
     expect(user.bytes_used).toBe(55);
     expect(setup.bucket.deletes).toHaveLength(0);
 
+    await uploadObject(setup, user.id, 'same', 4);
     const overlap = await requestFor(setup, user.id, '/v1/storage/commit', { uploaded: ['same'], deleted: ['same'] });
-    expect(overlap?.status).toBe(400);
-    expect(setup.bucket.heads).toHaveLength(1);
+    expect(overlap?.status).toBe(200);
+    expect(setup.bucket.objects.has(`u/${user.id}/same`)).toBe(true);
+    expect(setup.bucket.heads).toEqual([`u/${user.id}/missing`, `u/${user.id}/same`]);
     expect(setup.bucket.deletes).toHaveLength(0);
+  });
+
+  it.each([1, 10])('rejects the entire growth batch when a deletion is recreated with size %s', async (replacementSize) => {
+    const setup = makeEnv();
+    const quota = TEST_PLAN_QUOTA_BYTES.basic;
+    const user = setup.db.addUser({ bytes_used: quota - 10 });
+    const oldKey = 'delete-and-recreate.enc';
+    const newKey = 'waiting-to-commit.enc';
+    const usageKey = `${user.id}\0${oldKey}`;
+    const oldR2Key = `u/${user.id}/${oldKey}`;
+    await uploadObject(setup, user.id, newKey, 10);
+    user.bytes_used = quota;
+    setup.db.objectUsage.set(usageKey, { user_id: user.id, object_key: oldKey, size: 10, updated_at: 'initial' });
+    setup.bucket.objects.set(oldR2Key, { size: 10 });
+    const head = setup.bucket.head.bind(setup.bucket);
+    vi.spyOn(setup.bucket, 'head').mockImplementationOnce(async (key) => {
+      setup.db.objectUsage.set(usageKey, {
+        user_id: user.id, object_key: oldKey, size: replacementSize, updated_at: 'replacement',
+      });
+      setup.bucket.objects.set(oldR2Key, { size: replacementSize });
+      // A concurrent commit also grew another key, keeping aggregate usage equal.
+      setup.db.objectUsage.set(`${user.id}\0unrelated.enc`, {
+        user_id: user.id, object_key: 'unrelated.enc', size: 10 - replacementSize, updated_at: 'replacement',
+      });
+      return head(key);
+    });
+    const response = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [newKey], deleted: [oldKey, 'already-absent.enc'],
+    });
+    expect(response?.status).toBe(409);
+    expect(user.bytes_used).toBe(quota);
+    expect(setup.db.objectUsage.get(usageKey)?.size).toBe(replacementSize);
+    expect(setup.db.objectUsage.has(`${user.id}\0${newKey}`)).toBe(false);
+    expect(setup.reservations.has(`${user.id}\0${newKey}`)).toBe(true);
+    expect(setup.bucket.objects.get(oldR2Key)?.size).toBe(replacementSize);
+    expect(setup.bucket.deletes).toEqual([]);
+  });
+
+  it('does not commit positive growth if quota accounting changes after the initial read', async () => {
+    const setup = makeEnv();
+    const basicQuota = TEST_PLAN_QUOTA_BYTES.basic;
+    const user = setup.db.addUser({ plan: 'plus', bytes_used: basicQuota });
+    const objectKey = 'downgraded.enc';
+    const r2Key = `u/${user.id}/${objectKey}`;
+    await uploadObject(setup, user.id, objectKey, 4);
+    const head = setup.bucket.head.bind(setup.bucket);
+    vi.spyOn(setup.bucket, 'head').mockImplementationOnce(async (key) => {
+      user.plan = 'basic';
+      return head(key);
+    });
+    const commit = () => requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] });
+
+    expect((await commit())?.status).toBe(409);
+    expect(setup.bucket.objects.has(r2Key)).toBe(true);
+    expect(setup.reservations.has(`${user.id}\0${objectKey}`)).toBe(true);
+    expect(setup.db.objectUsage.size).toBe(0);
+    const retry = await commit();
+    expect(retry?.status).toBe(413);
+    expect(await retry!.json()).toMatchObject({ rejectedObjectKeys: [objectKey] });
+    expect(user.bytes_used).toBe(basicQuota);
+    expect(setup.bucket.objects.has(r2Key)).toBe(false);
   });
 });

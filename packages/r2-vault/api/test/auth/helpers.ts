@@ -13,6 +13,7 @@ export interface FakeUser {
   current_period_end: string | null;
   bytes_used: number;
   deletion_started_at: string | null;
+  storage_commit_id?: string;
   tokens_valid_after: number | null;
 }
 
@@ -101,6 +102,8 @@ class FakeStatement {
 export class FakeD1 {
   readonly users = new Map<string, FakeUser>();
   readonly attempts = new Map<string, FakeAttempt>();
+  readonly cronLeases = new Map<string, { holder: string; expiresAt: number }>();
+  readonly checkoutLeases = new Map<string, { user_id: string; expires_at: number }>();
   readonly objectUsage = new Map<string, FakeObjectUsage>();
   readonly multipartUploads = new Map<string, FakeMultipartUploadRow>();
   readonly llmUsage = new Map<string, { month_count: number; monthly_input_chars: number }>();
@@ -122,6 +125,7 @@ export class FakeD1 {
   async batch(statements: FakeStatement[]): Promise<FakeResult[]> {
     const users = copy(this.users);
     const attempts = copy(this.attempts);
+    const checkoutLeases = copy(this.checkoutLeases);
     const objectUsage = copy(this.objectUsage);
     const multipartUploads = copy(this.multipartUploads);
     const llmUsage = copy(this.llmUsage);
@@ -130,6 +134,7 @@ export class FakeD1 {
     } catch (error) {
       this.replaceMap(this.users, users);
       this.replaceMap(this.attempts, attempts);
+      this.replaceMap(this.checkoutLeases, checkoutLeases);
       this.replaceMap(this.objectUsage, objectUsage);
       this.replaceMap(this.multipartUploads, multipartUploads);
       this.replaceMap(this.llmUsage, llmUsage);
@@ -166,6 +171,22 @@ export class FakeD1 {
       results: rows,
       meta: { changes },
     });
+
+    if (normalized.startsWith('with requested as materialized')) {
+      const requests = JSON.parse(String(values[0])) as Array<{ key: string; limit: number }>;
+      const now = Number(values[1]);
+      if (requests.some(({ key, limit }) => {
+        const prior = this.attempts.get(key);
+        return prior && prior.window_started_at > now - 900 && prior.count >= limit;
+      })) return result();
+      for (const { key } of requests) {
+        const prior = this.attempts.get(key);
+        this.attempts.set(key, prior && prior.window_started_at > now - 900
+          ? { ...prior, count: prior.count + 1 }
+          : { count: 1, window_started_at: now });
+      }
+      return result([], requests.length);
+    }
 
     if (normalized.startsWith('select count, window_started_at from login_attempts')) {
       const attempt = this.attempts.get(String(values[0]));
@@ -237,9 +258,34 @@ export class FakeD1 {
         tokens_valid_after: user.tokens_valid_after,
       }] : []);
     }
+    if (normalized === 'select deletion_started_at from users where id = ?') {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{ deletion_started_at: user.deletion_started_at }] : []);
+    }
     if (normalized.startsWith('select email from users where id')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{ email: user.email }] : []);
+    }
+    if (normalized.startsWith('insert into checkout_in_progress')) {
+      const [leaseId, expiresAt, userId] = values;
+      const user = this.users.get(String(userId));
+      if (!user || user.deletion_started_at !== null) return result();
+      this.checkoutLeases.set(String(leaseId), { user_id: user.id, expires_at: Number(expiresAt) });
+      return result([], 1);
+    }
+    if (normalized.startsWith('select 1 as in_progress from checkout_in_progress')) {
+      const [userId, now] = values;
+      return result([...this.checkoutLeases.values()].some((lease) =>
+        lease.user_id === userId && lease.expires_at > Number(now)) ? [{ in_progress: 1 }] : []);
+    }
+    if (normalized.startsWith('delete from checkout_in_progress')) {
+      const [userId, condition] = values;
+      let changes = 0;
+      for (const [id, lease] of this.checkoutLeases) {
+        const matches = normalized.includes('expires_at <= ?') ? lease.expires_at <= Number(condition) : id === condition;
+        if (lease.user_id === userId && matches && this.checkoutLeases.delete(id)) changes++;
+      }
+      return result([], changes);
     }
     if (normalized.startsWith('select stripe_customer_id, stripe_subscription_id from users where id')) {
       const user = this.users.get(String(values[0]));
@@ -261,11 +307,26 @@ export class FakeD1 {
       const next = [...this.users.keys()].sort().find((id) => cursor === null || id > cursor);
       return result(next ? [{ id: next }] : []);
     }
+    if (normalized.startsWith('insert into cron_lease')) {
+      const [name, holder, expiresAt, now] = values;
+      const current = this.cronLeases.get(String(name));
+      if (current && current.expiresAt > Number(now)) return result();
+      this.cronLeases.set(String(name), { holder: String(holder), expiresAt: Number(expiresAt) });
+      return result([], 1);
+    }
+    if (normalized.startsWith('delete from cron_lease')) {
+      const [name, holder] = values.map(String);
+      if (this.cronLeases.get(name)?.holder !== holder) return result();
+      return result([], Number(this.cronLeases.delete(name)));
+    }
     if (normalized.startsWith('select user_cursor, active_user_id, active_user_object_cursor')) {
       return result([{ ...this.lifecycleSweepState }]);
     }
     if (normalized.startsWith('update lifecycle_sweep_state')) {
       const [userCursor, activeUserId, activeObjectCursor, deletedPrefixCursor, activeDeletedPrefix, activeDeletedObjectCursor] = values;
+      const [name, holder, now] = values.slice(6);
+      const current = this.cronLeases.get(String(name));
+      if (!current || current.holder !== holder || current.expiresAt <= Number(now)) return result();
       this.lifecycleSweepState = {
         user_cursor: userCursor === null ? null : String(userCursor),
         active_user_id: activeUserId === null ? null : String(activeUserId),
@@ -436,11 +497,12 @@ export class FakeD1 {
     }
     if (normalized.startsWith('update users set bytes_used')) {
       const uploads = JSON.parse(String(values[0])) as Array<{ objectKey: string; size: number }>;
-      const deleted = JSON.parse(String(values[1])) as string[];
-      const user = this.users.get(String(values[2]));
-      const allowInactive = Number(values[3]) === 1;
+      const deleted = JSON.parse(String(values[1])) as Array<Pick<FakeObjectUsage, 'object_key' | 'size' | 'updated_at'>>;
+      const [, , , commitId, userId, inactive, hasNew, plan, used] = values;
+      const user = this.users.get(String(userId));
+      const allowInactive = Number(inactive) === 1;
       if (
-        !user ||
+        !user || (Number(hasNew) === 1 && (user.plan !== plan || user.bytes_used !== used)) ||
         (normalized.includes('deletion_started_at is null') && user.deletion_started_at !== null) ||
         (normalized.includes("subscription_status in ('active', 'trialing')")
           && user.subscription_status !== 'active' && user.subscription_status !== 'trialing' && !allowInactive)
@@ -448,22 +510,25 @@ export class FakeD1 {
       let delta = 0;
       for (const upload of uploads) {
         const prior = this.objectUsage.get(`${user.id}\0${upload.objectKey}`);
-        delta += upload.size - (prior?.size ?? 0);
+        if (!prior) delta += upload.size;
       }
-      for (const objectKey of deleted) {
-        delta -= this.objectUsage.get(`${user.id}\0${objectKey}`)?.size ?? 0;
+      for (const generation of deleted) {
+        const prior = this.objectUsage.get(`${user.id}\0${generation.object_key}`);
+        if (prior?.size === generation.size && prior.updated_at === generation.updated_at) delta -= prior.size;
       }
       user.bytes_used = Math.max(0, user.bytes_used + delta);
+      user.storage_commit_id = String(commitId);
       return result([{ bytes_used: user.bytes_used, plan: user.plan }], 1);
     }
     if (normalized.startsWith('insert into object_usage')) {
       const [userId, updatedAt, uploadJson] = values;
       const guardUser = this.users.get(String(values[3]));
-      const allowInactive = Number(values[4]) === 1;
-      if (!guardUser || guardUser.deletion_started_at !== null
-        || (guardUser.subscription_status !== 'active' && guardUser.subscription_status !== 'trialing' && !allowInactive)) return result();
+      if (!guardUser || guardUser.storage_commit_id !== values[4]) return result();
       const uploads = JSON.parse(String(uploadJson)) as Array<{ objectKey: string; size: number }>;
+      let inserted = 0;
       for (const upload of uploads) {
+        if (this.objectUsage.has(`${userId}\0${upload.objectKey}`)) continue;
+        inserted += 1;
         this.objectUsage.set(`${userId}\0${upload.objectKey}`, {
           user_id: String(userId),
           object_key: upload.objectKey,
@@ -471,25 +536,29 @@ export class FakeD1 {
           updated_at: String(updatedAt),
         });
       }
-      return result([], uploads.length);
+      return result([], inserted);
     }
     if (normalized.startsWith('delete from object_usage')) {
       const [userId, deletedJson] = values;
       const guardUser = this.users.get(String(values[2]));
-      const allowInactive = Number(values[3]) === 1;
-      if (!guardUser || guardUser.deletion_started_at !== null
-        || (guardUser.subscription_status !== 'active' && guardUser.subscription_status !== 'trialing' && !allowInactive)) return result();
-      const deleted = JSON.parse(String(deletedJson)) as string[];
-      let changes = 0;
-      for (const objectKey of deleted) {
-        if (this.objectUsage.delete(`${userId}\0${objectKey}`)) changes += 1;
-      }
-      return result([], changes);
+      if (!guardUser || guardUser.storage_commit_id !== values[3]) return result();
+      const deleted = JSON.parse(String(deletedJson)) as Array<Pick<FakeObjectUsage, 'object_key' | 'size' | 'updated_at'>>;
+      const removed = deleted.flatMap((generation) => {
+        const key = `${userId}\0${generation.object_key}`;
+        const prior = this.objectUsage.get(key);
+        if (prior?.size !== generation.size || prior.updated_at !== generation.updated_at) return [];
+        this.objectUsage.delete(key);
+        return [generation.object_key];
+      });
+      return result(removed.map((object_key) => ({ object_key })), removed.length);
     }
     if (normalized.startsWith('delete from users where id')) {
       const id = String(values[0]);
       const changed = this.users.delete(id);
       if (changed) {
+        for (const [leaseId, lease] of this.checkoutLeases) {
+          if (lease.user_id === id) this.checkoutLeases.delete(leaseId);
+        }
         for (const [key, usage] of this.objectUsage) {
           if (usage.user_id === id) this.objectUsage.delete(key);
         }
@@ -634,10 +703,12 @@ export class FakeBucket {
     return size;
   }
 
-  async head(key: string): Promise<{ size: number } | null> {
+  async head(key: string) {
     this.heads.push(key);
     const object = this.objects.get(key);
-    return object ? { size: object.size } : null;
+    if (!object) return null;
+    const uploaded = object.uploaded ?? new Date(0);
+    return { key, size: object.size, uploaded, etag: String(object.size), version: String(uploaded.getTime()) };
   }
 
   async delete(keys: string | string[]): Promise<void> {
@@ -648,7 +719,7 @@ export class FakeBucket {
   }
 
   async list(options: { prefix?: string; limit?: number; cursor?: string; delimiter?: string; startAfter?: string } = {}): Promise<{
-    objects: Array<{ key: string; uploaded: Date }>;
+    objects: Array<{ key: string; uploaded: Date; etag: string; version: string }>;
     delimitedPrefixes: string[];
     truncated: boolean;
     cursor?: string;
@@ -676,7 +747,11 @@ export class FakeBucket {
       .filter((key) => key.startsWith(prefix) && (!after || key > after))
       .sort();
     const pageKeys = keys.slice(0, limit);
-    const objects = pageKeys.map((key) => ({ key, uploaded: this.objects.get(key)?.uploaded ?? new Date() }));
+    const objects = pageKeys.map((key) => {
+      const object = this.objects.get(key)!;
+      const uploaded = object.uploaded ?? new Date(0);
+      return { key, uploaded, etag: String(object.size), version: String(uploaded.getTime()) };
+    });
     const truncated = keys.length > limit;
     return {
       objects,

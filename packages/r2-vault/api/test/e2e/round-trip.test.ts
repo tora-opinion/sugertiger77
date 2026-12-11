@@ -21,12 +21,20 @@ import {
   type RouterHarness,
 } from './helpers.js';
 
-const stripeState = vi.hoisted(() => ({ calls: [] as string[] }));
+const stripeState = vi.hoisted(() => ({ calls: [] as string[], liveAfterCancel: false }));
 
 vi.mock('stripe', () => ({
   default: class FakeStripe {
     static createFetchHttpClient(): object { return {}; }
     static createSubtleCryptoProvider(): object { return {}; }
+
+    readonly checkout = { sessions: {
+      list: async () => {
+        stripeState.calls.push('list-checkout');
+        return { data: [{ id: 'cs_e2e_fake', customer: 'cus_e2e_fake', status: 'open' }], has_more: false };
+      },
+      expire: async (id: string) => { stripeState.calls.push(`expire:${id}`); },
+    } };
 
     readonly subscriptions = {
       retrieve: async (id: string) => {
@@ -39,7 +47,10 @@ vi.mock('stripe', () => ({
       },
       list: async () => {
         stripeState.calls.push('list');
-        return { data: [], has_more: false };
+        return {
+          data: stripeState.liveAfterCancel ? [{ id: 'sub_e2e_fake', customer: 'cus_e2e_fake', status: 'active' }] : [],
+          has_more: false,
+        };
       },
     };
 
@@ -53,6 +64,7 @@ const API_BASE = 'https://api.example.test';
 
 beforeEach(() => {
   stripeState.calls.length = 0;
+  stripeState.liveAfterCancel = false;
   vi.stubGlobal('fetch', async () => {
     throw new Error('unexpected outbound network request in r2-vault E2E test');
   });
@@ -567,7 +579,30 @@ describe('real router + core end-to-end round trips', () => {
     expect(deletion.status).toBe(204);
     expect(r2KeysForUser(harness, account.userId)).toEqual([]);
     expect(harness.storageManifestStates.has(account.userId)).toBe(false);
-    expect(stripeState.calls).toEqual(['retrieve:sub_e2e_fake', 'cancel:sub_e2e_fake', 'list']);
+    expect(stripeState.calls).toEqual([
+      'list-checkout', 'expire:cs_e2e_fake', 'retrieve:sub_e2e_fake', 'cancel:sub_e2e_fake', 'list', 'list',
+    ]);
+  });
+
+  it('preserves account data when Stripe still reports a live subscription', async () => {
+    const harness = makeRouterHarness();
+    const account = await registerAndLogin(harness, 'live-subscription@e2e.invalid');
+    const user = harness.db.users.get(account.userId)!;
+    user.stripe_customer_id = 'cus_e2e_fake';
+    user.stripe_subscription_id = 'sub_e2e_fake';
+    stripeState.liveAfterCancel = true;
+    const object = `u/${account.userId}/data.enc`;
+    harness.bucket.objects.set(object, { size: 4 });
+
+    const deletion = await harness.routerFetch(`${API_BASE}/v1/account`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${account.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'e2e-fixture-password-only' }),
+    });
+    expect(deletion.status).toBe(502);
+    expect(harness.db.users.get(account.userId)?.deletion_started_at).toEqual(expect.any(String));
+    expect(harness.bucket.objects.has(object)).toBe(true);
+    expect(harness.bucket.deletes).toEqual([]);
   });
 
   it('keeps object keys and multipart upload IDs scoped to their registering tenant', async () => {
@@ -630,4 +665,3 @@ async function createSubscriptionStoreForTest(
   const { createSubscriptionStore } = await import('../../src/auth/index.js');
   await createSubscriptionStore(harness.env).update(userId, { plan: 'basic', status });
 }
-

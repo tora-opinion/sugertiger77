@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cancelStripeSubscriptionsForAccount } from '../../src/billing/index.js';
 import { authenticate, createAuthHandler, createSubscriptionStore, handleAuth } from '../../src/auth/index.js';
 import {
   bearer,
@@ -282,6 +283,23 @@ describe('auth endpoints', () => {
     expect((await handler(deleteAccountRequest(token, wrong, ip), setup.env, executionContext()))?.status).toBe(429);
   });
 
+  it('reserves deletion attempts before PBKDF2 under concurrent requests', async () => {
+    const { token } = await registerUser(setup.env, 'parallel-deletion@example.test', PASSWORD);
+    const handler = createAuthHandler();
+    const wrong = JSON.stringify({ password: 'incorrect fixture password' });
+    const deriveBits = vi.spyOn(crypto.subtle, 'deriveBits');
+    try {
+      const responses = await Promise.all(Array.from({ length: 12 }, () =>
+        handler(deleteAccountRequest(token, wrong, '192.0.2.51'), setup.env, executionContext()),
+      ));
+      expect(responses.filter((response) => response?.status === 401)).toHaveLength(5);
+      expect(responses.filter((response) => response?.status === 429)).toHaveLength(7);
+      expect(deriveBits).toHaveBeenCalledTimes(5);
+    } finally {
+      deriveBits.mockRestore();
+    }
+  });
+
   it('runs dummy PBKDF2 for invalid stored hashes and missing accounts', async () => {
     const { userId, token } = await registerUser(setup.env, 'dummy@example.test', PASSWORD);
     setup.db.users.get(userId)!.password_hash = 'invalid simulated hash';
@@ -399,6 +417,42 @@ describe('auth endpoints', () => {
     const { token: retryToken } = await login!.json() as { token: string };
     const retry = createAuthHandler({ cancelStripeSubscriptions: async () => {} });
     expect((await retry(deleteAccountRequest(retryToken), setup.env, executionContext()))?.status).toBe(204);
+  });
+
+  it('preserves a linked account when the Stripe secret is missing', async () => {
+    const { userId, token } = await registerUser(setup.env, 'linked-stripe@example.test', PASSWORD);
+    const user = setup.db.users.get(userId)!;
+    user.stripe_customer_id = 'cus_linked';
+    setup.env.STRIPE_SECRET_KEY = '';
+    const key = `u/${userId}/keep`;
+    setup.bucket.objects.set(key, { size: 7 });
+    const handler = createAuthHandler({ cancelStripeSubscriptions: cancelStripeSubscriptionsForAccount });
+
+    expect((await handler(deleteAccountRequest(token), setup.env, executionContext()))?.status).toBe(502);
+    expect(setup.db.users.has(userId)).toBe(true);
+    expect(user.deletion_started_at).not.toBeNull();
+    expect(setup.bucket.objects.has(key)).toBe(true);
+  });
+
+  it('retries account deletion after a crashed Checkout lease expires', async () => {
+    const { userId, token } = await registerUser(setup.env, 'leased-checkout@example.test', PASSWORD);
+    const lease = { user_id: userId, expires_at: Date.now() + 60_000 };
+    setup.db.checkoutLeases.set('checkout-crash', lease);
+    const key = `u/${userId}/keep`;
+    setup.bucket.objects.set(key, { size: 7 });
+    const handler = createAuthHandler({ cancelStripeSubscriptions: cancelStripeSubscriptionsForAccount });
+
+    expect((await handler(deleteAccountRequest(token), setup.env, executionContext()))?.status).toBe(502);
+    expect(setup.bucket.objects.has(key)).toBe(true);
+    expect(setup.db.users.get(userId)?.deletion_started_at).not.toBeNull();
+
+    lease.expires_at = Date.now();
+    const login = await postAuth(setup.env, '/v1/auth/login', { email: 'leased-checkout@example.test', password: PASSWORD });
+    expect(login?.status).toBe(200);
+    const { token: retryToken } = await login!.json() as { token: string };
+    expect((await handler(deleteAccountRequest(retryToken), setup.env, executionContext()))?.status).toBe(204);
+    expect(setup.db.checkoutLeases.size).toBe(0);
+    expect(setup.bucket.objects.has(key)).toBe(false);
   });
 
   it('preserves the account and multipart record when R2 abort fails during deletion', async () => {

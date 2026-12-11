@@ -9,6 +9,7 @@ vi.mock('r2-vault-contracts', () => {
   const partSize = (size: number) => Math.max(4, Math.ceil(size / 100) * 4);
   return {
     MANIFEST_OBJECT_KEY: 'manifest.enc',
+    MANIFEST_QUOTA_ALLOWANCE_BYTES: 64 * 1024 ** 2,
     MULTIPART_THRESHOLD_BYTES: 64 * 1024 ** 2,
     MULTIPART_MAX_OBJECT_BYTES: 10_000 * 90 * 1024 ** 2,
     multipartPartSize: partSize,
@@ -308,14 +309,131 @@ describe('multipart storage endpoints', () => {
       parts.push({ partNumber: item.partNumber, etag: result.etag });
     }
     setup.bucket.completeSizeOverrides.set(upload.uploadId, 99);
+    const deleteObject = setup.bucket.delete.bind(setup.bucket);
+    let statusAtDelete: string | undefined;
+    vi.spyOn(setup.bucket, 'delete').mockImplementation(async (keys) => {
+      statusAtDelete = setup.db.multipartUploads.get(upload.uploadId)?.status;
+      await deleteObject(keys);
+    });
 
     const complete = await postFor(setup, user.id, '/v1/storage/multipart/complete', {
       objectKey: 'wrong-size.enc', uploadId: upload.uploadId, parts,
     });
     expect(complete?.status).toBe(400);
     expect(await complete!.json()).toMatchObject({ error: { code: 'invalid_request' } });
+    expect(statusAtDelete).toBe('pending');
     expect(setup.bucket.objects.has(`u/${user.id}/wrong-size.enc`)).toBe(false);
     expect(setup.db.multipartUploads.get(upload.uploadId)?.status).toBe('aborted');
+  });
+
+  it.each(['reserved', 'uploaded'])('preserves a newer %s generation after abort releases a mismatched multipart key', async (state) => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const objectKey = 'multipart-replacement.enc';
+    const r2Key = `u/${user.id}/${objectKey}`;
+    const { uploadId } = await createUpload(setup, user.id, objectKey, 4);
+    const partResponse = await partUrls(setup, user.id, objectKey, uploadId, [1]);
+    const { urls } = await partResponse!.json() as { urls: Array<{ url: string }> };
+    const part = await putPart(setup, urls[0]!.url, '4');
+    const { etag } = await part!.json() as { etag: string };
+    setup.bucket.completeSizeOverrides.set(uploadId, 99);
+
+    const prepare = setup.db.prepare.bind(setup.db);
+    let pendingReads = 0;
+    let abortStatus: number | undefined;
+    let reservationStatus: number | undefined;
+    let putStatus: number | undefined;
+    vi.spyOn(setup.db, 'prepare').mockImplementation((sql) => {
+      const statement = prepare(sql);
+      if (!sql.includes('WHERE upload_id = ? AND user_id = ? AND object_key = ?') || ++pendingReads !== 2) return statement;
+      const first = statement.first.bind(statement);
+      statement.first = async <T = Record<string, unknown>>() => {
+        // Release the key after the cleanup lookup has seen the pending row.
+        const pending = await first<T>();
+        const abort = await postFor(setup, user.id, '/v1/storage/multipart/abort', { objectKey, uploadId });
+        abortStatus = abort?.status;
+        const reservation = await postFor(setup, user.id, '/v1/storage/upload-urls', {
+          objects: [{ objectKey, size: 3 }],
+        });
+        reservationStatus = reservation?.status;
+        if (state === 'uploaded' && reservation?.ok) {
+          const { urls: replacements } = await reservation.json() as { urls: Array<{ url: string }> };
+          putStatus = (await putPart(setup, replacements[0]!.url, '3'))?.status;
+        }
+        return pending;
+      };
+      return statement;
+    });
+    const deleteObject = vi.spyOn(setup.bucket, 'delete');
+
+    const complete = await postFor(setup, user.id, '/v1/storage/multipart/complete', {
+      objectKey, uploadId, parts: [{ partNumber: 1, etag }],
+    });
+
+    expect(abortStatus).toBe(200);
+    expect(reservationStatus).toBe(200);
+    if (state === 'uploaded') expect(putStatus).toBe(200);
+    expect(deleteObject).not.toHaveBeenCalled();
+    expect(complete?.status).toBe(404);
+    expect(setup.bucket.objects.get(r2Key)?.size).toBe(state === 'uploaded' ? 3 : 99);
+  });
+
+  it('keeps an expired pending key exclusive while multipart completion is in flight', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const objectKey = 'expires-during-complete.enc';
+    const { uploadId } = await createUpload(setup, user.id, objectKey, 4);
+    const response = await partUrls(setup, user.id, objectKey, uploadId, [1]);
+    const { urls } = await response!.json() as { urls: Array<{ url: string }> };
+    const part = await putPart(setup, urls[0]!.url, '4');
+    const { etag } = await part!.json() as { etag: string };
+    const resume = setup.bucket.resumeMultipartUpload.bind(setup.bucket);
+    const wrapped = vi.spyOn(setup.bucket, 'resumeMultipartUpload').mockImplementation((key, id) => {
+      const upload = resume(key, id);
+      return {
+        ...upload,
+        complete: async (parts) => {
+          // complete has already passed requireMultipartAccess.
+          setup.db.multipartUploads.get(uploadId)!.created_at = new Date(Date.now() - 25 * 3_600_000).toISOString();
+          const single = await postFor(setup, user.id, '/v1/storage/upload-urls', { objects: [{ objectKey, size: 4 }] });
+          expect(single?.status).toBe(409);
+          const otherMultipart = await postFor(setup, user.id, '/v1/storage/multipart/create', { objectKey, size: 4 });
+          expect(otherMultipart?.status).toBe(409);
+          const commit = await postFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] });
+          expect(commit?.status).toBe(200);
+          expect(await commit!.json()).toMatchObject({ missingObjectKeys: [objectKey] });
+          expect(setup.db.objectUsage.size).toBe(0);
+
+          // A legacy direct-to-R2 reservation may overlap a pending multipart
+          // row created by an earlier API version. It must not finalize either.
+          const legacyKey = `${user.id}\0${objectKey}`;
+          const r2Key = `u/${user.id}/${objectKey}`;
+          const now = new Date();
+          setup.reservations.set(legacyKey, {
+            user_id: user.id, object_key: objectKey, reserved_size: 4,
+            created_at: now.toISOString(), expires_at: new Date(now.getTime() + 60_000).toISOString(),
+          });
+          setup.bucket.objects.set(r2Key, { size: 4, uploaded: now });
+          const legacyCommit = await postFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] });
+          expect(legacyCommit?.status).toBe(409);
+          expect(setup.db.objectUsage.size).toBe(0);
+          setup.reservations.delete(legacyKey);
+          setup.bucket.objects.delete(r2Key);
+          return upload.complete(parts);
+        },
+      };
+    });
+    try {
+      const completed = await postFor(setup, user.id, '/v1/storage/multipart/complete', {
+        objectKey, uploadId, parts: [{ partNumber: 1, etag }],
+      });
+      expect(completed?.status).toBe(200);
+    } finally {
+      wrapped.mockRestore();
+    }
+    const committed = await postFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] });
+    expect(committed?.status).toBe(200);
+    expect(setup.db.objectUsage.get(`${user.id}\0${objectKey}`)?.size).toBe(4);
   });
 
   it('reserves recent pending capacity, caps pending uploads at ten, and ignores expired reservations', async () => {
@@ -360,15 +478,15 @@ describe('multipart storage endpoints', () => {
     expect(setup.reservations.get(`${expired.id}\0new.enc`)).toEqual(expiredSinglePut);
   });
 
-  it('reserves only the growth of a multipart overwrite', async () => {
+  it('rejects multipart reservations for finalized keys at every quota boundary', async () => {
     const setup = makeEnv();
     const gib = 1024 ** 3;
     const objectKey = 'large-overwrite.enc';
     for (const { used, requested, status } of [
-      { used: 90 * gib, requested: 50 * gib, status: 200 },
-      { used: 100 * gib, requested: 50 * gib, status: 200 },
-      { used: 90 * gib, requested: 60 * gib, status: 200 },
-      { used: 90 * gib + 1, requested: 60 * gib, status: 413 },
+      { used: 90 * gib, requested: 50 * gib, status: 400 },
+      { used: 100 * gib, requested: 50 * gib, status: 400 },
+      { used: 90 * gib, requested: 60 * gib, status: 400 },
+      { used: 90 * gib + 1, requested: 60 * gib, status: 400 },
     ]) {
       const user = setup.db.addUser({ bytes_used: used });
       setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
@@ -379,23 +497,39 @@ describe('multipart storage endpoints', () => {
     }
   });
 
-  it('does not credit a pending multipart shrink toward other reservations', async () => {
+  it('rejects multipart completion before invoking R2 when the pending key is now finalized', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser({ bytes_used: 4 });
+    const objectKey = 'pending-now-finalized.enc';
+    const upload = await createUpload(setup, user.id, objectKey, 4);
+    const r2Key = `u/${user.id}/${objectKey}`;
+    setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
+      user_id: user.id, object_key: objectKey, size: 4, updated_at: new Date().toISOString(),
+    });
+    setup.bucket.objects.set(r2Key, { size: 4 });
+    const response = await postFor(setup, user.id, '/v1/storage/multipart/complete', {
+      objectKey, uploadId: upload.uploadId, parts: [{ partNumber: 1, etag: 'fixture' }],
+    });
+    expect(response?.status).toBe(400);
+    expect(await response!.json()).toEqual({
+      error: { code: 'invalid_request', message: 'finalized object key cannot be reused' },
+    });
+    expect(setup.bucket.completedUploadIds).toEqual([]);
+    expect(setup.bucket.objects.get(r2Key)?.size).toBe(4);
+  });
+
+  it('charges a new multipart reservation against remaining capacity', async () => {
     const setup = makeEnv();
     const gib = 1024 ** 3;
     const user = setup.db.addUser({ bytes_used: 90 * gib });
-    const objectKey = 'old.enc';
-    setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
-      user_id: user.id, object_key: objectKey, size: 50 * gib, updated_at: new Date().toISOString(),
-    });
-    const shrink = await createUpload(setup, user.id, objectKey, gib);
-    const firstGrowth = await createUpload(setup, user.id, 'first.enc', 10 * gib);
+    const pending = await createUpload(setup, user.id, 'pending.enc', gib);
     const rejected = await postFor(setup, user.id, '/v1/storage/multipart/create', {
       objectKey: 'second.enc', size: 10 * gib,
     });
     expect(rejected?.status).toBe(413);
     expect(await rejected!.json()).toMatchObject({ error: { code: 'quota_exceeded' } });
-    expect([...setup.db.multipartUploads.keys()]).toEqual([shrink.uploadId, firstGrowth.uploadId]);
-    expect(setup.bucket.multipartUploads.size).toBe(2);
+    expect([...setup.db.multipartUploads.keys()]).toEqual([pending.uploadId]);
+    expect(setup.bucket.multipartUploads.size).toBe(1);
     expect(user.bytes_used).toBe(90 * gib);
   });
 
@@ -404,14 +538,9 @@ describe('multipart storage endpoints', () => {
     const gib = 1024 ** 3;
     const user = setup.db.addUser({ bytes_used: 90 * gib });
     const now = new Date().toISOString();
-    for (const objectKey of ['pending.enc', 'completed-put.enc']) {
-      setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
-        user_id: user.id, object_key: objectKey, size: 40 * gib, updated_at: now,
-      });
-    }
     const shrink = await createUpload(setup, user.id, 'pending.enc', gib);
     setup.reservations.set(`${user.id}\0completed-put.enc`, {
-      user_id: user.id, object_key: 'completed-put.enc', reserved_size: 42 * gib,
+      user_id: user.id, object_key: 'completed-put.enc', reserved_size: gib,
       id: 'completed-put', created_at: now, expires_at: now, put_started_at: now, put_at: now,
     });
 
@@ -434,7 +563,7 @@ describe('multipart storage endpoints', () => {
     expect(setup.reservations.has(`${user.id}\0concurrent.enc`)).toBe(true);
   });
 
-  it('does not credit the requested multipart shrink when already over quota', async () => {
+  it('rejects overwriting a finalized multipart key when already over quota', async () => {
     const setup = makeEnv();
     const gib = 1024 ** 3;
     const user = setup.db.addUser({ bytes_used: 100 * gib + 1 });
@@ -443,8 +572,8 @@ describe('multipart storage endpoints', () => {
       user_id: user.id, object_key: objectKey, size: 50 * gib, updated_at: new Date().toISOString(),
     });
     const rejected = await postFor(setup, user.id, '/v1/storage/multipart/create', { objectKey, size: gib });
-    expect(rejected?.status).toBe(413);
-    expect(await rejected!.json()).toMatchObject({ error: { code: 'quota_exceeded' } });
+    expect(rejected?.status).toBe(400);
+    expect(await rejected!.json()).toMatchObject({ error: { code: 'invalid_request' } });
     expect(setup.db.multipartUploads.size).toBe(0);
     expect(setup.bucket.multipartUploads.size).toBe(0);
   });

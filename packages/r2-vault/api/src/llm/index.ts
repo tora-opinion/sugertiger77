@@ -135,7 +135,7 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
 
     const validation = validateRequest(parsedBody.value);
     if (!validation.ok) {
-      return errorResponse('invalid_request', 'Invalid request', 400);
+      return errorResponse('invalid_request', validation.message ?? 'Invalid request', 400);
     }
 
     const now = readClock(deps.clock);
@@ -444,7 +444,7 @@ async function readRequestBody(
 
 function validateRequest(
   value: unknown,
-): { ok: true; value: { items: LlmClassifyItem[] } } | { ok: false } {
+): { ok: true; value: { items: LlmClassifyItem[] } } | { ok: false; message?: string } {
   if (!isRecord(value) || !Array.isArray(value.items) || value.items.length > 100) {
     return { ok: false };
   }
@@ -473,7 +473,9 @@ function validateRequest(
       return { ok: false };
     }
     inputChars += parentDir.length + ext.length;
-    if (inputChars > MAX_REQUEST_INPUT_CHARS) return { ok: false };
+    if (inputChars > MAX_REQUEST_INPUT_CHARS) {
+      return { ok: false, message: `Total input exceeds ${MAX_REQUEST_INPUT_CHARS} characters` };
+    }
     items.push({ ext, size, parentDir });
   }
   return { ok: true, value: { items } };
@@ -740,7 +742,7 @@ function inputCharacterCount(items: readonly LlmClassifyItem[]): number {
 }
 
 function isAllowedParentDirectory(parentDir: string): boolean {
-  if (/documents and settings/i.test(parentDir)) return false;
+  // The server cannot tell whether the last segment of a relative path is a folder name.
   if (parentDir === '~' || /^~[\\/]/.test(parentDir)) return true;
   if (parentDir.startsWith('~')) return false;
   return !/^(?:[\\/]|[a-z]:)/i.test(parentDir);
@@ -749,7 +751,7 @@ function isAllowedParentDirectory(parentDir: string): boolean {
 function hasUnredactedUserSegment(parentDir: string): boolean {
   const segments = parentDir.split(/[\\/]+/).filter((segment) => segment.length > 0);
   return segments.some((segment, index) => {
-    if (segment.toLowerCase() !== 'users' && segment.toLowerCase() !== 'home') return false;
+    if (!['users', 'home', 'documents and settings'].includes(segment.toLowerCase())) return false;
     const username = segments[index + 1];
     return username !== undefined && username !== '~';
   });
