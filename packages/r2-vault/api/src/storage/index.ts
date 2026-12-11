@@ -3,7 +3,7 @@ import {
   MULTIPART_MAX_OBJECT_BYTES,
   MANIFEST_OBJECT_KEY,
   PLAN_QUOTA_BYTES,
-  SINGLE_PUT_MAX_BYTES,
+  MULTIPART_THRESHOLD_BYTES,
   isSubscriptionUsable,
   multipartPartCount,
   multipartPartSize,
@@ -14,20 +14,34 @@ import type { Env } from '../env.js';
 
 const MAX_BATCH_SIZE = 500;
 const URL_TTL_SECONDS = 900;
-const MANIFEST_URL_TTL_SECONDS = 300;
+const UPLOAD_RESERVATION_TTL_MS = 60 * 60 * 1000;
+const COMMIT_GRACE_MS = 60 * 60 * 1000;
+const PUT_CLAIM_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const MULTIPART_URL_TTL_SECONDS = 60 * 60;
 const MULTIPART_PENDING_WINDOW_MS = 24 * 60 * 60 * 1000;
 const ORPHAN_GRACE_MS = 2 * 60 * 60 * 1000;
 export const MAX_SWEEP_USERS_PER_RUN = 200;
 export const MAX_SWEEP_OBJECTS_PER_RUN = 1_000;
 const MAX_SWEEP_MULTIPARTS_PER_RUN = 100;
+const MAX_SWEEP_COMPLETED_UPLOADS_PER_RUN = 100;
 const SWEEP_PAGE_SIZE = 1_000;
 const MAX_PENDING_MULTIPARTS = 10;
 const MAX_MULTIPART_ETAG_LENGTH = 1024;
 const MULTIPART_PART_DOMAIN = 'r2-vault/multipart-part/v1';
+const OBJECT_PUT_DOMAIN = 'r2-vault/object-put/v1';
+const OBJECT_PUT_PATH = '/v1/storage/object';
 const OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}(?:\.enc)?$/;
 const MANIFEST_STAGING_KEY_PATTERN = /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const COMPLETED_GENERATIONS_EXIST = `NOT EXISTS (
+  SELECT 1 FROM json_each(?) AS generation WHERE NOT EXISTS (
+    SELECT 1 FROM upload_reservations WHERE user_id = ?
+      AND object_key = json_extract(generation.value, '$.object_key')
+      AND id IS json_extract(generation.value, '$.id')
+      AND created_at = json_extract(generation.value, '$.created_at')
+      AND put_at = json_extract(generation.value, '$.put_at')
+  )
+)`;
 const encoder = new TextEncoder();
 
 type StorageErrorCode = 'invalid_request' | 'unauthorized' | 'subscription_inactive' | 'quota_exceeded' | 'rate_limited' | 'not_found' | 'internal';
@@ -65,11 +79,21 @@ interface MultipartReservationRow {
   pending_count: number;
   pending_bytes: number;
   single_put_bytes: number;
+  prior_size: number;
+  key_busy: number;
 }
 
 interface UploadReservationRow {
   object_key: string;
   reserved_size: number;
+  id: string | null;
+  created_at: string;
+  put_at: string | null;
+  put_started_at: string | null;
+}
+
+interface ObjectPutReservationRow extends UploadReservationRow {
+  expires_at: string;
 }
 
 interface ObjectSizeRow {
@@ -92,8 +116,10 @@ interface LifecycleSweepStateRow {
   active_deleted_object_cursor: string | null;
 }
 
-interface ExpiredUploadReservationRow extends UploadReservationRow {
+interface ExpiredUploadReservationRow {
   user_id: string;
+  object_key: string;
+  reserved_size: number;
   created_at: string;
   expires_at: string;
 }
@@ -101,6 +127,15 @@ interface ExpiredUploadReservationRow extends UploadReservationRow {
 interface CurrentUploadReservationRow {
   reserved_size: number;
   created_at: string;
+  expires_at: string;
+}
+
+interface AbandonedUploadRow {
+  user_id: string;
+  object_key: string;
+  id: string | null;
+  created_at: string;
+  put_at: string;
   expires_at: string;
 }
 
@@ -187,11 +222,9 @@ async function presign(
   env: Env,
   userId: string,
   objectKey: string,
-  method: 'PUT' | 'GET',
-  ttlSeconds = URL_TTL_SECONDS,
 ): Promise<string> {
-  const url = `https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${env.R2_BUCKET_NAME}/u/${userId}/${objectKey}?X-Amz-Expires=${ttlSeconds}`;
-  const signed = await client.sign(url, { method, aws: { signQuery: true } });
+  const url = `https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${env.R2_BUCKET_NAME}/u/${userId}/${objectKey}?X-Amz-Expires=${URL_TTL_SECONDS}`;
+  const signed = await client.sign(url, { method: 'GET', aws: { signQuery: true } });
   return signed.url;
 }
 
@@ -207,7 +240,7 @@ async function deleteExpiredOversizedObjects(env: Env, reservations: ExpiredUplo
 
       const current = await env.DB.prepare(
         `SELECT reserved_size, created_at, expires_at FROM upload_reservations
-         WHERE user_id = ? AND object_key = ?`,
+         WHERE user_id = ? AND object_key = ? AND id IS NULL`,
       ).bind(reservation.user_id, reservation.object_key).first<CurrentUploadReservationRow>();
       if (
         !current || current.reserved_size !== reservation.reserved_size ||
@@ -231,7 +264,7 @@ function parseUploadRequest(value: unknown): UploadUrlsRequest {
       typeof item.size !== 'number' ||
       !Number.isSafeInteger(item.size) ||
       item.size < 1 ||
-      item.size > SINGLE_PUT_MAX_BYTES
+      item.size > MULTIPART_THRESHOLD_BYTES
     ) {
       throw new StorageError(400, 'invalid_request', 'invalid object size; use multipart upload for larger objects');
     }
@@ -258,89 +291,128 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
     throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
   }
 
-  const quotaBytes = quotaFor(user.plan);
   const now = new Date();
   const nowIso = now.toISOString();
-  const reservationExpiresAt = new Date(now.getTime() + 60 * 60 * 1000).toISOString();
+  const reservationExpiresAt = new Date(now.getTime() + UPLOAD_RESERVATION_TTL_MS).toISOString();
   const multipartCutoff = new Date(now.getTime() - MULTIPART_PENDING_WINDOW_MS).toISOString();
-  const canonicalObjectKeys = [...new Set(request.objects.map((object) => object.objectKey))];
+  const byObjectKey = new Map<string, UploadUrlsRequest['objects'][number]>();
+  for (const object of request.objects) {
+    const previous = byObjectKey.get(object.objectKey);
+    if (previous && previous.size !== object.size) {
+      throw new StorageError(409, 'invalid_request', 'object has conflicting sizes in the upload batch');
+    }
+    byObjectKey.set(object.objectKey, object);
+  }
+  const canonical = [...byObjectKey.values()];
+  if (canonical.length === 0) return Response.json({ urls: [] });
+  const keysJson = JSON.stringify(canonical.map(({ objectKey }) => objectKey));
   const expiredReservations = await env.DB.prepare(
     `SELECT user_id, object_key, reserved_size, created_at, expires_at
      FROM upload_reservations
-     WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND expires_at <= ?`,
-  ).bind(userId, JSON.stringify(canonicalObjectKeys), nowIso).all<ExpiredUploadReservationRow>();
-  // D1 and R2 cannot be updated transactionally; inspect only rows this request may replace.
+     WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND expires_at <= ? AND id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM object_usage AS finalized
+         WHERE finalized.user_id = upload_reservations.user_id AND finalized.object_key = upload_reservations.object_key)`,
+  ).bind(userId, keysJson, nowIso).all<ExpiredUploadReservationRow>();
+  // Old direct-to-R2 URLs could leave oversized objects behind.
   await deleteExpiredOversizedObjects(env, expiredReservations.results);
 
-  const reservation = await env.DB.prepare(
+  const inputs = JSON.stringify(canonical.map((object) => ({ ...object, id: crypto.randomUUID() })));
+  // Committed usage already includes the prior object. Reserve only growth until commit.
+  const reservations = await env.DB.prepare(
     `WITH input AS (
        SELECT json_extract(value, '$.objectKey') AS object_key,
               CAST(json_extract(value, '$.size') AS INTEGER) AS reserved_size,
-              CAST(key AS INTEGER) AS position
-       FROM json_each(?)
-     ), canonical AS (
-       SELECT current.object_key, current.reserved_size
-       FROM input AS current
-       WHERE NOT EXISTS (
-         SELECT 1 FROM input AS later
-         WHERE later.object_key = current.object_key AND later.position > current.position
-       )
+              json_extract(value, '$.id') AS id
+       FROM json_each(?1)
+     ), existing AS MATERIALIZED (
+       SELECT object_key, reserved_size, created_at, expires_at, id, put_started_at, put_at
+       FROM upload_reservations
+       WHERE user_id = ?2 AND (expires_at > ?3 OR put_started_at IS NOT NULL OR put_at IS NOT NULL)
+         AND object_key IN (SELECT object_key FROM input)
+     ), pending AS (
+       SELECT object_key, size FROM multipart_uploads
+       WHERE user_id = ?2 AND status = 'pending' AND created_at >= ?5
      )
-     INSERT INTO upload_reservations (user_id, object_key, reserved_size, created_at, expires_at)
-     SELECT ?, canonical.object_key, canonical.reserved_size, ?, ?
-     FROM canonical
+     INSERT INTO upload_reservations (user_id, object_key, reserved_size, created_at, expires_at, id, put_started_at, put_at)
+     SELECT ?2, input.object_key, input.reserved_size, COALESCE(existing.created_at, ?3),
+            COALESCE(existing.expires_at, ?4), COALESCE(existing.id, input.id),
+            existing.put_started_at, existing.put_at
+     FROM input LEFT JOIN existing USING (object_key)
      WHERE EXISTS (
-       SELECT 1 FROM users
-       WHERE id = ?
-         AND deletion_started_at IS NULL
-         AND bytes_used
-           + COALESCE((
-             SELECT SUM(active.reserved_size)
-             FROM upload_reservations AS active
-             WHERE active.user_id = ? AND active.expires_at > ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM canonical
-                 WHERE canonical.object_key = active.object_key
-               )
-           ), 0)
-           + COALESCE((
-             SELECT SUM(pending.size) FROM multipart_uploads AS pending
-             WHERE pending.user_id = ? AND pending.status = 'pending' AND pending.created_at >= ?
-           ), 0)
-           + COALESCE((SELECT SUM(reserved_size) FROM canonical), 0)
-           <= ?
+       SELECT 1 FROM users WHERE id = ?2 AND deletion_started_at IS NULL AND plan IS ?6
+         AND subscription_status IN ('active', 'trialing')
+         AND NOT EXISTS (
+           SELECT 1 FROM manifest_state WHERE user_id = ?2 AND object_key IN (SELECT object_key FROM input)
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM existing JOIN input USING (object_key)
+           WHERE existing.reserved_size <> input.reserved_size OR existing.expires_at <= ?3
+         )
+         AND NOT EXISTS (SELECT 1 FROM pending WHERE object_key IN (SELECT object_key FROM input))
+         AND (
+           (SELECT COUNT(*) FROM existing) = (SELECT COUNT(*) FROM input)
+           OR bytes_used
+             + COALESCE((SELECT SUM(MAX(0, input.reserved_size - COALESCE(prior.size, 0)))
+                        FROM input LEFT JOIN object_usage AS prior
+                          ON prior.user_id = ?2 AND prior.object_key = input.object_key), 0)
+             + COALESCE((SELECT SUM(MAX(0, reservation.reserved_size - COALESCE(prior.size, 0)))
+                        FROM upload_reservations AS reservation LEFT JOIN object_usage AS prior
+                          ON prior.user_id = reservation.user_id AND prior.object_key = reservation.object_key
+                        WHERE reservation.user_id = ?2
+                          AND (reservation.expires_at > ?3 OR reservation.put_started_at IS NOT NULL OR reservation.put_at IS NOT NULL)
+                          AND reservation.object_key NOT IN (SELECT object_key FROM input)), 0)
+             + COALESCE((SELECT SUM(MAX(0, pending.size - COALESCE(prior.size, 0)))
+                        FROM pending LEFT JOIN object_usage AS prior
+                          ON prior.user_id = ?2 AND prior.object_key = pending.object_key), 0)
+             <= ?7
+         )
      )
      ON CONFLICT(user_id, object_key) DO UPDATE SET
        reserved_size = excluded.reserved_size,
        created_at = excluded.created_at,
-       expires_at = excluded.expires_at`,
-  ).bind(
-    JSON.stringify(request.objects),
-    userId,
-    nowIso,
-    reservationExpiresAt,
-    userId,
-    userId,
-    nowIso,
-    userId,
-    multipartCutoff,
-    quotaBytes,
-  ).run();
-  const uniqueObjectCount = new Set(request.objects.map((object) => object.objectKey)).size;
-  if (reservation.meta.changes !== uniqueObjectCount) {
+       expires_at = excluded.expires_at,
+       id = excluded.id,
+       put_started_at = excluded.put_started_at,
+       put_at = excluded.put_at
+     RETURNING object_key, reserved_size, id, expires_at`,
+  ).bind(inputs, userId, nowIso, reservationExpiresAt, multipartCutoff, user.plan, quotaFor(user.plan))
+    .all<{ object_key: string; reserved_size: number; id: string; expires_at: string }>();
+  if (reservations.results.length !== canonical.length) {
+    const conflict = await env.DB.prepare(
+      `SELECT 1 AS conflict FROM json_each(?1) AS item
+       WHERE EXISTS (
+         SELECT 1 FROM upload_reservations
+         WHERE user_id = ?2 AND object_key = json_extract(item.value, '$.objectKey')
+           AND ((expires_at > ?3 AND reserved_size <> json_extract(item.value, '$.size'))
+                OR (expires_at <= ?3 AND (put_started_at IS NOT NULL OR put_at IS NOT NULL)))
+       ) OR EXISTS (
+         SELECT 1 FROM multipart_uploads
+         WHERE user_id = ?2 AND object_key = json_extract(item.value, '$.objectKey')
+           AND status = 'pending' AND created_at >= ?4
+       ) LIMIT 1`,
+    ).bind(inputs, userId, nowIso, multipartCutoff).first<{ conflict: number }>();
+    if (conflict) throw new StorageError(409, 'invalid_request', 'object has a conflicting upload reservation');
+    const latestUser = await getStorageUser(env, userId);
+    requireStorageAccount(latestUser);
+    if (!isSubscriptionUsable(latestUser.subscription_status)) {
+      throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
+    }
     throw new StorageError(413, 'quota_exceeded', 'storage quota exceeded');
   }
 
-  const client = awsClient(env);
+  const byKey = new Map(reservations.results.map((row) => [row.object_key, row]));
+  const signingKey = await storageSigningKey(env.JWT_SECRET, OBJECT_PUT_DOMAIN, ['sign']);
   const urls = await Promise.all(request.objects.map(async ({ objectKey }) => {
-    const ttl = MANIFEST_STAGING_KEY_PATTERN.test(objectKey) ? MANIFEST_URL_TTL_SECONDS : URL_TTL_SECONDS;
-    // An owner can still re-PUT a newly adopted manifest name until this staging URL expires (5 minutes);
-    // only the owner receives it, and manifest AEAD validation detects any resulting corruption.
-    return {
-      objectKey,
-      url: await presign(client, env, userId, objectKey, 'PUT', ttl),
-      expiresAt: new Date(Date.now() + ttl * 1000).toISOString(),
+    const reservation = byKey.get(objectKey)!;
+    const claims = {
+      userId, objectKey, reservationId: reservation.id, size: reservation.reserved_size,
+      expiresAt: Date.parse(reservation.expires_at),
     };
+    const payload = base64UrlEncode(encoder.encode(JSON.stringify(claims)));
+    const signature = await crypto.subtle.sign('HMAC', signingKey, encoder.encode(payload));
+    const url = new URL(OBJECT_PUT_PATH, req.url);
+    url.searchParams.set('token', `${payload}.${base64UrlEncode(new Uint8Array(signature))}`);
+    return { objectKey, url: url.toString(), expiresAt: reservation.expires_at };
   }));
   return Response.json({ urls });
 }
@@ -362,13 +434,13 @@ async function handleDownloadUrls(req: Request, env: Env): Promise<Response> {
       if (!object) return null;
       return {
         objectKey: MANIFEST_OBJECT_KEY,
-        url: await presign(client, env, userId, actualKey, 'GET'),
+        url: await presign(client, env, userId, actualKey),
         expiresAt,
       };
     }
     return {
       objectKey,
-      url: await presign(client, env, userId, objectKey, 'GET'),
+      url: await presign(client, env, userId, objectKey),
       expiresAt,
     };
   }));
@@ -426,6 +498,7 @@ async function processManifestCommit(
   actualSize: number,
   state: ManifestStateRow | null,
   priorSize: number,
+  completedGenerations: string,
 ): Promise<{ status: 'applied' | 'conflict'; version: number }> {
   const targetVersion = manifest.baseVersion + 1;
   const delta = actualSize - priorSize;
@@ -446,7 +519,7 @@ async function processManifestCommit(
          OR EXISTS (
            SELECT 1 FROM manifest_state WHERE user_id = ? AND version = ?
          )
-       )`,
+       ) AND ${COMPLETED_GENERATIONS_EXIST}`,
   ).bind(
     delta,
     userId,
@@ -454,6 +527,8 @@ async function processManifestCommit(
     userId,
     userId,
     manifest.baseVersion,
+    completedGenerations,
+    userId,
   );
   const updateExisting = env.DB.prepare(
     `UPDATE manifest_state SET version = version + 1, object_key = ?, object_size = ?
@@ -462,8 +537,8 @@ async function processManifestCommit(
          SELECT 1 FROM users
          WHERE id = ? AND deletion_started_at IS NULL
            AND subscription_status IN ('active', 'trialing')
-       )`,
-  ).bind(manifest.stagingKey, actualSize, userId, manifest.baseVersion, userId);
+       ) AND ${COMPLETED_GENERATIONS_EXIST}`,
+  ).bind(manifest.stagingKey, actualSize, userId, manifest.baseVersion, userId, completedGenerations, userId);
   const insertInitial = env.DB.prepare(
     `INSERT OR IGNORE INTO manifest_state (user_id, version, object_key, object_size)
      SELECT ?, 1, ?, ?
@@ -471,11 +546,12 @@ async function processManifestCommit(
        SELECT 1 FROM users
        WHERE id = ? AND deletion_started_at IS NULL
          AND subscription_status IN ('active', 'trialing')
-     )`,
-  ).bind(userId, manifest.stagingKey, actualSize, manifest.baseVersion, userId);
+     ) AND ${COMPLETED_GENERATIONS_EXIST}`,
+  ).bind(userId, manifest.stagingKey, actualSize, manifest.baseVersion, userId, completedGenerations, userId);
   const removeReservation = env.DB.prepare(
-    'DELETE FROM upload_reservations WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))',
-  ).bind(userId, reservationKeys);
+    `DELETE FROM upload_reservations WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))
+     AND ${COMPLETED_GENERATIONS_EXIST}`,
+  ).bind(userId, reservationKeys, completedGenerations, userId);
 
   const results = await env.DB.batch([usageUpdate, updateExisting, insertInitial, removeReservation]);
   const applied = results[1]?.meta.changes === 1 || results[2]?.meta.changes === 1;
@@ -495,7 +571,7 @@ async function processManifestCommit(
   const version = current?.version ?? 0;
   // An identical concurrent retry may have won with this exact object. Keep the
   // now-active object and remove only a losing, unreferenced staging object.
-  if (current?.object_key !== manifest.stagingKey) {
+  if (current?.object_key !== manifest.stagingKey && results[3]?.meta.changes === 1) {
     try {
       await env.BUCKET.delete(`u/${userId}/${manifest.stagingKey}`);
     } catch {
@@ -511,20 +587,21 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   requireStorageAccount(user);
   const { uploaded, deleted, manifest } = parseCommitRequest(await readJson(req));
 
-  // Signed PUT URLs cannot enforce a size limit, so commit checks every R2 HEAD against its reservation.
   const nowIso = new Date().toISOString();
   let manifestActualSize: number | undefined;
   let manifestState: ManifestStateRow | null = null;
   let priorManifestSize = 0;
+  let manifestGeneration = '[]';
   if (manifest) {
-    const [stagedObject, reservation, state] = await Promise.all([
-      env.BUCKET.head(`u/${userId}/${manifest.stagingKey}`),
+    const [reservation, state] = await Promise.all([
       env.DB.prepare(
-        `SELECT reserved_size FROM upload_reservations
-         WHERE user_id = ? AND object_key = ? AND expires_at > ?`,
-      ).bind(userId, manifest.stagingKey, nowIso).first<{ reserved_size: number }>(),
+        `SELECT reserved_size, object_key, id, created_at, put_at FROM upload_reservations
+         WHERE user_id = ? AND object_key = ?
+           AND (put_at IS NOT NULL OR (id IS NULL AND expires_at > ?))`,
+      ).bind(userId, manifest.stagingKey, nowIso).first<Omit<UploadReservationRow, 'put_started_at'>>(),
       getManifestState(env, userId),
     ]);
+    const stagedObject = await env.BUCKET.head(`u/${userId}/${manifest.stagingKey}`);
     if (
       !stagedObject ||
       !Number.isSafeInteger(stagedObject.size) ||
@@ -551,6 +628,7 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     }
     manifestState = state;
     manifestActualSize = stagedObject.size;
+    if (reservation.put_at !== null) manifestGeneration = JSON.stringify([reservation]);
   }
 
   const deletedKeySet = new Set(deleted);
@@ -564,22 +642,11 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     }
   }
 
-  const actualSizes: Array<{ objectKey: string; size: number }> = [];
-  for (let offset = 0; offset < uploaded.length; offset += 20) {
-    const chunk = uploaded.slice(offset, offset + 20);
-    actualSizes.push(...await Promise.all(chunk.map(async (objectKey) => {
-      const object = await env.BUCKET.head(`u/${userId}/${objectKey}`);
-      if (!object) throw new StorageError(400, 'invalid_request', 'uploaded object was not found');
-      if (!Number.isSafeInteger(object.size) || object.size < 0) throw new Error('invalid R2 object size');
-      return { objectKey, size: object.size };
-    })));
-  }
-
   const uploadedJson = JSON.stringify(uploaded);
   const [singleReservations, priorObjects] = await Promise.all([
     env.DB.prepare(
-      `SELECT object_key, reserved_size FROM upload_reservations
-       WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND expires_at > ?`,
+      `SELECT object_key, reserved_size, id, created_at, put_at, put_started_at FROM upload_reservations
+       WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND (id IS NOT NULL OR expires_at > ? OR put_at IS NOT NULL)`,
     ).bind(userId, uploadedJson, nowIso).all<UploadReservationRow>(),
     env.DB.prepare(
       `SELECT object_key, size FROM object_usage
@@ -587,16 +654,35 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     ).bind(userId, JSON.stringify([...new Set([...uploaded, ...deleted])])).all<ObjectSizeRow>(),
   ]);
 
-  const reservationSizes = new Map<string, number>();
-  for (const row of singleReservations.results) reservationSizes.set(row.object_key, row.reserved_size);
+  const reservations = new Map(singleReservations.results.map((row) => [row.object_key, row]));
   const priorSizes = new Map(priorObjects.results.map((row) => [row.object_key, row.size]));
-  const allowInactiveRecommits = !manifest && uploaded.every((objectKey) => priorSizes.has(objectKey));
+  const actualSizes: Array<{ objectKey: string; size: number }> = [];
+  const missingObjectKeys: string[] = [];
+  for (let offset = 0; offset < uploaded.length; offset += 20) {
+    const chunk = uploaded.slice(offset, offset + 20);
+    const heads = await Promise.all(chunk.map((objectKey) => env.BUCKET.head(`u/${userId}/${objectKey}`)));
+    heads.forEach((object, index) => {
+      const objectKey = chunk[index];
+      if (!object) {
+        missingObjectKeys.push(objectKey);
+        return;
+      }
+      if (!Number.isSafeInteger(object.size) || object.size < 0) throw new Error('invalid R2 object size');
+      const reservation = reservations.get(objectKey);
+      if (reservation?.id && !reservation.put_at) {
+        throw new StorageError(409, 'invalid_request', 'object upload has not completed');
+      }
+      actualSizes.push({ objectKey, size: object.size });
+    });
+  }
+
+  const allowInactiveRecommits = !manifest && actualSizes.every(({ objectKey }) => priorSizes.has(objectKey));
   if (!isSubscriptionUsable(user.subscription_status) && !allowInactiveRecommits) {
     throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
   }
   const rejected = new Set<string>();
   for (const object of actualSizes) {
-    const reservedSize = reservationSizes.get(object.objectKey);
+    const reservedSize = reservations.get(object.objectKey)?.reserved_size;
     const isFinalizedRecommit = priorSizes.has(object.objectKey);
     if ((!isFinalizedRecommit && reservedSize === undefined) || (reservedSize !== undefined && object.size > reservedSize)) {
       rejected.add(object.objectKey);
@@ -621,6 +707,10 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
 
   const deleteKeys = [...removedKeys].map((objectKey) => `u/${userId}/${objectKey}`);
 
+  const completedGenerations = JSON.stringify(singleReservations.results
+    .filter((row) => row.put_at !== null && !missingObjectKeys.includes(row.object_key))
+    .map(({ object_key, id, created_at, put_at }) => ({ object_key, id, created_at, put_at })));
+  // A completed reservation can be swept between HEAD and this batch.
   const now = new Date().toISOString();
   const usageUpdate = env.DB.prepare(
     `UPDATE users
@@ -639,8 +729,9 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
        ), 0))
      WHERE id = ? AND deletion_started_at IS NULL
        AND (subscription_status IN ('active', 'trialing') OR ? = 1)
+       AND ${COMPLETED_GENERATIONS_EXIST}
      RETURNING bytes_used, plan`,
-  ).bind(JSON.stringify(accepted), JSON.stringify([...removedKeys]), userId, Number(allowInactiveRecommits));
+  ).bind(JSON.stringify(accepted), JSON.stringify([...removedKeys]), userId, Number(allowInactiveRecommits), completedGenerations, userId);
   const upsertObjects = env.DB.prepare(
     `INSERT INTO object_usage (user_id, object_key, size, updated_at)
      SELECT ?, json_extract(items.value, '$.objectKey'), CAST(json_extract(items.value, '$.size') AS INTEGER), ?
@@ -649,11 +740,11 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
        SELECT 1 FROM users
        WHERE id = ? AND deletion_started_at IS NULL
          AND (subscription_status IN ('active', 'trialing') OR ? = 1)
-     )
+     ) AND ${COMPLETED_GENERATIONS_EXIST}
      ON CONFLICT(user_id, object_key) DO UPDATE SET
        size = excluded.size,
        updated_at = excluded.updated_at`,
-  ).bind(userId, now, JSON.stringify(accepted), userId, Number(allowInactiveRecommits));
+  ).bind(userId, now, JSON.stringify(accepted), userId, Number(allowInactiveRecommits), completedGenerations, userId);
   const removeObjects = env.DB.prepare(
     `DELETE FROM object_usage
      WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))
@@ -661,17 +752,26 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
          SELECT 1 FROM users
          WHERE id = ? AND deletion_started_at IS NULL
            AND (subscription_status IN ('active', 'trialing') OR ? = 1)
-       )`,
-  ).bind(userId, JSON.stringify([...removedKeys]), userId, Number(allowInactiveRecommits));
+       ) AND ${COMPLETED_GENERATIONS_EXIST}`,
+  ).bind(userId, JSON.stringify([...removedKeys]), userId, Number(allowInactiveRecommits), completedGenerations, userId);
+  // Only consume the reservation generation observed before HEAD. A missing
+  // object can still be uploaded under an outstanding URL, so keep its unspent reservation.
+  const consumedReservations = singleReservations.results
+    .filter((row) => row.id === null || row.put_at !== null)
+    .map(({ object_key, id, created_at }) => ({ object_key, id, created_at }));
   const removeReservations = env.DB.prepare(
     `DELETE FROM upload_reservations
-     WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))
-       AND EXISTS (
-         SELECT 1 FROM users
-         WHERE id = ? AND deletion_started_at IS NULL
-           AND (subscription_status IN ('active', 'trialing') OR ? = 1)
-       )`,
-  ).bind(userId, uploadedJson, userId, Number(allowInactiveRecommits));
+     WHERE user_id = ? AND EXISTS (
+       SELECT 1 FROM json_each(?) AS item
+       WHERE upload_reservations.object_key = json_extract(item.value, '$.object_key')
+         AND upload_reservations.id IS json_extract(item.value, '$.id')
+         AND upload_reservations.created_at = json_extract(item.value, '$.created_at')
+     ) AND EXISTS (
+       SELECT 1 FROM users
+       WHERE id = ? AND deletion_started_at IS NULL
+         AND (subscription_status IN ('active', 'trialing') OR ? = 1)
+     ) AND ${COMPLETED_GENERATIONS_EXIST}`,
+  ).bind(userId, JSON.stringify(consumedReservations), userId, Number(allowInactiveRecommits), completedGenerations, userId);
 
   const results = await env.DB.batch([usageUpdate, upsertObjects, removeObjects, removeReservations]);
   const postCommit = results[0]?.results?.[0] as { bytes_used: number; plan: PlanId | null } | undefined;
@@ -681,7 +781,7 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     if (!isSubscriptionUsable(currentUser.subscription_status) && !allowInactiveRecommits) {
       throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
     }
-    throw new StorageError(404, 'not_found', 'account not found');
+    throw new StorageError(409, 'invalid_request', 'completed upload changed during commit');
   }
 
   // D1 is the source of finalized state. A failed R2 delete is safe because the
@@ -706,6 +806,7 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
       manifestActualSize,
       manifestState,
       priorManifestSize,
+      manifestGeneration,
     );
   }
 
@@ -716,17 +817,20 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     : postCommit;
   if (!finalUser) throw new StorageError(404, 'not_found', 'account not found');
   const manifestResponse = manifestResult ? { manifest: manifestResult } : {};
+  const missingResponse = missingObjectKeys.length ? { missingObjectKeys } : {};
   const rejectedObjectKeys = uploaded.filter((objectKey) => rejected.has(objectKey));
   if (rejectedObjectKeys.length > 0) {
     return Response.json({
       error: { code: 'quota_exceeded', message: 'storage quota exceeded' },
       rejectedObjectKeys,
       usage: { bytesUsed: finalUser.bytes_used, quotaBytes: quotaFor(finalUser.plan) },
+      ...missingResponse,
       ...manifestResponse,
     }, { status: 413 });
   }
   return Response.json({
     usage: { bytesUsed: finalUser.bytes_used, quotaBytes: quotaFor(finalUser.plan) },
+    missingObjectKeys,
     ...manifestResponse,
   });
 }
@@ -754,23 +858,39 @@ function pendingCutoff(): string {
   return new Date(Date.now() - MULTIPART_PENDING_WINDOW_MS).toISOString();
 }
 
-async function getMultipartReservation(env: Env, userId: string, cutoff: string, now: string): Promise<MultipartReservationRow> {
+async function getMultipartReservation(
+  env: Env, userId: string, objectKey: string, cutoff: string, now: string,
+): Promise<MultipartReservationRow> {
   const row = await env.DB.prepare(
     `SELECT
-       (SELECT COUNT(*) FROM multipart_uploads WHERE user_id = ? AND status = 'pending' AND created_at >= ?) AS pending_count,
-       (SELECT COALESCE(SUM(size), 0) FROM multipart_uploads WHERE user_id = ? AND status = 'pending' AND created_at >= ?) AS pending_bytes,
-       COALESCE((SELECT SUM(reserved_size) FROM upload_reservations WHERE user_id = ? AND expires_at > ?), 0) AS single_put_bytes`,
-  )
-    .bind(userId, cutoff, userId, cutoff, userId, now)
-    .first<MultipartReservationRow>();
-  return row ?? { pending_count: 0, pending_bytes: 0, single_put_bytes: 0 };
+       (SELECT COUNT(*) FROM multipart_uploads WHERE user_id = ?1 AND status = 'pending' AND created_at >= ?3) AS pending_count,
+       COALESCE((SELECT SUM(MAX(0, pending.size - COALESCE(prior.size, 0)))
+         FROM multipart_uploads AS pending LEFT JOIN object_usage AS prior
+           ON prior.user_id = pending.user_id AND prior.object_key = pending.object_key
+         WHERE pending.user_id = ?1 AND pending.status = 'pending' AND pending.created_at >= ?3), 0) AS pending_bytes,
+       COALESCE((SELECT SUM(MAX(0, reservation.reserved_size - COALESCE(prior.size, 0)))
+         FROM upload_reservations AS reservation LEFT JOIN object_usage AS prior
+           ON prior.user_id = reservation.user_id AND prior.object_key = reservation.object_key
+         WHERE reservation.user_id = ?1 AND reservation.object_key <> ?2
+           AND (reservation.expires_at > ?4 OR reservation.put_started_at IS NOT NULL OR reservation.put_at IS NOT NULL)), 0) AS single_put_bytes,
+       COALESCE((SELECT size FROM object_usage WHERE user_id = ?1 AND object_key = ?2), 0) AS prior_size,
+       (EXISTS (SELECT 1 FROM multipart_uploads
+         WHERE user_id = ?1 AND object_key = ?2 AND status = 'pending' AND created_at >= ?3)
+        OR EXISTS (SELECT 1 FROM upload_reservations
+         WHERE user_id = ?1 AND object_key = ?2 AND
+           (expires_at > ?4 OR put_started_at IS NOT NULL OR put_at IS NOT NULL))) AS key_busy`,
+  ).bind(userId, objectKey, cutoff, now).first<MultipartReservationRow>();
+  if (!row) throw new Error('multipart reservation query returned no result');
+  return row;
 }
 
 function checkMultipartCapacity(user: UserStorageRow, reservation: MultipartReservationRow, size: number): void {
+  if (reservation.key_busy) throw new StorageError(409, 'invalid_request', 'object has a conflicting upload reservation');
   if (reservation.pending_count >= MAX_PENDING_MULTIPARTS) {
     throw new StorageError(429, 'rate_limited', 'too many pending multipart uploads');
   }
-  if (user.bytes_used + reservation.single_put_bytes + reservation.pending_bytes + size > quotaFor(user.plan)) {
+  const growth = Math.max(0, size - reservation.prior_size);
+  if (user.bytes_used + reservation.single_put_bytes + reservation.pending_bytes + growth > quotaFor(user.plan)) {
     throw new StorageError(413, 'quota_exceeded', 'storage quota exceeded');
   }
 }
@@ -815,7 +935,7 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
 
   const cutoff = pendingCutoff();
   const reservationNow = new Date().toISOString();
-  const reservation = await getMultipartReservation(env, userId, cutoff, reservationNow);
+  const reservation = await getMultipartReservation(env, userId, objectKey, cutoff, reservationNow);
   checkMultipartCapacity(user, reservation, size);
 
   const r2Key = `u/${userId}/${objectKey}`;
@@ -825,41 +945,38 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
     const inserted = await env.DB.prepare(
       `INSERT INTO multipart_uploads
          (upload_id, user_id, object_key, size, part_size, part_count, status, created_at)
-       SELECT ?, ?, ?, ?, ?, ?, 'pending', ?
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7
        WHERE EXISTS (
          SELECT 1 FROM users
-         WHERE id = ?
-         AND deletion_started_at IS NULL
-           AND bytes_used + ? + COALESCE((
-             SELECT SUM(size) FROM multipart_uploads
-             WHERE user_id = ? AND status = 'pending' AND created_at >= ?
-            ), 0) + COALESCE((
-              SELECT SUM(reserved_size) FROM upload_reservations
-              WHERE user_id = ? AND expires_at > ?
-            ), 0) <= ?
+         WHERE id = ?2 AND deletion_started_at IS NULL AND plan = ?11
+           AND subscription_status IN ('active', 'trialing')
+           AND NOT EXISTS (SELECT 1 FROM manifest_state WHERE user_id = ?2 AND object_key = ?3)
+           AND bytes_used + MAX(0, ?4 - COALESCE((
+             SELECT size FROM object_usage WHERE user_id = ?2 AND object_key = ?3
+           ), 0)) + COALESCE((
+             SELECT SUM(MAX(0, pending.size - COALESCE(prior.size, 0)))
+             FROM multipart_uploads AS pending LEFT JOIN object_usage AS prior
+               ON prior.user_id = pending.user_id AND prior.object_key = pending.object_key
+             WHERE pending.user_id = ?2 AND pending.status = 'pending' AND pending.created_at >= ?8
+           ), 0) + COALESCE((
+             SELECT SUM(MAX(0, reservation.reserved_size - COALESCE(prior.size, 0)))
+             FROM upload_reservations AS reservation LEFT JOIN object_usage AS prior
+               ON prior.user_id = reservation.user_id AND prior.object_key = reservation.object_key
+             WHERE reservation.user_id = ?2 AND reservation.object_key <> ?3
+               AND (reservation.expires_at > ?7 OR reservation.put_started_at IS NOT NULL OR reservation.put_at IS NOT NULL)
+           ), 0) <= ?9
        )
-         AND (SELECT COUNT(*) FROM multipart_uploads
-              WHERE user_id = ? AND status = 'pending' AND created_at >= ?) < ?`,
+       AND (SELECT COUNT(*) FROM multipart_uploads
+            WHERE user_id = ?2 AND status = 'pending' AND created_at >= ?8) < ?10
+       AND NOT EXISTS (SELECT 1 FROM multipart_uploads
+            WHERE user_id = ?2 AND object_key = ?3 AND status = 'pending' AND created_at >= ?8)
+       AND NOT EXISTS (SELECT 1 FROM upload_reservations
+            WHERE user_id = ?2 AND object_key = ?3 AND
+              (expires_at > ?7 OR put_started_at IS NOT NULL OR put_at IS NOT NULL))`,
+    ).bind(
+      multipart.uploadId, userId, objectKey, size, partSize, partCount, createdAt, cutoff,
+      quotaFor(user.plan), MAX_PENDING_MULTIPARTS, user.plan,
     )
-      .bind(
-        multipart.uploadId,
-        userId,
-        objectKey,
-        size,
-        partSize,
-        partCount,
-        createdAt,
-        userId,
-        size,
-        userId,
-        cutoff,
-        userId,
-        reservationNow,
-        quotaFor(user.plan),
-        userId,
-        cutoff,
-        MAX_PENDING_MULTIPARTS,
-      )
       .run();
     if (inserted.meta.changes === 0) {
       const latestUser = await env.DB.prepare(
@@ -870,7 +987,7 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
         throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
       }
       if (!hasValidPlan(latestUser.plan)) throw new StorageError(402, 'subscription_inactive', 'storage plan is unavailable');
-      const latest = await getMultipartReservation(env, userId, cutoff, new Date().toISOString());
+      const latest = await getMultipartReservation(env, userId, objectKey, cutoff, new Date().toISOString());
       checkMultipartCapacity(latestUser, latest, size);
       throw new StorageError(404, 'not_found', 'account not found');
     }
@@ -913,7 +1030,7 @@ function base64UrlDecode(value: string): Uint8Array | null {
   }
 }
 
-async function multipartSigningKey(secret: string, usages: KeyUsage[]): Promise<CryptoKey> {
+async function storageSigningKey(secret: string, domain: string, usages: KeyUsage[]): Promise<CryptoKey> {
   if (!secret) throw new Error('JWT secret is not configured');
   const rootKey = await crypto.subtle.importKey(
     'raw',
@@ -922,8 +1039,153 @@ async function multipartSigningKey(secret: string, usages: KeyUsage[]): Promise<
     false,
     ['sign'],
   );
-  const derived = await crypto.subtle.sign('HMAC', rootKey, encoder.encode(MULTIPART_PART_DOMAIN));
+  const derived = await crypto.subtle.sign('HMAC', rootKey, encoder.encode(domain));
   return crypto.subtle.importKey('raw', derived, { name: 'HMAC', hash: 'SHA-256' }, false, usages);
+}
+
+async function verifyObjectPutToken(req: Request, env: Env) {
+  const invalid = new StorageError(403, 'unauthorized', 'invalid upload token');
+  const token = singleQueryParam(new URL(req.url), 'token');
+  if (!token || token.length > 1024) throw invalid;
+  const [payload, encodedSignature, extra] = token.split('.');
+  if (!payload || !encodedSignature || extra !== undefined) throw invalid;
+  const bytes = base64UrlDecode(payload);
+  const signature = base64UrlDecode(encodedSignature);
+  if (!bytes || !signature || signature.byteLength !== 32) throw invalid;
+  const key = await storageSigningKey(env.JWT_SECRET, OBJECT_PUT_DOMAIN, ['verify']);
+  if (!await crypto.subtle.verify('HMAC', key, new Uint8Array(signature), encoder.encode(payload))) throw invalid;
+
+  let claims: unknown;
+  try {
+    claims = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    throw invalid;
+  }
+  if (
+    !isRecord(claims) || typeof claims.userId !== 'string' || !UUID_PATTERN.test(claims.userId) ||
+    typeof claims.objectKey !== 'string' || !OBJECT_KEY_PATTERN.test(claims.objectKey) ||
+    typeof claims.reservationId !== 'string' || !UUID_PATTERN.test(claims.reservationId) ||
+    typeof claims.size !== 'number' || !Number.isSafeInteger(claims.size) ||
+    claims.size < 1 || claims.size > MULTIPART_THRESHOLD_BYTES ||
+    typeof claims.expiresAt !== 'number' || !Number.isSafeInteger(claims.expiresAt) || claims.expiresAt <= Date.now()
+  ) throw invalid;
+  if (req.headers.has('Authorization') && (await authenticate(req, env))?.userId !== claims.userId) throw invalid;
+  return {
+    userId: claims.userId, objectKey: claims.objectKey, reservationId: claims.reservationId,
+    size: claims.size, expiresAt: claims.expiresAt,
+  };
+}
+
+function exactLengthBody(body: ReadableStream<Uint8Array>, size: number): ReadableStream<Uint8Array> {
+  if (typeof FixedLengthStream !== 'undefined') return body.pipeThrough(new FixedLengthStream(size));
+
+  // Tests and other runtimes without Workers streams still enforce the byte count.
+  let remaining = size;
+  return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      remaining -= chunk.byteLength;
+      if (remaining < 0) throw new StorageError(413, 'invalid_request', 'body exceeds reservation');
+      controller.enqueue(chunk);
+    },
+    flush() {
+      if (remaining !== 0) throw new StorageError(400, 'invalid_request', 'body length does not match reservation');
+    },
+  }));
+}
+
+async function handleObjectPut(req: Request, env: Env): Promise<Response> {
+  const { userId, objectKey, reservationId, size, expiresAt } = await verifyObjectPutToken(req, env);
+  const reservation = await env.DB.prepare(
+    `SELECT object_key, reserved_size, id, created_at, expires_at, put_started_at, put_at
+     FROM upload_reservations WHERE user_id = ? AND object_key = ? AND id = ? AND reserved_size = ?`,
+  ).bind(userId, objectKey, reservationId, size).first<ObjectPutReservationRow>();
+  if (!reservation) throw new StorageError(403, 'unauthorized', 'invalid upload token');
+  const conflict = new StorageError(409, 'invalid_request', 'object upload already started or completed');
+  if (reservation.put_at !== null) throw conflict;
+  const r2Key = `u/${userId}/${objectKey}`;
+  if (reservation.put_started_at !== null) {
+    const object = await env.BUCKET.head(r2Key);
+    if (!object || object.size !== size || !(object.uploaded.getTime() >= Date.parse(reservation.put_started_at))) {
+      throw conflict;
+    }
+    if (!await completeObjectPut(env, reservationId, reservation.put_started_at)) throw conflict;
+    return new Response(null, { status: 200, headers: { ETag: object.httpEtag } });
+  }
+
+  const contentLength = req.headers.get('Content-Length');
+  if (req.headers.has('Transfer-Encoding') || (contentLength !== null && !/^\d+$/.test(contentLength))) {
+    throw new StorageError(400, 'invalid_request', 'invalid content length');
+  }
+  if (contentLength === null) throw new StorageError(411, 'invalid_request', 'content length is required');
+  if (Number(contentLength) > size) throw new StorageError(413, 'invalid_request', 'content length exceeds reservation');
+  if (Number(contentLength) !== size || !req.body) {
+    throw new StorageError(400, 'invalid_request', 'content length does not match reservation');
+  }
+
+  const [user, manifest] = await Promise.all([getStorageUser(env, userId), getManifestState(env, userId)]);
+  requireStorageAccount(user);
+  if (!isSubscriptionUsable(user.subscription_status) || !hasValidPlan(user.plan)) {
+    throw new StorageError(402, 'subscription_inactive', 'storage subscription is unavailable');
+  }
+  if (objectKey === MANIFEST_OBJECT_KEY || manifest?.object_key === objectKey) {
+    throw new StorageError(400, 'invalid_request', 'active manifest cannot be uploaded');
+  }
+
+  const startedAt = new Date().toISOString();
+  if (expiresAt <= Date.parse(startedAt) || reservation.expires_at <= startedAt) {
+    throw new StorageError(403, 'unauthorized', 'invalid upload token');
+  }
+  const claimed = await env.DB.prepare(
+    `UPDATE upload_reservations SET put_started_at = ?1
+     WHERE user_id = ?2 AND object_key = ?3 AND id = ?4 AND reserved_size = ?5
+       AND expires_at > ?1 AND put_started_at IS NULL AND put_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM manifest_state WHERE user_id = ?2 AND object_key = ?3)
+       AND EXISTS (
+         SELECT 1 FROM users WHERE id = ?2 AND deletion_started_at IS NULL
+           AND subscription_status IN ('active', 'trialing') AND plan IN ('basic', 'plus', 'pro')
+       )`,
+  ).bind(startedAt, userId, objectKey, reservationId, size).run();
+  if (claimed.meta.changes !== 1) throw conflict;
+
+  let stored: R2Object | null;
+  try {
+    stored = await env.BUCKET.put(r2Key, exactLengthBody(req.body, size));
+    if (!stored) throw new Error('object write failed');
+  } catch (error) {
+    await env.DB.prepare(
+      `UPDATE upload_reservations SET put_started_at = NULL
+       WHERE id = ? AND put_started_at = ? AND put_at IS NULL`,
+    ).bind(reservationId, startedAt).run();
+    throw error;
+  }
+
+  if (!await completeObjectPut(env, reservationId, startedAt)) {
+    try {
+      // A retry may have recorded completion while the original PUT was returning.
+      const completed = await env.DB.prepare(
+        `SELECT 1 AS protected FROM upload_reservations WHERE id = ? AND put_at IS NOT NULL
+         UNION ALL SELECT 1 FROM object_usage WHERE user_id = ? AND object_key = ? AND updated_at >= ?
+         UNION ALL SELECT 1 FROM manifest_state WHERE user_id = ? AND object_key = ? LIMIT 1`,
+      ).bind(reservationId, userId, objectKey, startedAt, userId, objectKey).first<{ protected: number }>();
+      if (!completed) await env.BUCKET.delete(r2Key);
+    } catch {
+      // The orphan sweep can retry cleanup of unreferenced objects.
+    }
+    throw conflict;
+  }
+  return new Response(null, { status: 200, headers: { ETag: stored.httpEtag } });
+}
+
+async function completeObjectPut(env: Env, reservationId: string, startedAt: string): Promise<boolean> {
+  const completedAt = new Date();
+  const completed = await env.DB.prepare(
+    `UPDATE upload_reservations SET put_at = ?, expires_at = ?
+     WHERE id = ? AND put_started_at = ? AND put_at IS NULL`,
+  ).bind(
+    completedAt.toISOString(), new Date(completedAt.getTime() + COMMIT_GRACE_MS).toISOString(),
+    reservationId, startedAt,
+  ).run();
+  return completed.meta.changes === 1;
 }
 
 function expectedPartLength(upload: MultipartUploadRow, partNumber: number): number {
@@ -937,7 +1199,7 @@ function multipartMessage(userId: string, objectKey: string, uploadId: string, p
 }
 
 async function signMultipartPart(env: Env, message: string): Promise<string> {
-  const signature = await crypto.subtle.sign('HMAC', await multipartSigningKey(env.JWT_SECRET, ['sign']), encoder.encode(message));
+  const signature = await crypto.subtle.sign('HMAC', await storageSigningKey(env.JWT_SECRET, MULTIPART_PART_DOMAIN, ['sign']), encoder.encode(message));
   return base64UrlEncode(new Uint8Array(signature));
 }
 
@@ -947,7 +1209,7 @@ async function verifyMultipartPart(env: Env, message: string, signature: string)
   try {
     return await crypto.subtle.verify(
       'HMAC',
-      await multipartSigningKey(env.JWT_SECRET, ['verify']),
+      await storageSigningKey(env.JWT_SECRET, MULTIPART_PART_DOMAIN, ['verify']),
       (() => {
         const copy = new Uint8Array(signatureBytes.length);
         copy.set(signatureBytes);
@@ -1155,11 +1417,11 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
     throw new StorageError(400, 'invalid_request', 'completed object size did not match');
   }
   const completedAt = new Date().toISOString();
-  const reservationExpiresAt = new Date(Date.parse(completedAt) + 60 * 60 * 1000).toISOString();
+  const reservationExpiresAt = new Date(Date.parse(completedAt) + COMMIT_GRACE_MS).toISOString();
   const finalized = await env.DB.batch([
     env.DB.prepare(
-      `INSERT INTO upload_reservations (user_id, object_key, reserved_size, created_at, expires_at)
-       SELECT ?, ?, ?, ?, ?
+      `INSERT INTO upload_reservations (user_id, object_key, reserved_size, created_at, expires_at, id, put_started_at, put_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?
        WHERE EXISTS (
          SELECT 1 FROM multipart_uploads
          WHERE upload_id = ? AND user_id = ? AND status = 'pending'
@@ -1167,8 +1429,11 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
        ON CONFLICT(user_id, object_key) DO UPDATE SET
          reserved_size = excluded.reserved_size,
          created_at = excluded.created_at,
-         expires_at = excluded.expires_at`,
-    ).bind(userId, objectKey, actualSize, completedAt, reservationExpiresAt, uploadId, userId),
+         expires_at = excluded.expires_at,
+         id = excluded.id,
+         put_started_at = excluded.put_started_at,
+         put_at = excluded.put_at`,
+    ).bind(userId, objectKey, actualSize, completedAt, reservationExpiresAt, crypto.randomUUID(), completedAt, completedAt, uploadId, userId),
     env.DB.prepare(
       "UPDATE multipart_uploads SET status = 'completed' WHERE upload_id = ? AND user_id = ? AND status = 'pending'",
     ).bind(uploadId, userId),
@@ -1279,7 +1544,8 @@ async function objectProtectionSets(
     ).bind(userId, keysJson).all<{ object_key: string }>(),
     env.DB.prepare(
       `SELECT object_key FROM upload_reservations
-       WHERE user_id = ? AND expires_at > ? AND object_key IN (SELECT value FROM json_each(?))`,
+       WHERE user_id = ? AND (expires_at > ? OR put_started_at IS NOT NULL OR put_at IS NOT NULL)
+         AND object_key IN (SELECT value FROM json_each(?))`,
     ).bind(userId, nowIso, keysJson).all<{ object_key: string }>(),
     env.DB.prepare(
       `SELECT object_key FROM multipart_uploads
@@ -1374,9 +1640,50 @@ async function userExists(env: Env, userId: string): Promise<boolean> {
   return row !== null;
 }
 
+async function sweepAbandonedUploads(env: Env, nowIso: string): Promise<void> {
+  const expired = await env.DB.prepare(
+    `SELECT user_id, object_key, id, created_at, put_at, expires_at FROM upload_reservations
+     WHERE expires_at <= ? AND put_at IS NOT NULL ORDER BY expires_at, user_id, object_key LIMIT ?`,
+  ).bind(nowIso, MAX_SWEEP_COMPLETED_UPLOADS_PER_RUN).all<AbandonedUploadRow>();
+
+  const generation = 'user_id = ?1 AND object_key = ?2 AND id IS ?3 AND created_at = ?4 AND put_at = ?5 AND expires_at = ?6';
+  for (const { user_id, object_key, id, created_at, put_at, expires_at } of expired.results) {
+    const values = [user_id, object_key, id, created_at, put_at, expires_at];
+    // The previous committed bytes and reservation are removed in one D1 transaction.
+    const [, , removed] = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE users SET bytes_used = MAX(0, bytes_used - COALESCE((
+           SELECT size FROM object_usage WHERE user_id = ?1 AND object_key = ?2
+         ), 0)) WHERE id = ?1 AND EXISTS (SELECT 1 FROM upload_reservations WHERE ${generation})`,
+      ).bind(...values),
+      env.DB.prepare(
+        `DELETE FROM object_usage WHERE user_id = ?1 AND object_key = ?2
+         AND EXISTS (SELECT 1 FROM upload_reservations WHERE ${generation})`,
+      ).bind(...values),
+      env.DB.prepare(`DELETE FROM upload_reservations WHERE ${generation}`).bind(...values),
+    ]);
+    if (removed?.meta.changes !== 1) continue;
+
+    try {
+      const protection = await objectProtectionSets(env, user_id, [object_key], nowIso);
+      if (protection.finalized.has(object_key) || protection.reserved.has(object_key) ||
+          protection.multipart.has(object_key) || protection.manifestKey === object_key) continue;
+      await env.BUCKET.delete(`u/${user_id}/${object_key}`);
+    } catch {
+      // Unreferenced objects remain eligible for the normal orphan sweep.
+    }
+  }
+}
+
 /** Collects stale objects that have no finalized, reserved, pending, or manifest reference. */
 export async function sweepOrphans(env: Env, now: Date): Promise<void> {
-  await env.DB.prepare('DELETE FROM upload_reservations WHERE expires_at <= ?').bind(now.toISOString()).run();
+  const nowIso = now.toISOString();
+  const staleClaimCutoff = new Date(now.getTime() - PUT_CLAIM_TIMEOUT_MS).toISOString();
+  await sweepAbandonedUploads(env, nowIso);
+  await env.DB.prepare(
+    `DELETE FROM upload_reservations WHERE expires_at <= ? AND put_at IS NULL
+       AND (put_started_at IS NULL OR put_started_at <= ?)`,
+  ).bind(nowIso, staleClaimCutoff).run();
   await abortExpiredMultipartUploads(env, now);
 
   const state = await loadSweepState(env);
@@ -1475,6 +1782,7 @@ export async function handleStorage(req: Request, env: Env, _ctx: ExecutionConte
   const { pathname } = new URL(req.url);
   const { method } = req;
   try {
+    if (pathname === OBJECT_PUT_PATH && method === 'PUT') return await handleObjectPut(req, env);
     if (pathname === '/v1/storage/multipart/part' && method === 'PUT') return await handleMultipartPart(req, env);
     if (pathname === '/v1/storage/upload-urls' && method === 'POST') return await handleUploadUrls(req, env);
     if (pathname === '/v1/storage/download-urls' && method === 'POST') return await handleDownloadUrls(req, env);

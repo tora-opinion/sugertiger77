@@ -561,7 +561,8 @@ describe('real router + core end-to-end round trips', () => {
     expect(harness.storageManifestStates.has(account.userId)).toBe(true);
     const deletion = await harness.routerFetch(`${API_BASE}/v1/account`, {
       method: 'DELETE',
-      headers: { authorization: `Bearer ${account.token}` },
+      headers: { authorization: `Bearer ${account.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ password: 'e2e-fixture-password-only' }),
     });
     expect(deletion.status).toBe(204);
     expect(r2KeysForUser(harness, account.userId)).toEqual([]);
@@ -594,7 +595,8 @@ describe('real router + core end-to-end round trips', () => {
     expect(new URL(aUrl).pathname).toContain(`/u/${accountA.userId}/${key}`);
     expect((await harness.signedFetch(aUrl, { method: 'GET' })).status).toBe(404);
     const aCommit = await apiJson(harness, accountA.token, '/v1/storage/commit', { uploaded: [key], deleted: [] });
-    expect(aCommit.status).toBe(400);
+    expect(aCommit.status).toBe(200);
+    expect((await responseRecord(aCommit)).missingObjectKeys).toEqual([key]);
     expect(harness.objectBytes.has(bR2Key)).toBe(true);
 
     const bMultipart = await apiJson(harness, accountB.token, '/v1/storage/multipart/create', {

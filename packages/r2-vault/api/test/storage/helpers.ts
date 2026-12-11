@@ -13,6 +13,9 @@ export interface FakeUploadReservation {
   reserved_size: number;
   created_at: string;
   expires_at: string;
+  id?: string | null;
+  put_started_at?: string | null;
+  put_at?: string | null;
 }
 
 export interface FakeManifestState {
@@ -22,10 +25,43 @@ export interface FakeManifestState {
   object_size?: number | null;
 }
 
+export async function readPutBytes(body: ReadableStream): Promise<Uint8Array> {
+  return new Uint8Array(await new Response(body).arrayBuffer());
+}
+
+function protectsUpload(row: FakeUploadReservation, now: unknown): boolean {
+  return row.expires_at > String(now) || row.put_started_at != null || row.put_at != null;
+}
+
+function reservationRow(row: FakeUploadReservation) {
+  return { id: null, put_started_at: null, put_at: null, ...row };
+}
+
 export function makeStorageEnv() {
   const setup = makeAuthEnv();
+  const originalHead = setup.bucket.head.bind(setup.bucket);
+  const storageMethods = {
+    async head(key: string) {
+      const object = await originalHead(key);
+      return object && {
+        ...object,
+        uploaded: setup.bucket.objects.get(key)?.uploaded ?? new Date(Number.NaN),
+        httpEtag: '"fake-single-put-etag"',
+      };
+    },
+    async put(key: string, body: ReadableStream) {
+      const bytes = await readPutBytes(body);
+      setup.bucket.objects.set(key, { size: bytes.byteLength, uploaded: new Date() });
+      return { httpEtag: '"fake-single-put-etag"' };
+    },
+  };
+  const bucket: typeof storageMethods & typeof setup.bucket = Object.assign(setup.bucket, storageMethods);
   const reservations = new Map<string, FakeUploadReservation>();
   const manifestStates = new Map<string, FakeManifestState>();
+  const committedSize = (userId: string, objectKey: string) =>
+    setup.db.objectUsage.get(`${userId}\0${objectKey}`)?.size ?? 0;
+  const reservationGrowth = (userId: string, objectKey: string, size: number) =>
+    Math.max(0, size - committedSize(userId, objectKey));
   const originalExecute = setup.db.execute.bind(setup.db);
   setup.db.execute = ((sql: string, values: unknown[]) => {
     const normalized = sql.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -35,11 +71,47 @@ export function makeStorageEnv() {
       meta: { changes },
     });
 
+    if (normalized.includes("json_extract(generation.value, '$.put_at')")) {
+      const [generationsJson, userId] = values.slice(-2);
+      const generations = JSON.parse(String(generationsJson)) as FakeUploadReservation[];
+      if (!generations.every((generation) => {
+        const row = reservations.get(`${userId}\0${generation.object_key}`);
+        return row && (row.id ?? null) === generation.id && row.created_at === generation.created_at
+          && row.put_at === generation.put_at;
+      })) return result();
+    }
+
+    if (normalized.startsWith('select user_id, object_key, id, created_at, put_at, expires_at from upload_reservations')) {
+      const [cutoff, limit] = values;
+      return result([...reservations.values()]
+        .filter((row) => row.expires_at <= String(cutoff) && row.put_at != null)
+        .sort((left, right) => left.expires_at.localeCompare(right.expires_at)
+          || left.user_id.localeCompare(right.user_id) || left.object_key.localeCompare(right.object_key))
+        .slice(0, Number(limit)).map(reservationRow));
+    }
+
+    if (normalized.includes('id is ?3 and created_at = ?4 and put_at = ?5 and expires_at = ?6')) {
+      const [userId, objectKey, id, createdAt, putAt, expiresAt] = values;
+      const key = `${userId}\0${objectKey}`;
+      const row = reservations.get(key);
+      if (!row || (row.id ?? null) !== id || row.created_at !== createdAt || row.put_at !== putAt
+        || row.expires_at !== expiresAt) return result();
+      if (normalized.startsWith('update users')) {
+        const user = setup.db.users.get(String(userId));
+        if (!user) return result();
+        user.bytes_used = Math.max(0, user.bytes_used - committedSize(String(userId), String(objectKey)));
+        return result([], 1);
+      }
+      const table = normalized.startsWith('delete from object_usage') ? setup.db.objectUsage : reservations;
+      return result([], Number(table.delete(key)));
+    }
+
     if (normalized.startsWith('delete from upload_reservations where expires_at <=')) {
       const cutoff = String(values[0]);
       let changes = 0;
       for (const [key, reservation] of reservations) {
-        if (reservation.expires_at <= cutoff) {
+        if (reservation.expires_at <= cutoff && reservation.put_at == null
+          && (reservation.put_started_at == null || reservation.put_started_at <= String(values[1]))) {
           reservations.delete(key);
           changes += 1;
         }
@@ -47,66 +119,113 @@ export function makeStorageEnv() {
       return result([], changes);
     }
 
-    if (normalized.startsWith('with input as (') && normalized.includes('insert into upload_reservations')) {
-      const objects = JSON.parse(String(values[0])) as Array<{ objectKey: string; size: number }>;
-      const [userIdValue, createdAtValue, expiresAtValue, guardUserIdValue, reservationsUserIdValue,
-        activeAtValue, multipartUserIdValue, multipartCutoffValue, quotaValue] = values.slice(1);
-      const userId = String(userIdValue);
-      const guardUserId = String(guardUserIdValue);
-      const reservationsUserId = String(reservationsUserIdValue);
-      const multipartUserId = String(multipartUserIdValue);
-      const user = setup.db.users.get(guardUserId);
-      const canonical = new Map<string, { objectKey: string; size: number }>();
-      for (const object of objects) canonical.set(object.objectKey, object);
-      const replacing = new Set(canonical.keys());
-      const activeSingleBytes = [...reservations.values()]
-        .filter((reservation) => reservation.user_id === reservationsUserId
-          && reservation.expires_at > String(activeAtValue)
-          && !replacing.has(reservation.object_key))
-        .reduce((sum, reservation) => sum + reservation.reserved_size, 0);
-      const activeMultipart = [...setup.db.multipartUploads.values()].filter((upload) =>
-        upload.user_id === multipartUserId && upload.status === 'pending' && upload.created_at >= String(multipartCutoffValue),
+    if (normalized.startsWith('with input as (') || normalized.startsWith('select 1 as conflict from json_each')) {
+      const [input, userId, now, fourth, fifth, plan, quota] = values;
+      const objects = JSON.parse(String(input)) as Array<{ objectKey: string; size: number; id: string }>;
+      const isConflictQuery = normalized.startsWith('select 1');
+      const cutoff = String(isConflictQuery ? fourth : fifth);
+      const pending = [...setup.db.multipartUploads.values()].filter((row) =>
+        row.user_id === userId && row.status === 'pending' && row.created_at >= cutoff,
       );
-      const requestedBytes = [...canonical.values()].reduce((sum, object) => sum + object.size, 0);
-      if (!user || user.bytes_used + activeSingleBytes + activeMultipart.reduce((sum, upload) => sum + upload.size, 0)
-        + requestedBytes > Number(quotaValue)) return result();
+      const existing = new Map([...reservations.values()].filter((row) =>
+        row.user_id === userId && protectsUpload(row, now),
+      ).map((row) => [row.object_key, row]));
+      const conflict = objects.some(({ objectKey, size }) => {
+        const prior = existing.get(objectKey);
+        return (prior && (prior.reserved_size !== size || prior.expires_at <= String(now)))
+          || pending.some((row) => row.object_key === objectKey);
+      });
+      if (isConflictQuery) return result(conflict ? [{ conflict: 1 }] : []);
+      const user = setup.db.users.get(String(userId));
+      if (conflict || !user || user.deletion_started_at !== null || user.plan !== plan
+        || (user.subscription_status !== 'active' && user.subscription_status !== 'trialing')
+        || objects.some(({ objectKey }) => objectKey === manifestStates.get(String(userId))?.object_key)) return result();
 
-      for (const object of canonical.values()) {
-        reservations.set(`${userId}\0${object.objectKey}`, {
-          user_id: userId,
-          object_key: object.objectKey,
-          reserved_size: object.size,
-          created_at: String(createdAtValue),
-          expires_at: String(expiresAtValue),
-        });
-      }
-      return result([], canonical.size);
+      const requestedKeys = new Set(objects.map((object) => object.objectKey));
+      const otherBytes = [...reservations.values()].filter((row) =>
+        row.user_id === userId && !requestedKeys.has(row.object_key)
+        && (row.expires_at > String(now) || row.put_started_at != null || row.put_at != null),
+      ).reduce((sum, row) => sum + reservationGrowth(row.user_id, row.object_key, row.reserved_size), 0);
+      const pendingBytes = pending.reduce((sum, row) => sum + reservationGrowth(row.user_id, row.object_key, row.size), 0);
+      const delta = objects.reduce((sum, { objectKey, size }) =>
+        sum + reservationGrowth(user.id, objectKey, size), 0);
+      if (objects.some(({ objectKey }) => !existing.has(objectKey))
+        && user.bytes_used + delta + otherBytes + pendingBytes > Number(quota)) return result();
+
+      const rows = objects.map(({ objectKey, size, id }) => {
+        const prior = existing.get(objectKey);
+        const row = {
+          user_id: String(userId), object_key: objectKey, reserved_size: size, id: prior?.id ?? id,
+          created_at: prior?.created_at ?? String(now), expires_at: prior?.expires_at ?? String(fourth),
+          put_started_at: prior?.put_started_at ?? null, put_at: prior?.put_at ?? null,
+        };
+        reservations.set(`${userId}\0${objectKey}`, row);
+        return row;
+      });
+      return result(rows, rows.length);
     }
 
-    if (normalized.startsWith('insert into upload_reservations (user_id, object_key, reserved_size, created_at, expires_at) select ?, ?, ?, ?, ?')) {
-      const [userIdValue, objectKeyValue, reservedSizeValue, createdAtValue, expiresAtValue, uploadIdValue, pendingUserIdValue] = values;
-      const userId = String(userIdValue);
-      const objectKey = String(objectKeyValue);
-      const upload = setup.db.multipartUploads.get(String(uploadIdValue));
-      if (!upload || upload.user_id !== String(pendingUserIdValue) || upload.status !== 'pending') return result();
+    if (normalized.startsWith('insert into upload_reservations (user_id, object_key, reserved_size, created_at, expires_at, id')) {
+      const [userId, objectKey, size, createdAt, expiresAt, id, startedAt, putAt, uploadId, pendingUserId] = values.map(String);
+      const upload = setup.db.multipartUploads.get(uploadId);
+      if (!upload || upload.user_id !== pendingUserId || upload.status !== 'pending') return result();
       reservations.set(`${userId}\0${objectKey}`, {
-        user_id: userId,
-        object_key: objectKey,
-        reserved_size: Number(reservedSizeValue),
-        created_at: String(createdAtValue),
-        expires_at: String(expiresAtValue),
+        user_id: userId, object_key: objectKey, reserved_size: Number(size), created_at: createdAt,
+        expires_at: expiresAt, id, put_started_at: startedAt, put_at: putAt,
       });
       return result([], 1);
     }
 
-    if (normalized.startsWith('select object_key, reserved_size from upload_reservations')) {
-      const [userIdValue, keysJson, activeAtValue] = values;
-      const userId = String(userIdValue);
+    if (normalized.startsWith('select object_key, reserved_size, id, created_at, expires_at')) {
+      const [userId, objectKey, id, size] = values;
+      const row = reservations.get(`${userId}\0${objectKey}`);
+      return result(row && row.id === id && row.reserved_size === size ? [reservationRow(row)] : []);
+    }
+
+    if (normalized.startsWith('update upload_reservations set put_started_at = ?1')) {
+      const [now, userId, objectKey, id, size] = values;
+      const row = reservations.get(`${userId}\0${objectKey}`);
+      const user = setup.db.users.get(String(userId));
+      if (!row || row.id !== id || row.reserved_size !== size || row.put_started_at != null || row.put_at != null
+        || row.expires_at <= String(now) || !user || user.deletion_started_at !== null || !user.plan
+        || !Object.hasOwn(TEST_PLAN_QUOTA_BYTES, user.plan)
+        || (user.subscription_status !== 'active' && user.subscription_status !== 'trialing')
+        || manifestStates.get(String(userId))?.object_key === objectKey) return result();
+      row.put_started_at = String(now);
+      return result([], 1);
+    }
+
+    if (normalized.startsWith('update upload_reservations set put_at = ?')
+      || normalized.startsWith('update upload_reservations set put_started_at = null')) {
+      const isComplete = normalized.startsWith('update upload_reservations set put_at');
+      const [id, startedAt] = isComplete ? values.slice(2) : values;
+      const row = [...reservations.values()].find((item) => item.id === id);
+      if (!row || row.put_started_at !== startedAt || row.put_at != null) return result();
+      if (isComplete) {
+        row.put_at = String(values[0]);
+        row.expires_at = String(values[1]);
+      } else {
+        row.put_started_at = null;
+      }
+      return result([], 1);
+    }
+
+    if (normalized.startsWith('select 1 as protected from upload_reservations')) {
+      const [id, userId, objectKey, startedAt, manifestUserId, manifestKey] = values;
+      const usage = setup.db.objectUsage.get(`${userId}\0${objectKey}`);
+      const protectedKey = [...reservations.values()].some((row) => row.id === id && row.put_at != null)
+        || (usage && usage.updated_at >= String(startedAt))
+        || manifestStates.get(String(manifestUserId))?.object_key === manifestKey;
+      return result(protectedKey ? [{ protected: 1 }] : []);
+    }
+
+    if (normalized.startsWith('select object_key, reserved_size, id, created_at, put_at')) {
+      const [userId, keysJson, activeAt] = values;
       const keys = new Set(JSON.parse(String(keysJson)) as string[]);
       return result([...reservations.values()]
-        .filter((reservation) => reservation.user_id === userId && keys.has(reservation.object_key)
-          && reservation.expires_at > String(activeAtValue))
-        .map(({ object_key, reserved_size }) => ({ object_key, reserved_size })));
+        .filter((row) => row.user_id === userId && keys.has(row.object_key)
+          && (row.id != null || row.put_at != null || row.expires_at > String(activeAt)))
+        .map(reservationRow));
     }
 
     if (normalized.startsWith('select object_key, size from object_usage where user_id = ? and object_key in')) {
@@ -127,12 +246,12 @@ export function makeStorageEnv() {
         .map(({ object_key }) => ({ object_key })));
     }
 
-    if (normalized.startsWith('select object_key from upload_reservations where user_id = ? and expires_at > ?')) {
+    if (normalized.startsWith('select object_key from upload_reservations where user_id = ? and (expires_at > ?')) {
       const [userIdValue, activeAtValue, keysJson] = values;
       const userId = String(userIdValue);
       const keys = new Set(JSON.parse(String(keysJson)) as string[]);
       return result([...reservations.values()]
-        .filter((reservation) => reservation.user_id === userId && reservation.expires_at > String(activeAtValue)
+        .filter((reservation) => reservation.user_id === userId && protectsUpload(reservation, activeAtValue)
           && keys.has(reservation.object_key))
         .map(({ object_key }) => ({ object_key })));
     }
@@ -197,11 +316,11 @@ export function makeStorageEnv() {
       return result([], 1);
     }
 
-    if (normalized.startsWith('select reserved_size from upload_reservations where user_id = ? and object_key = ? and expires_at > ?')) {
+    if (normalized.startsWith('select reserved_size, object_key, id, created_at, put_at from upload_reservations')) {
       const [userIdValue, objectKeyValue, expiresAtValue] = values;
       const reservation = reservations.get(`${String(userIdValue)}\0${String(objectKeyValue)}`);
-      return result(reservation && reservation.expires_at > String(expiresAtValue)
-        ? [{ reserved_size: reservation.reserved_size }]
+      return result(reservation && (reservation.put_at != null || (reservation.id == null && reservation.expires_at > String(expiresAtValue)))
+        ? [reservationRow(reservation)]
         : []);
     }
 
@@ -229,7 +348,8 @@ export function makeStorageEnv() {
       const cutoff = String(cutoffValue);
       return result([...reservations.values()]
         .filter((reservation) => reservation.user_id === userId && keys.has(reservation.object_key)
-          && reservation.expires_at <= cutoff)
+          && reservation.expires_at <= cutoff && reservation.id == null
+          && !setup.db.objectUsage.has(`${userId}\0${reservation.object_key}`))
         .map(({ user_id, object_key, reserved_size, created_at, expires_at }) => ({
           user_id, object_key, reserved_size, created_at, expires_at,
         })));
@@ -238,14 +358,14 @@ export function makeStorageEnv() {
     if (normalized.startsWith('select reserved_size, created_at, expires_at from upload_reservations where user_id = ? and object_key = ?')) {
       const [userIdValue, objectKeyValue] = values;
       const reservation = reservations.get(`${String(userIdValue)}\0${String(objectKeyValue)}`);
-      return result(reservation ? [{
+      return result(reservation && reservation.id == null ? [{
         reserved_size: reservation.reserved_size,
         created_at: reservation.created_at,
         expires_at: reservation.expires_at,
       }] : []);
     }
 
-    if (normalized.startsWith('delete from upload_reservations') && normalized.includes('object_key in')) {
+    if (normalized.startsWith('delete from upload_reservations') && (normalized.includes('object_key in') || normalized.includes('json_extract(item.value'))) {
       const [userIdValue, keysJson] = values;
       const userId = String(userIdValue);
       const guardUser = setup.db.users.get(String(values[2]));
@@ -254,10 +374,15 @@ export function makeStorageEnv() {
         || (guardUser.subscription_status !== 'active' && guardUser.subscription_status !== 'trialing' && !allowInactive))) {
         return result();
       }
-      const keys = new Set(JSON.parse(String(keysJson)) as string[]);
+      const generations = normalized.includes('json_extract(item.value');
+      const entries = JSON.parse(String(keysJson)) as Array<string | { object_key: string; id: string | null; created_at: string }>;
       let changes = 0;
       for (const [key, reservation] of reservations) {
-        if (reservation.user_id === userId && keys.has(reservation.object_key)) {
+        const matches = entries.some((entry) => typeof entry === 'string'
+          ? !generations && entry === reservation.object_key
+          : generations && entry.object_key === reservation.object_key
+            && entry.id === (reservation.id ?? null) && entry.created_at === reservation.created_at);
+        if (reservation.user_id === userId && matches) {
           reservations.delete(key);
           changes += 1;
         }
@@ -265,48 +390,39 @@ export function makeStorageEnv() {
       return result([], changes);
     }
 
-    if (normalized.startsWith('select (select count(*) from multipart_uploads where user_id = ? and status =')) {
-      const [countUserId, countCutoff, bytesUserId, bytesCutoff, reservationUserId, reservationNow] = values.map(String);
+    if (normalized.startsWith('select (select count(*) from multipart_uploads') || normalized.startsWith('insert into multipart_uploads')) {
+      const isInsert = normalized.startsWith('insert');
+      const [uploadId, userId, objectKey, size, partSize, partCount, now, cutoff, quota, maxPending, plan] = isInsert
+        ? values
+        : [null, values[0], values[1], 0, 0, 0, values[3], values[2]];
       const pending = [...setup.db.multipartUploads.values()].filter((upload) =>
-        upload.user_id === countUserId && upload.status === 'pending' && upload.created_at >= countCutoff,
+        upload.user_id === userId && upload.status === 'pending' && upload.created_at >= String(cutoff),
       );
-      const pendingBytes = [...setup.db.multipartUploads.values()]
-        .filter((upload) => upload.user_id === bytesUserId && upload.status === 'pending' && upload.created_at >= bytesCutoff)
-        .reduce((sum, upload) => sum + upload.size, 0);
-      const singlePutBytes = [...reservations.values()]
-        .filter((reservation) => reservation.user_id === reservationUserId && reservation.expires_at > reservationNow)
-        .reduce((sum, reservation) => sum + reservation.reserved_size, 0);
-      return result([{ pending_count: pending.length, pending_bytes: pendingBytes, single_put_bytes: singlePutBytes }]);
-    }
+      const pendingBytes = pending.reduce((sum, upload) => sum + reservationGrowth(upload.user_id, upload.object_key, upload.size), 0);
+      const singlePutBytes = [...reservations.values()].filter((row) =>
+        row.user_id === userId && row.object_key !== objectKey
+        && (row.expires_at > String(now) || row.put_started_at != null || row.put_at != null),
+      ).reduce((sum, row) => sum + reservationGrowth(row.user_id, row.object_key, row.reserved_size), 0);
+      const priorSize = committedSize(String(userId), String(objectKey));
+      const row = reservations.get(`${userId}\0${objectKey}`);
+      const busy = pending.some((upload) => upload.object_key === objectKey)
+        || (row !== undefined && protectsUpload(row, now));
+      if (!isInsert) return result([{
+        pending_count: pending.length, pending_bytes: pendingBytes, single_put_bytes: singlePutBytes,
+        prior_size: priorSize, key_busy: Number(busy),
+      }]);
 
-    if (normalized.startsWith('insert into multipart_uploads')) {
-      const [uploadIdValue, userIdValue, objectKeyValue, sizeValue, partSizeValue, partCountValue, createdAtValue,
-        guardUserIdValue, addedSizeValue, multipartUserIdValue, cutoffValue, reservationUserIdValue,
-        reservationNowValue, quotaValue, countUserIdValue, countCutoffValue, maxPendingValue] = values;
-      const user = setup.db.users.get(String(guardUserIdValue));
-      const pending = [...setup.db.multipartUploads.values()].filter((upload) =>
-        upload.user_id === String(multipartUserIdValue) && upload.status === 'pending' && upload.created_at >= String(cutoffValue),
-      );
-      const singlePutBytes = [...reservations.values()]
-        .filter((reservation) => reservation.user_id === String(reservationUserIdValue)
-          && reservation.expires_at > String(reservationNowValue))
-        .reduce((sum, reservation) => sum + reservation.reserved_size, 0);
-      const activeCount = [...setup.db.multipartUploads.values()].filter((upload) =>
-        upload.user_id === String(countUserIdValue) && upload.status === 'pending' && upload.created_at >= String(countCutoffValue),
-      ).length;
-      if (!user || user.deletion_started_at !== null || user.bytes_used + Number(addedSizeValue) + pending.reduce((sum, upload) => sum + upload.size, 0)
-        + singlePutBytes > Number(quotaValue) || activeCount >= Number(maxPendingValue)) return result();
-      const id = String(uploadIdValue);
+      const user = setup.db.users.get(String(userId));
+      if (!user || user.deletion_started_at !== null || user.plan !== plan || busy
+        || (user.subscription_status !== 'active' && user.subscription_status !== 'trialing')
+        || manifestStates.get(String(userId))?.object_key === objectKey
+        || user.bytes_used + Math.max(0, Number(size) - priorSize) + pendingBytes + singlePutBytes > Number(quota)
+        || pending.length >= Number(maxPending)) return result();
+      const id = String(uploadId);
       if (setup.db.multipartUploads.has(id)) throw new Error('UNIQUE constraint failed: multipart_uploads.upload_id');
       setup.db.multipartUploads.set(id, {
-        upload_id: id,
-        user_id: String(userIdValue),
-        object_key: String(objectKeyValue),
-        size: Number(sizeValue),
-        part_size: Number(partSizeValue),
-        part_count: Number(partCountValue),
-        status: 'pending',
-        created_at: String(createdAtValue),
+        upload_id: id, user_id: String(userId), object_key: String(objectKey), size: Number(size),
+        part_size: Number(partSize), part_count: Number(partCount), status: 'pending', created_at: String(now),
       });
       return result([], 1);
     }
@@ -334,5 +450,5 @@ export function makeStorageEnv() {
     return originalExecute(sql, values);
   }) as typeof setup.db.execute;
 
-  return { ...setup, reservations, manifestStates };
+  return { ...setup, bucket, reservations, manifestStates };
 }

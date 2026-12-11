@@ -259,7 +259,10 @@ export interface CommitResponse {
   /** `request.manifest` を送ったときだけ入る */
   manifest?: { status: 'applied' | 'conflict'; version: number };
 }
-/** DELETE /v1/account : 全データ削除 + アカウント削除（退会） */
+/** DELETE /v1/account : 全データ削除 + アカウント削除（退会）。トークン漏洩での破壊を防ぐため、パスワードでの再認証が必須（不一致は 401 `unauthorized`） */
+export interface DeleteAccountRequest {
+  password: string;
+}
 
 // --- storage / multipart（大容量ファイル。D がサーバー側、C がクライアント側） ---
 //

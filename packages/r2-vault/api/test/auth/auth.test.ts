@@ -30,6 +30,13 @@ async function postAuth(env: ReturnType<typeof makeEnv>['env'], path: string, bo
   }), env, executionContext());
 }
 
+function deleteAccountRequest(token: string, body = JSON.stringify({ password: PASSWORD }), ip?: string): Request {
+  const headers = new Headers(bearer(token));
+  headers.set('Content-Type', 'application/json');
+  if (ip) headers.set('CF-Connecting-IP', ip);
+  return authRequest('/v1/account', { method: 'DELETE', headers, body });
+}
+
 function base64url(text: string): string {
   return btoa(text).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
@@ -70,7 +77,7 @@ describe('auth endpoints', () => {
     expect(row.password_hash).toBe(`pbkdf2-sha256$100000$${row.password_salt}$${Array.from(expectedHash, (byte) => byte.toString(16).padStart(2, '0')).join('')}`);
     const payloadPart = body.token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
     const tokenPayload = JSON.parse(atob(payloadPart + '='.repeat((4 - payloadPart.length % 4) % 4))) as { iat: number; exp: number };
-    expect(tokenPayload.exp - tokenPayload.iat).toBe(30 * 24 * 60 * 60);
+    expect(tokenPayload.exp - tokenPayload.iat).toBe(7 * 24 * 60 * 60);
     expect(await authenticate(authRequest('/v1/me', { headers: bearer(body.token) }), setup.env)).toEqual({ userId: body.userId });
 
     const duplicate = await postAuth(setup.env, '/v1/auth/register', { email: 'USER@example.test', password: PASSWORD });
@@ -201,7 +208,7 @@ describe('auth endpoints', () => {
     expect((await noPlan!.json() as { usage: { quotaBytes: number } }).usage.quotaBytes).toBe(0);
   });
 
-  it('strictly validates JWT signature, expiry, algorithm, and claims while leaving account state to handlers', async () => {
+  it('strictly validates JWT signature, expiry, algorithm, claims, and revocation', async () => {
     const user = setup.db.addUser();
     const now = Math.floor(Date.now() / 1000);
     const good = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256', typ: 'JWT' }, { sub: user.id, iat: now, exp: now + 3600 });
@@ -214,6 +221,8 @@ describe('auth endpoints', () => {
 
     const expired = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256', typ: 'JWT' }, { sub: user.id, iat: now - 7200, exp: now - 3600 });
     expect(await authenticate(request(expired), setup.env)).toBeNull();
+    const oldLifetime = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256' }, { sub: user.id, iat: now, exp: now + 30 * 24 * 60 * 60 });
+    expect(await authenticate(request(oldLifetime), setup.env)).toBeNull();
     const unsigned = `${base64url(JSON.stringify({ alg: 'none' }))}.${base64url(JSON.stringify({ sub: user.id, iat: now, exp: now + 3600 }))}.`;
     expect(await authenticate(request(unsigned), setup.env)).toBeNull();
     const wrongAlgorithm = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS512', typ: 'JWT' }, { sub: user.id, iat: now, exp: now + 3600 });
@@ -221,18 +230,83 @@ describe('auth endpoints', () => {
     const missingClaims = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256' }, { sub: user.id, exp: now + 3600 });
     expect(await authenticate(request(missingClaims), setup.env)).toBeNull();
 
-    setup.db.users.delete(user.id);
+    user.tokens_valid_after = now + 0.5;
     expect(await authenticate(request(good), setup.env)).toEqual({ userId: user.id });
+    user.tokens_valid_after = now + 1;
+    expect(await authenticate(request(good), setup.env)).toBeNull();
+    user.tokens_valid_after = now;
+    expect(await authenticate(request(good), setup.env)).toEqual({ userId: user.id });
+
+    setup.db.users.delete(user.id);
+    expect(await authenticate(request(good), setup.env)).toBeNull();
+  });
+
+  it('requires a valid password body before changing account or storage state', async () => {
+    const { userId, token } = await registerUser(setup.env, 'reauth@example.test', PASSWORD);
+    const cancelStripeSubscriptions = vi.fn();
+    const handler = createAuthHandler({ cancelStripeSubscriptions });
+    const noBody = authRequest('/v1/account', { method: 'DELETE', headers: bearer(token) });
+    const malformed = ['{', '{}', '{"password":7}', '{"password":"short"}', JSON.stringify({ password: 'incorrect fixture password' })];
+    for (const request of [noBody, ...malformed.map((body) => deleteAccountRequest(token, body))]) {
+      const response = await handler(request, setup.env, executionContext());
+      expect(response?.status).toBe(401);
+      expect(await response!.json()).toEqual({ error: { code: 'unauthorized', message: 'unauthorized' } });
+    }
+    expect(setup.db.users.get(userId)).toMatchObject({ deletion_started_at: null, tokens_valid_after: null });
+    expect(cancelStripeSubscriptions).not.toHaveBeenCalled();
+    expect(setup.bucket.listPrefixes).toHaveLength(0);
+  });
+
+  it('shares deletion password failures and all three limits with login', async () => {
+    const email = 'delete-limit@example.test';
+    const ip = '192.0.2.44';
+    const { token } = await registerUser(setup.env, email, PASSWORD);
+    const handler = createAuthHandler();
+    const wrong = JSON.stringify({ password: 'incorrect fixture password' });
+    const now = Math.floor(Date.now() / 1000);
+    const pair = JSON.stringify([email, ip]);
+    for (let i = 0; i < 5; i += 1) {
+      expect((await handler(deleteAccountRequest(token, wrong, ip), setup.env, executionContext()))?.status).toBe(401);
+    }
+    for (const key of [pair, `email:${email}`, `ip:${ip}`]) {
+      expect(setup.db.attempts.get(key)?.count).toBe(5);
+    }
+    expect((await handler(deleteAccountRequest(token, wrong, ip), setup.env, executionContext()))?.status).toBe(429);
+    expect((await postAuth(setup.env, '/v1/auth/login', { email, password: PASSWORD }, { 'CF-Connecting-IP': ip }))?.status).toBe(429);
+
+    setup.db.seedAttempt(`email:${email}`, 10, now);
+    expect((await handler(deleteAccountRequest(token, wrong, '192.0.2.45'), setup.env, executionContext()))?.status).toBe(429);
+    setup.db.attempts.delete(`email:${email}`);
+    setup.db.attempts.delete(pair);
+    setup.db.seedAttempt(`ip:${ip}`, 30, now);
+    expect((await handler(deleteAccountRequest(token, wrong, ip), setup.env, executionContext()))?.status).toBe(429);
+  });
+
+  it('runs dummy PBKDF2 for invalid stored hashes and missing accounts', async () => {
+    const { userId, token } = await registerUser(setup.env, 'dummy@example.test', PASSWORD);
+    setup.db.users.get(userId)!.password_hash = 'invalid simulated hash';
+    const handler = createAuthHandler();
+    const deriveBits = vi.spyOn(crypto.subtle, 'deriveBits');
+    try {
+      const invalidHash = await handler(deleteAccountRequest(token), setup.env, executionContext());
+      setup.db.users.delete(userId);
+      const missingUser = await handler(deleteAccountRequest(token), setup.env, executionContext());
+      expect(invalidHash?.status).toBe(401);
+      expect(missingUser?.status).toBe(401);
+      expect(await invalidHash!.json()).toEqual(await missingUser!.json());
+      expect(deriveBits).toHaveBeenCalledTimes(2);
+      for (const [params] of deriveBits.mock.calls) {
+        expect(params).toMatchObject({ name: 'PBKDF2', iterations: 100_000 });
+      }
+    } finally {
+      deriveBits.mockRestore();
+    }
   });
 
   it('deletes every own R2 page and account row while preserving another tenant', async () => {
-    const own = setup.db.addUser();
+    const { userId, token } = await registerUser(setup.env, 'delete@example.test', PASSWORD);
+    const own = setup.db.users.get(userId)!;
     const other = setup.db.addUser({ email: 'other@example.test' });
-    const token = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256' }, {
-      sub: own.id,
-      iat: Math.floor(Date.now() / 1000),
-      exp: Math.floor(Date.now() / 1000) + 3600,
-    });
     for (let i = 0; i < 1001; i += 1) setup.bucket.objects.set(`u/${own.id}/key_${i}`, { size: i });
     setup.bucket.objects.set(`u/${other.id}/keep`, { size: 10 });
     const pending = await setup.bucket.createMultipartUpload(`u/${own.id}/pending.enc`);
@@ -255,8 +329,10 @@ describe('auth endpoints', () => {
     setup.db.llmCache.add(`u:${own.id}:deadbeef`);
     setup.db.llmCache.add(`u:${other.id}:deadbeef`);
 
-    const response = await handleAuth(authRequest('/v1/account', { method: 'DELETE', headers: bearer(token) }), setup.env, executionContext());
+    const response = await handleAuth(deleteAccountRequest(token), setup.env, executionContext());
     expect(response?.status).toBe(204);
+    const me = await handleAuth(authRequest('/v1/me', { headers: bearer(token) }), setup.env, executionContext());
+    expect(me?.status).toBe(401);
     expect(setup.db.users.has(own.id)).toBe(false);
     expect(setup.db.users.has(other.id)).toBe(true);
     expect(setup.bucket.deletes).toHaveLength(1001);
@@ -270,15 +346,11 @@ describe('auth endpoints', () => {
     expect([...setup.db.llmCache]).toEqual([`u:${other.id}:deadbeef`]);
     expect(setup.db.attempts.has(ownEmailPairKey)).toBe(false);
     expect(setup.db.attempts.has(`email:${own.email}`)).toBe(false);
-  });
+  }, 15_000);
 
   it('cancels Stripe before account deletion and preserves all data if cancellation fails', async () => {
-    const own = setup.db.addUser();
-    const token = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256' }, {
-      sub: own.id,
-      iat: Math.floor(Date.now() / 1000),
-      exp: Math.floor(Date.now() / 1000) + 3600,
-    });
+    const { userId, token } = await registerUser(setup.env, 'stripe@example.test', PASSWORD);
+    const own = setup.db.users.get(userId)!;
     setup.bucket.objects.set(`u/${own.id}/keep`, { size: 7 });
     setup.db.llmUsage.set(own.id, { month_count: 1, monthly_input_chars: 10 });
 
@@ -291,42 +363,47 @@ describe('auth endpoints', () => {
       },
     });
     const deleted = await successfulHandler(
-      authRequest('/v1/account', { method: 'DELETE', headers: bearer(token) }),
+      deleteAccountRequest(token),
       setup.env,
       executionContext(),
     );
     expect(deleted?.status).toBe(204);
     expect(cancellationCalled).toBe(true);
 
-    const preserved = setup.db.addUser({ email: 'preserve@example.test' });
-    const preservedToken = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256' }, {
-      sub: preserved.id,
-      iat: Math.floor(Date.now() / 1000),
-      exp: Math.floor(Date.now() / 1000) + 3600,
-    });
+    const registered = await registerUser(setup.env, 'preserve@example.test', PASSWORD);
+    const preserved = setup.db.users.get(registered.userId)!;
+    const preservedToken = registered.token;
     setup.bucket.objects.set(`u/${preserved.id}/keep`, { size: 9 });
     setup.db.llmUsage.set(preserved.id, { month_count: 2, monthly_input_chars: 20 });
+    const ip = '192.0.2.53';
+    const pair = JSON.stringify([preserved.email, ip]);
+    setup.db.seedAttempt(pair, 1, Math.floor(Date.now() / 1000));
     const failingHandler = createAuthHandler({ cancelStripeSubscriptions: async () => { throw new Error('Stripe unavailable'); } });
     const failed = await failingHandler(
-      authRequest('/v1/account', { method: 'DELETE', headers: bearer(preservedToken) }),
+      deleteAccountRequest(preservedToken, undefined, ip),
       setup.env,
       executionContext(),
     );
     expect(failed?.status).toBe(502);
     expect(setup.db.users.has(preserved.id)).toBe(true);
     expect(preserved.deletion_started_at).not.toBeNull();
+    expect(preserved.tokens_valid_after).toBe(Math.floor(Date.parse(preserved.deletion_started_at!) / 1000) + 1);
+    expect(setup.db.attempts.has(pair)).toBe(false);
     expect(setup.db.llmUsage.has(preserved.id)).toBe(true);
     expect(setup.bucket.objects.has(`u/${preserved.id}/keep`)).toBe(true);
     expect(setup.bucket.listPrefixes).not.toContain(`u/${preserved.id}/`);
+    const oldMe = await handleAuth(authRequest('/v1/me', { headers: bearer(preservedToken) }), setup.env, executionContext());
+    expect(oldMe?.status).toBe(401);
+    const login = await postAuth(setup.env, '/v1/auth/login', { email: preserved.email, password: PASSWORD });
+    expect(login?.status).toBe(200);
+    const { token: retryToken } = await login!.json() as { token: string };
+    const retry = createAuthHandler({ cancelStripeSubscriptions: async () => {} });
+    expect((await retry(deleteAccountRequest(retryToken), setup.env, executionContext()))?.status).toBe(204);
   });
 
   it('preserves the account and multipart record when R2 abort fails during deletion', async () => {
-    const own = setup.db.addUser();
-    const token = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256' }, {
-      sub: own.id,
-      iat: Math.floor(Date.now() / 1000),
-      exp: Math.floor(Date.now() / 1000) + 3600,
-    });
+    const { userId, token } = await registerUser(setup.env, 'abort@example.test', PASSWORD);
+    const own = setup.db.users.get(userId)!;
     const pending = await setup.bucket.createMultipartUpload(`u/${own.id}/pending.enc`);
     setup.db.multipartUploads.set(pending.uploadId, {
       upload_id: pending.uploadId,
@@ -340,7 +417,7 @@ describe('auth endpoints', () => {
     });
     setup.bucket.abortFailures.add(pending.uploadId);
 
-    const response = await handleAuth(authRequest('/v1/account', { method: 'DELETE', headers: bearer(token) }), setup.env, executionContext());
+    const response = await handleAuth(deleteAccountRequest(token), setup.env, executionContext());
     expect(response?.status).toBe(500);
     expect(await response!.json()).toMatchObject({ error: { code: 'internal', message: 'internal error' } });
     expect(setup.db.users.has(own.id)).toBe(true);

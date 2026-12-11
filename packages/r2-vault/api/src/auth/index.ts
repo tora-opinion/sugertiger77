@@ -1,12 +1,13 @@
 import { PLAN_QUOTA_BYTES } from 'r2-vault-contracts';
-import type { AuthedUser, PlanId, SubscriptionRecord, SubscriptionStore } from 'r2-vault-contracts';
+import type { AuthedUser, DeleteAccountRequest, PlanId, SubscriptionRecord, SubscriptionStore } from 'r2-vault-contracts';
 import type { Env } from '../env.js';
 
 // Cloudflare Workers reject Web Crypto PBKDF2 calls above 100,000 iterations.
 const PBKDF2_ITERATIONS = 100_000;
 const PASSWORD_BYTES = 32;
 const SALT_BYTES = 16;
-const JWT_TTL_SECONDS = 30 * 24 * 60 * 60;
+// Revocation is limited outside account deletion, so cap stolen-token exposure.
+const JWT_TTL_SECONDS = 7 * 24 * 60 * 60;
 const LOGIN_WINDOW_SECONDS = 15 * 60;
 const MAX_PAIR_LOGIN_FAILURES = 5;
 const MAX_EMAIL_LOGIN_FAILURES = 10;
@@ -15,6 +16,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0
 const EMAIL_PATTERN = /^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+$/i;
 const encoder = new TextEncoder();
 const DUMMY_SALT = new Uint8Array(SALT_BYTES);
+const DUMMY_HASH = new Uint8Array(PASSWORD_BYTES);
 
 type AuthErrorCode = 'invalid_request' | 'unauthorized' | 'rate_limited' | 'not_found' | 'internal';
 
@@ -39,7 +41,10 @@ interface UserRow {
   stripe_customer_id: string | null;
   current_period_end: string | null;
   bytes_used: number;
+  tokens_valid_after: number | null;
 }
+
+type PasswordRow = Pick<UserRow, 'password_hash' | 'password_salt'>;
 
 interface JwtPayload {
   sub: string;
@@ -85,8 +90,12 @@ function isValidEmail(email: string): boolean {
   return localPart.length <= 64 && !localPart.startsWith('.') && !localPart.endsWith('.') && !localPart.includes('..');
 }
 
+function isValidPassword(password: unknown): password is string {
+  return typeof password === 'string' && password.length >= 10 && password.length <= 1024;
+}
+
 function normalizeAuthBody(value: unknown): { email: string; password: string } {
-  if (!isRecord(value) || typeof value.email !== 'string' || typeof value.password !== 'string') {
+  if (!isRecord(value) || typeof value.email !== 'string' || !isValidPassword(value.password)) {
     throw new AuthError(400, 'invalid_request', 'invalid request');
   }
 
@@ -95,13 +104,19 @@ function normalizeAuthBody(value: unknown): { email: string; password: string } 
   if (
     email.length < 3 ||
     email.length > 254 ||
-    !isValidEmail(email) ||
-    password.length < 10 ||
-    password.length > 1024
+    !isValidEmail(email)
   ) {
     throw new AuthError(400, 'invalid_request', 'invalid request');
   }
   return { email, password };
+}
+
+async function readDeleteAccountBody(req: Request): Promise<DeleteAccountRequest> {
+  const body: unknown = await req.json().catch(() => null);
+  if (!isRecord(body) || !isValidPassword(body.password)) {
+    throw new AuthError(401, 'unauthorized', 'unauthorized');
+  }
+  return { password: body.password };
 }
 
 function toHex(bytes: Uint8Array): string {
@@ -143,6 +158,7 @@ function encodePasswordHash(salt: Uint8Array, hash: Uint8Array): string {
 }
 
 function parsePasswordHash(passwordHash: string, passwordSalt: string): ParsedPasswordHash | null {
+  if (typeof passwordHash !== 'string' || typeof passwordSalt !== 'string') return null;
   if (passwordHash.startsWith('pbkdf2-sha256$')) {
     const parts = passwordHash.split('$');
     if (parts.length !== 4 || !/^[1-9][0-9]*$/.test(parts[1])) return null;
@@ -179,6 +195,12 @@ function constantTimeEqual(left: Uint8Array, right: Uint8Array): boolean {
   return difference === 0;
 }
 
+async function verifyPassword(password: string, user: PasswordRow | null): Promise<ParsedPasswordHash | null> {
+  const parsed = user ? parsePasswordHash(user.password_hash, user.password_salt) : null;
+  const actual = await hashPassword(password, parsed?.salt ?? DUMMY_SALT, parsed?.iterations ?? PBKDF2_ITERATIONS);
+  return constantTimeEqual(actual, parsed?.hash ?? DUMMY_HASH) ? parsed : null;
+}
+
 function base64UrlEncode(bytes: Uint8Array): string {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -202,8 +224,11 @@ async function hmacKey(secret: string, usages: KeyUsage[]): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, usages);
 }
 
-async function issueToken(userId: string, secret: string): Promise<string> {
+async function issueToken(userId: string, secret: string, validAfter: number | null = null): Promise<string> {
   if (!secret) throw new Error('JWT secret is not configured');
+  // A login in the same second as deletion must wait for a usable issue time.
+  const delay = validAfter !== null && Number.isInteger(validAfter) ? validAfter * 1000 - Date.now() : 0;
+  if (delay > 0) await new Promise<void>((resolve) => setTimeout(resolve, delay + 1));
   const iat = Math.floor(Date.now() / 1000);
   const header = base64UrlEncode(encoder.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
   const payload: JwtPayload = { sub: userId, iat, exp: iat + JWT_TTL_SECONDS };
@@ -213,7 +238,7 @@ async function issueToken(userId: string, secret: string): Promise<string> {
   return `${signingInput}.${base64UrlEncode(new Uint8Array(signature))}`;
 }
 
-async function authenticateToken(token: string, env: Env): Promise<AuthedUser | null> {
+async function verifyToken(token: string, env: Env): Promise<JwtPayload | null> {
   if (!env.JWT_SECRET || token.length > 8192) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -264,18 +289,30 @@ async function authenticateToken(token: string, env: Env): Promise<AuthedUser | 
     return null;
   }
   if (!validSignature) return null;
-  // A valid short-lived token remains authenticated through account deletion so
-  // storage handlers can return their explicit 410 account-unavailable result.
-  // Handlers that access account data still check D1 ownership and lifecycle state.
-  return { userId: sub };
+  return { sub, iat, exp };
+}
+
+function isTokenRevoked(payload: JwtPayload, user: Pick<UserRow, 'tokens_valid_after'>): boolean {
+  const cutoff = user.tokens_valid_after;
+  return cutoff !== null && Number.isInteger(cutoff) && payload.iat < cutoff;
+}
+
+async function authenticateToken(token: string, env: Env): Promise<AuthedUser | null> {
+  const payload = await verifyToken(token, env);
+  if (!payload) return null;
+  const user = await env.DB.prepare('SELECT tokens_valid_after FROM users WHERE id = ?')
+    .bind(payload.sub)
+    .first<Pick<UserRow, 'tokens_valid_after'>>();
+  return user && !isTokenRevoked(payload, user) ? { userId: payload.sub } : null;
+}
+
+function bearerToken(req: Request): string | null {
+  return /^Bearer ([^\s]+)$/.exec(req.headers.get('Authorization') ?? '')?.[1] ?? null;
 }
 
 async function authenticateRequest(req: Request, env: Env): Promise<AuthedUser | null> {
-  const authorization = req.headers.get('Authorization');
-  if (!authorization) return null;
-  const match = /^Bearer ([^\s]+)$/.exec(authorization);
-  if (!match) return null;
-  return authenticateToken(match[1], env);
+  const token = bearerToken(req);
+  return token ? authenticateToken(token, env) : null;
 }
 
 function emailIpKey(email: string, ip: string): string {
@@ -317,15 +354,11 @@ async function handleRegister(req: Request, env: Env): Promise<Response> {
   return Response.json({ token: await issueToken(userId, env.JWT_SECRET), userId }, { status: 201 });
 }
 
-async function handleLogin(req: Request, env: Env): Promise<Response> {
-  const { email, password } = normalizeAuthBody(await readJson(req));
+async function checkLoginAttempts(req: Request, env: Env, email: string) {
   const rawIp = req.headers.get('CF-Connecting-IP')?.trim() || 'unknown';
   const ip = rawIp.length <= 128 ? rawIp : 'invalid-ip';
   const attemptKeys = loginAttemptKeys(email, ip);
   const now = Math.floor(Date.now() / 1000);
-  await env.DB.prepare('DELETE FROM login_attempts WHERE window_started_at <= ?')
-    .bind(now - LOGIN_WINDOW_SECONDS)
-    .run();
   const priorAttempts = await Promise.all(attemptKeys.map(({ key }) =>
     env.DB.prepare('SELECT count, window_started_at FROM login_attempts WHERE key = ?')
       .bind(key)
@@ -336,35 +369,51 @@ async function handleLogin(req: Request, env: Env): Promise<Response> {
   )) {
     throw new AuthError(429, 'rate_limited', 'too many login attempts');
   }
+  return attemptKeys;
+}
+
+async function pruneLoginAttempts(env: Env, now: number): Promise<void> {
+  await env.DB.prepare('DELETE FROM login_attempts WHERE window_started_at <= ?')
+    .bind(now - LOGIN_WINDOW_SECONDS)
+    .run();
+}
+
+async function recordLoginFailure(env: Env, attemptKeys: ReturnType<typeof loginAttemptKeys>): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  await pruneLoginAttempts(env, now);
+  const results = await env.DB.batch(attemptKeys.map(({ key }) => env.DB.prepare(
+    `INSERT INTO login_attempts (key, count, window_started_at) VALUES (?, 1, ?)
+     ON CONFLICT(key) DO UPDATE SET
+       count = CASE WHEN login_attempts.window_started_at <= ? - ${LOGIN_WINDOW_SECONDS} THEN 1 ELSE login_attempts.count + 1 END,
+       window_started_at = CASE WHEN login_attempts.window_started_at <= ? - ${LOGIN_WINDOW_SECONDS} THEN ? ELSE login_attempts.window_started_at END
+     RETURNING count`,
+  ).bind(key, now, now, now, now)));
+  if (results.some((result, index) => {
+    const row = result.results[0] as { count?: unknown } | undefined;
+    return typeof row?.count !== 'number' || row.count > attemptKeys[index].limit;
+  })) {
+    throw new AuthError(429, 'rate_limited', 'too many login attempts');
+  }
+}
+
+async function clearLoginPair(env: Env, key: string): Promise<void> {
+  await pruneLoginAttempts(env, Math.floor(Date.now() / 1000));
+  await env.DB.prepare('DELETE FROM login_attempts WHERE key = ?').bind(key).run();
+}
+
+async function handleLogin(req: Request, env: Env): Promise<Response> {
+  const { email, password } = normalizeAuthBody(await readJson(req));
+  const attemptKeys = await checkLoginAttempts(req, env, email);
 
   const user = await env.DB.prepare(
-    'SELECT id, password_hash, password_salt FROM users WHERE email = ?',
+    'SELECT id, password_hash, password_salt, tokens_valid_after FROM users WHERE email = ?',
   )
     .bind(email)
-    .first<Pick<UserRow, 'id' | 'password_hash' | 'password_salt'>>();
+    .first<Pick<UserRow, 'id' | 'tokens_valid_after'> & PasswordRow>();
 
-  const parsedPassword = user ? parsePasswordHash(user.password_hash, user.password_salt) : null;
-  const actualHash = await hashPassword(
-    password,
-    parsedPassword?.salt ?? DUMMY_SALT,
-    parsedPassword?.iterations ?? PBKDF2_ITERATIONS,
-  );
-  const passwordMatches = parsedPassword !== null && constantTimeEqual(actualHash, parsedPassword.hash);
-
-  if (!user || !passwordMatches || !parsedPassword) {
-    const results = await env.DB.batch(attemptKeys.map(({ key }) => env.DB.prepare(
-      `INSERT INTO login_attempts (key, count, window_started_at) VALUES (?, 1, ?)
-       ON CONFLICT(key) DO UPDATE SET
-         count = CASE WHEN login_attempts.window_started_at <= ? - ${LOGIN_WINDOW_SECONDS} THEN 1 ELSE login_attempts.count + 1 END,
-         window_started_at = CASE WHEN login_attempts.window_started_at <= ? - ${LOGIN_WINDOW_SECONDS} THEN ? ELSE login_attempts.window_started_at END
-       RETURNING count`,
-    ).bind(key, now, now, now, now)));
-    if (results.some((result, index) => {
-      const row = result.results[0] as { count?: unknown } | undefined;
-      return typeof row?.count !== 'number' || row.count > attemptKeys[index].limit;
-    })) {
-      throw new AuthError(429, 'rate_limited', 'too many login attempts');
-    }
+  const parsedPassword = await verifyPassword(password, user);
+  if (!user || !parsedPassword) {
+    await recordLoginFailure(env, attemptKeys);
     throw new AuthError(401, 'unauthorized', 'invalid email or password');
   }
 
@@ -376,8 +425,8 @@ async function handleLogin(req: Request, env: Env): Promise<Response> {
       .run();
   }
 
-  await env.DB.prepare('DELETE FROM login_attempts WHERE key = ?').bind(attemptKeys[0].key).run();
-  return Response.json({ token: await issueToken(user.id, env.JWT_SECRET), userId: user.id });
+  await clearLoginPair(env, attemptKeys[0].key);
+  return Response.json({ token: await issueToken(user.id, env.JWT_SECRET, user.tokens_valid_after), userId: user.id });
 }
 
 async function handleMe(req: Request, env: Env): Promise<Response> {
@@ -405,25 +454,38 @@ async function handleAccountDelete(
   env: Env,
   cancelStripeSubscriptions?: CancelStripeSubscriptions,
 ): Promise<Response> {
-  const user = await authenticateRequest(req, env);
-  if (!user) throw new AuthError(401, 'unauthorized', 'unauthorized');
+  const token = bearerToken(req);
+  const payload = token && await verifyToken(token, env);
+  if (!payload) throw new AuthError(401, 'unauthorized', 'unauthorized');
+  const { password } = await readDeleteAccountBody(req);
 
-  const account = await env.DB.prepare('SELECT email, deletion_started_at FROM users WHERE id = ?')
-    .bind(user.userId)
-    .first<{ email: string; deletion_started_at: string | null }>();
-  if (!account) throw new AuthError(404, 'not_found', 'account not found');
+  const userId = payload.sub;
+  const account = await env.DB.prepare('SELECT email, password_hash, password_salt, tokens_valid_after FROM users WHERE id = ?')
+    .bind(userId)
+    .first<Pick<UserRow, 'email' | 'tokens_valid_after'> & PasswordRow>();
+  if (!account || isTokenRevoked(payload, account)) {
+    await verifyPassword(password, null);
+    throw new AuthError(401, 'unauthorized', 'unauthorized');
+  }
+  const attemptKeys = await checkLoginAttempts(req, env, account.email);
+  if (!await verifyPassword(password, account)) {
+    await recordLoginFailure(env, attemptKeys);
+    throw new AuthError(401, 'unauthorized', 'unauthorized');
+  }
 
-  const deletionStartedAt = account.deletion_started_at ?? new Date().toISOString();
+  const now = new Date();
   const marked = await env.DB.prepare(
-    'UPDATE users SET deletion_started_at = COALESCE(deletion_started_at, ?) WHERE id = ?',
-  ).bind(deletionStartedAt, user.userId).run();
-  if (marked.meta.changes === 0) throw new AuthError(404, 'not_found', 'account not found');
+    `UPDATE users SET tokens_valid_after = ?, deletion_started_at = COALESCE(deletion_started_at, ?)
+     WHERE id = ? AND (typeof(tokens_valid_after) != 'integer' OR tokens_valid_after <= ?)`,
+  ).bind(Math.floor(now.getTime() / 1000) + 1, now.toISOString(), userId, payload.iat).run();
+  if (marked.meta.changes === 0) throw new AuthError(401, 'unauthorized', 'unauthorized');
+  await clearLoginPair(env, attemptKeys[0].key);
 
   if (!cancelStripeSubscriptions) {
     throw new AuthError(500, 'internal', 'account deletion failed');
   }
   try {
-    await cancelStripeSubscriptions(user.userId, env);
+    await cancelStripeSubscriptions(userId, env);
   } catch {
     // Deletion remains marked for retry. Clearing the marker here could reopen
     // storage while a concurrent deletion attempt is already removing objects.
@@ -432,17 +494,17 @@ async function handleAccountDelete(
 
   const pendingUploads = await env.DB.prepare(
     "SELECT upload_id, object_key FROM multipart_uploads WHERE user_id = ? AND status = 'pending'",
-  ).bind(user.userId).all<PendingMultipartUploadRow>();
+  ).bind(userId).all<PendingMultipartUploadRow>();
   for (const upload of pendingUploads.results) {
     try {
-      await env.BUCKET.resumeMultipartUpload(`u/${user.userId}/${upload.object_key}`, upload.upload_id).abort();
+      await env.BUCKET.resumeMultipartUpload(`u/${userId}/${upload.object_key}`, upload.upload_id).abort();
     } catch (error) {
       if (!isMissingR2MultipartUpload(error)) throw error;
     }
   }
-  await env.DB.prepare('DELETE FROM multipart_uploads WHERE user_id = ?').bind(user.userId).run();
+  await env.DB.prepare('DELETE FROM multipart_uploads WHERE user_id = ?').bind(userId).run();
 
-  const prefix = `u/${user.userId}/`;
+  const prefix = `u/${userId}/`;
   let cursor: string | undefined;
   const seenCursors = new Set<string>();
   while (true) {
@@ -458,11 +520,11 @@ async function handleAccountDelete(
     cursor = page.cursor;
   }
 
-  await env.DB.prepare('DELETE FROM llm_usage WHERE user_id = ?').bind(user.userId).run();
-  await env.DB.prepare('DELETE FROM llm_cache WHERE cache_key LIKE ?').bind(`u:${user.userId}:%`).run();
+  await env.DB.prepare('DELETE FROM llm_usage WHERE user_id = ?').bind(userId).run();
+  await env.DB.prepare('DELETE FROM llm_cache WHERE cache_key LIKE ?').bind(`u:${userId}:%`).run();
 
   const attempts = await env.DB.prepare('SELECT key FROM login_attempts').all<{ key: string }>();
-  const attemptKeys = attempts.results.flatMap(({ key }) => {
+  const accountAttemptKeys = attempts.results.flatMap(({ key }) => {
     if (key === `email:${account.email}`) return [key];
     try {
       const parsed: unknown = JSON.parse(key);
@@ -471,13 +533,13 @@ async function handleAccountDelete(
       return [];
     }
   });
-  for (let offset = 0; offset < attemptKeys.length; offset += 90) {
-    await env.DB.batch(attemptKeys.slice(offset, offset + 90).map((key) =>
+  for (let offset = 0; offset < accountAttemptKeys.length; offset += 90) {
+    await env.DB.batch(accountAttemptKeys.slice(offset, offset + 90).map((key) =>
       env.DB.prepare('DELETE FROM login_attempts WHERE key = ?').bind(key),
     ));
   }
 
-  const deleted = await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.userId).run();
+  const deleted = await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId).run();
   if (deleted.meta.changes === 0) throw new AuthError(404, 'not_found', 'account not found');
   return new Response(null, { status: 204 });
 }

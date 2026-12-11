@@ -13,6 +13,7 @@ export interface FakeUser {
   current_period_end: string | null;
   bytes_used: number;
   deletion_started_at: string | null;
+  tokens_valid_after: number | null;
 }
 
 export const TEST_PLAN_QUOTA_BYTES = {
@@ -150,6 +151,7 @@ export class FakeD1 {
       current_period_end: null,
       bytes_used: 0,
       deletion_started_at: null,
+      tokens_valid_after: null,
       ...overrides,
     };
     this.users.set(user.id, user);
@@ -172,9 +174,14 @@ export class FakeD1 {
     if (normalized.startsWith('select key from login_attempts')) {
       return result([...this.attempts.keys()].map((key) => ({ key })));
     }
-    if (normalized.startsWith('select id, password_hash, password_salt from users where email')) {
+    if (normalized === 'select id, password_hash, password_salt, tokens_valid_after from users where email = ?') {
       const user = [...this.users.values()].find((item) => item.email === values[0]);
-      return result(user ? [{ id: user.id, password_hash: user.password_hash, password_salt: user.password_salt }] : []);
+      return result(user ? [{
+        id: user.id,
+        password_hash: user.password_hash,
+        password_salt: user.password_salt,
+        tokens_valid_after: user.tokens_valid_after,
+      }] : []);
     }
     if (normalized.startsWith('select id, plan, subscription_status, stripe_customer_id, current_period_end from users')) {
       const user = normalized.includes('where stripe_customer_id')
@@ -217,9 +224,18 @@ export class FakeD1 {
         bytes_used: user.bytes_used,
       }] : []);
     }
-    if (normalized.startsWith('select email, deletion_started_at from users where id')) {
+    if (normalized === 'select tokens_valid_after from users where id = ?') {
       const user = this.users.get(String(values[0]));
-      return result(user ? [{ email: user.email, deletion_started_at: user.deletion_started_at }] : []);
+      return result(user ? [{ tokens_valid_after: user.tokens_valid_after }] : []);
+    }
+    if (normalized === 'select email, password_hash, password_salt, tokens_valid_after from users where id = ?') {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{
+        email: user.email,
+        password_hash: user.password_hash,
+        password_salt: user.password_salt,
+        tokens_valid_after: user.tokens_valid_after,
+      }] : []);
     }
     if (normalized.startsWith('select email from users where id')) {
       const user = this.users.get(String(values[0]));
@@ -371,6 +387,7 @@ export class FakeD1 {
         current_period_end: null,
         bytes_used: 0,
         deletion_started_at: null,
+        tokens_valid_after: null,
       });
       return result([], 1);
     }
@@ -482,11 +499,13 @@ export class FakeD1 {
       }
       return result([], Number(changed));
     }
-    if (normalized.startsWith('update users set deletion_started_at = coalesce')) {
-      const [startedAt, userId] = values.map(String);
-      const user = this.users.get(userId!);
-      if (!user) return result();
-      user.deletion_started_at ??= startedAt!;
+    if (normalized.startsWith('update users set tokens_valid_after = ?, deletion_started_at = coalesce')) {
+      const [cutoff, startedAt, userId, iat] = values;
+      const user = this.users.get(String(userId));
+      if (!user || (user.tokens_valid_after !== null && Number.isInteger(user.tokens_valid_after)
+        && user.tokens_valid_after > Number(iat))) return result();
+      user.tokens_valid_after = Number(cutoff);
+      user.deletion_started_at ??= String(startedAt);
       return result([], 1);
     }
     if (normalized.startsWith('update users set deletion_started_at = null where id = ? and deletion_started_at = ?')) {
@@ -517,6 +536,7 @@ export class FakeD1 {
         stripe_customer_id: 'stripe_customer_id',
         stripe_subscription_id: 'stripe_subscription_id',
         current_period_end: 'current_period_end',
+        tokens_valid_after: 'tokens_valid_after',
       };
       assignments.forEach((assignment, index) => {
         const column = assignment.split(' = ')[0];
