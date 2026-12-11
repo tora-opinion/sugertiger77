@@ -7,6 +7,7 @@ import {
   bearer,
   executionContext,
   makeStorageEnv,
+  readPutBytes,
 } from '../storage/helpers.js';
 
 const API_BASE = 'https://api.example.test';
@@ -67,7 +68,7 @@ export interface RouterHarness {
   storageManifestStates: Map<string, { user_id: string; version: number; object_key: string | null }>;
   /** Exact bytes of committed R2 objects, indexed by their full R2 key. */
   objectBytes: Map<string, Uint8Array>;
-  /** Writes received through signed PUT URLs or completed multipart uploads. */
+  /** Writes received through Worker PUT URLs or completed multipart uploads. */
   putKeys: string[];
   /** Part counts observed when the fake bucket completed multipart objects. */
   completedMultipartPartCounts: number[];
@@ -169,6 +170,14 @@ export function makeRouterHarness(): RouterHarness {
     return originalExecute(sql, values);
   }) as typeof setup.db.execute;
 
+  setup.bucket.put = async (key, body) => {
+    const bytes = await readPutBytes(body);
+    setup.bucket.objects.set(key, { size: bytes.byteLength, uploaded: new Date() });
+    objectBytes.set(key, bytes);
+    putKeys.push(key);
+    return { httpEtag: '"fake-single-put-etag"' };
+  };
+
   const originalDelete = setup.bucket.delete.bind(setup.bucket);
   setup.bucket.delete = async (keys: string | string[]): Promise<void> => {
     const list = typeof keys === 'string' ? [keys] : keys;
@@ -252,16 +261,6 @@ export function makeRouterHarness(): RouterHarness {
         return new Response(null, { status: 403 });
       }
       const r2Key = `u/${userId}/${objectKey}`;
-      if (request.method === 'PUT') {
-        const contentLength = request.headers.get('content-length');
-        if (!contentLength || !/^\d+$/.test(contentLength)) return new Response(null, { status: 411 });
-        const bytes = new Uint8Array(await request.arrayBuffer());
-        if (Number(contentLength) !== bytes.byteLength) return new Response(null, { status: 400 });
-        setup.bucket.objects.set(r2Key, { size: bytes.byteLength });
-        objectBytes.set(r2Key, bytes);
-        putKeys.push(r2Key);
-        return new Response(null, { status: 200, headers: { etag: 'fake-single-put-etag' } });
-      }
       if (request.method === 'GET') {
         const bytes = objectBytes.get(r2Key);
         if (!bytes) return new Response(null, { status: 404 });

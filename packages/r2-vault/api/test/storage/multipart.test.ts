@@ -9,7 +9,7 @@ vi.mock('r2-vault-contracts', () => {
   const partSize = (size: number) => Math.max(4, Math.ceil(size / 100) * 4);
   return {
     MANIFEST_OBJECT_KEY: 'manifest.enc',
-    SINGLE_PUT_MAX_BYTES: 5 * 1024 ** 3 - 5 * 1024 ** 2,
+    MULTIPART_THRESHOLD_BYTES: 64 * 1024 ** 2,
     MULTIPART_MAX_OBJECT_BYTES: 10_000 * 90 * 1024 ** 2,
     multipartPartSize: partSize,
     multipartPartCount: (size: number) => Math.ceil(size / partSize(size)),
@@ -121,10 +121,17 @@ describe('multipart storage endpoints', () => {
       expect(setup.db.executed.filter(({ sql }) =>
         sql.replace(/\s+/g, ' ').trim().toLowerCase().startsWith("update multipart_uploads set status = 'completed'"),
       )).toHaveLength(updatesBeforeRetry);
+      const reservation = setup.reservations.get(`${user.id}\0${scenario.objectKey}`)!;
+      expect(reservation.put_at).toBe(reservation.created_at);
+      expect(Date.parse(reservation.expires_at) - Date.parse(reservation.put_at!)).toBe(3_600_000);
+      reservation.expires_at = new Date(Date.now() - 1).toISOString();
       const commit = await postFor(setup, user.id, '/v1/storage/commit', { uploaded: [scenario.objectKey], deleted: [] });
       expect(commit?.status).toBe(200);
       committedBytes += scenario.size;
-      expect(await commit!.json()).toEqual({ usage: { bytesUsed: committedBytes, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic } });
+      expect(await commit!.json()).toEqual({
+        usage: { bytesUsed: committedBytes, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+        missingObjectKeys: [],
+      });
     }
     expect(user.bytes_used).toBe(committedBytes);
     expect(setup.bucket.completedUploadIds).toHaveLength(3);
@@ -159,13 +166,13 @@ describe('multipart storage endpoints', () => {
       objects: [{ objectKey, size: 1 }],
     });
     expect(reserve?.status).toBe(200);
-    const r2Key = `u/${user.id}/${objectKey}`;
-    setup.bucket.objects.set(r2Key, { size: 2 });
-
-    const oversizedCommit = await postFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] });
-    expect(oversizedCommit?.status).toBe(413);
-    expect(await oversizedCommit!.json()).toMatchObject({ rejectedObjectKeys: [objectKey] });
-    expect(setup.bucket.objects.has(r2Key)).toBe(false);
+    const { urls } = await reserve!.json() as { urls: Array<{ url: string }> };
+    const tooLarge = new Request(urls[0].url, {
+      method: 'PUT', headers: { 'Content-Length': '2' }, body: 'xx',
+    });
+    expect((await handleStorage(tooLarge, setup.env, executionContext()))?.status).toBe(413);
+    expect(tooLarge.bodyUsed).toBe(false);
+    expect(setup.bucket.objects.has(`u/${user.id}/${objectKey}`)).toBe(false);
     expect(setup.db.objectUsage.has(`${user.id}\0${objectKey}`)).toBe(false);
   });
 
@@ -200,7 +207,7 @@ describe('multipart storage endpoints', () => {
     const setup = makeEnv();
     const user = setup.db.addUser();
     const first = await createUpload(setup, user.id, 'signed.enc', 8);
-    const second = await createUpload(setup, user.id, 'signed.enc', 8);
+    const second = await createUpload(setup, user.id, 'other-signed.enc', 8);
     const response = await partUrls(setup, user.id, 'signed.enc', first.uploadId, [1]);
     const validUrl = new URL(((await response!.json()) as { urls: Array<{ url: string }> }).urls[0].url);
     const tampered = new URL(validUrl);
@@ -351,6 +358,95 @@ describe('multipart storage endpoints', () => {
     const afterExpiry = await createUpload(setup, expired.id, 'new.enc', 2);
     expect(afterExpiry.uploadId).toBeTruthy();
     expect(setup.reservations.get(`${expired.id}\0new.enc`)).toEqual(expiredSinglePut);
+  });
+
+  it('reserves only the growth of a multipart overwrite', async () => {
+    const setup = makeEnv();
+    const gib = 1024 ** 3;
+    const objectKey = 'large-overwrite.enc';
+    for (const { used, requested, status } of [
+      { used: 90 * gib, requested: 50 * gib, status: 200 },
+      { used: 100 * gib, requested: 50 * gib, status: 200 },
+      { used: 90 * gib, requested: 60 * gib, status: 200 },
+      { used: 90 * gib + 1, requested: 60 * gib, status: 413 },
+    ]) {
+      const user = setup.db.addUser({ bytes_used: used });
+      setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
+        user_id: user.id, object_key: objectKey, size: 50 * gib, updated_at: new Date().toISOString(),
+      });
+      const response = await postFor(setup, user.id, '/v1/storage/multipart/create', { objectKey, size: requested });
+      expect(response?.status).toBe(status);
+    }
+  });
+
+  it('does not credit a pending multipart shrink toward other reservations', async () => {
+    const setup = makeEnv();
+    const gib = 1024 ** 3;
+    const user = setup.db.addUser({ bytes_used: 90 * gib });
+    const objectKey = 'old.enc';
+    setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
+      user_id: user.id, object_key: objectKey, size: 50 * gib, updated_at: new Date().toISOString(),
+    });
+    const shrink = await createUpload(setup, user.id, objectKey, gib);
+    const firstGrowth = await createUpload(setup, user.id, 'first.enc', 10 * gib);
+    const rejected = await postFor(setup, user.id, '/v1/storage/multipart/create', {
+      objectKey: 'second.enc', size: 10 * gib,
+    });
+    expect(rejected?.status).toBe(413);
+    expect(await rejected!.json()).toMatchObject({ error: { code: 'quota_exceeded' } });
+    expect([...setup.db.multipartUploads.keys()]).toEqual([shrink.uploadId, firstGrowth.uploadId]);
+    expect(setup.bucket.multipartUploads.size).toBe(2);
+    expect(user.bytes_used).toBe(90 * gib);
+  });
+
+  it('rechecks multipart capacity atomically when another reservation takes the remaining space', async () => {
+    const setup = makeEnv();
+    const gib = 1024 ** 3;
+    const user = setup.db.addUser({ bytes_used: 90 * gib });
+    const now = new Date().toISOString();
+    for (const objectKey of ['pending.enc', 'completed-put.enc']) {
+      setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
+        user_id: user.id, object_key: objectKey, size: 40 * gib, updated_at: now,
+      });
+    }
+    const shrink = await createUpload(setup, user.id, 'pending.enc', gib);
+    setup.reservations.set(`${user.id}\0completed-put.enc`, {
+      user_id: user.id, object_key: 'completed-put.enc', reserved_size: 42 * gib,
+      id: 'completed-put', created_at: now, expires_at: now, put_started_at: now, put_at: now,
+    });
+
+    const create = setup.bucket.createMultipartUpload.bind(setup.bucket);
+    const createSpy = vi.spyOn(setup.bucket, 'createMultipartUpload').mockImplementationOnce(async (key) => {
+      const concurrent = await postFor(setup, user.id, '/v1/storage/upload-urls', {
+        objects: [{ objectKey: 'concurrent.enc', size: 1 }],
+      });
+      expect(concurrent?.status).toBe(200);
+      return create(key);
+    });
+    const rejected = await postFor(setup, user.id, '/v1/storage/multipart/create', {
+      objectKey: 'racing.enc', size: 8 * gib,
+    });
+    expect(createSpy).toHaveBeenCalledOnce();
+    expect(rejected?.status).toBe(413);
+    expect(await rejected!.json()).toMatchObject({ error: { code: 'quota_exceeded' } });
+    expect([...setup.db.multipartUploads.keys()]).toEqual([shrink.uploadId]);
+    expect(setup.bucket.abortedUploadIds).toHaveLength(1);
+    expect(setup.reservations.has(`${user.id}\0concurrent.enc`)).toBe(true);
+  });
+
+  it('does not credit the requested multipart shrink when already over quota', async () => {
+    const setup = makeEnv();
+    const gib = 1024 ** 3;
+    const user = setup.db.addUser({ bytes_used: 100 * gib + 1 });
+    const objectKey = 'old.enc';
+    setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
+      user_id: user.id, object_key: objectKey, size: 50 * gib, updated_at: new Date().toISOString(),
+    });
+    const rejected = await postFor(setup, user.id, '/v1/storage/multipart/create', { objectKey, size: gib });
+    expect(rejected?.status).toBe(413);
+    expect(await rejected!.json()).toMatchObject({ error: { code: 'quota_exceeded' } });
+    expect(setup.db.multipartUploads.size).toBe(0);
+    expect(setup.bucket.multipartUploads.size).toBe(0);
   });
 
   it('blocks create for inactive subscriptions while allowing abort and missing-id retries', async () => {
