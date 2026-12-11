@@ -784,7 +784,15 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     };
 
     try {
-      for await (const entry of scanFiles(roots, { platform, signal, onError: (path) => unreadable.push(path) })) {
+      const scanOptions = {
+        platform,
+        signal,
+        onError: (path: string) => unreadable.push(path),
+        onSkip: (path: string, reason: 'symlink' | 'pruned') => {
+          if (reason === 'symlink') unreadable.push(path);
+        },
+      };
+      for await (const entry of scanFiles(roots, scanOptions)) {
         if (signal?.aborted) throw cancelledError();
         scanned += 1;
         batch.push(entry);
@@ -924,9 +932,13 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       if (Object.keys(patch).some((key) => !allowed.includes(key))) throw invalidInput();
       const update = configUpdateQueue.catch(() => undefined).then(async () => {
         const current = await getConfigStateInternal();
+        const retentionDaysWasSet = Object.prototype.hasOwnProperty.call(patch, 'retentionDays')
+          && patch.retentionDays !== undefined;
+        const configPatch = { ...patch };
+        if (!retentionDaysWasSet) delete configPatch.retentionDays;
         const retentionDaysExplicit = current.retentionDaysExplicit
-          || Object.prototype.hasOwnProperty.call(patch, 'retentionDays');
-        return setConfigInternal({ ...current.config, ...patch } as VaultConfig, retentionDaysExplicit);
+          || retentionDaysWasSet;
+        return setConfigInternal({ ...current.config, ...configPatch } as VaultConfig, retentionDaysExplicit);
       });
       configUpdateQueue = update.then(() => undefined, () => undefined);
       return update;

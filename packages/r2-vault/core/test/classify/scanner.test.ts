@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { scan, shouldPruneDirectory, PRUNED_DIRECTORY_NAMES, PRUNED_PATH_PATTERNS } from '../../src/classify/index.js';
-import { isDarwinSystemVolumeRealpath, listScanRootsImpl } from '../../src/classify/scanner.js';
+import { isDarwinSystemVolumeRealpath, listScanRootsImpl, scanImpl } from '../../src/classify/scanner.js';
 
 async function withTempDir(run: (directory: string) => Promise<void>): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), 'r2-vault-classify-'));
@@ -102,6 +102,43 @@ describe('scanner', () => {
       expect(entries.map((entry) => entry.path)).toContain(join(root, 'ordinary.txt'));
       if (linked) expect(entries.some((entry) => entry.path.includes(join('linked', 'outside.txt')))).toBe(false);
     });
+  });
+
+  it('reports skipped symlinks and pruned directories when a callback is provided', async () => {
+    const root = join(tmpdir(), 'r2-vault-virtual-scan');
+    const skipped: Array<{ path: string; reason: 'symlink' | 'pruned' }> = [];
+    const fileSystem = {
+      async lstat(path: string) {
+        if (path !== root) throw new Error('unexpected file lookup');
+        return {
+          size: 0,
+          mtimeMs: 0,
+          isSymbolicLink: () => false,
+          isDirectory: () => true,
+          isFile: () => false,
+        };
+      },
+      async readdir(path: string) {
+        if (path !== root) throw new Error('unexpected directory lookup');
+        return [
+          { name: 'linked-folder', isSymbolicLink: () => true },
+          { name: 'node_modules', isSymbolicLink: () => false },
+        ];
+      },
+      async access() {
+        throw new Error('unexpected file access');
+      },
+    };
+    const entries = await collect(scanImpl([root], {
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      onSkip: (path, reason) => skipped.push({ path, reason }),
+    }, fileSystem));
+
+    expect(entries).toEqual([]);
+    expect(skipped).toEqual([
+      { path: join(root, 'linked-folder'), reason: 'symlink' },
+      { path: join(root, 'node_modules'), reason: 'pruned' },
+    ]);
   });
 
   it('reports unreadable or missing roots and continues without throwing', async () => {
