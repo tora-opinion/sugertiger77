@@ -13,11 +13,14 @@ import {
   shell,
   Tray,
 } from 'electron';
+import { autoUpdater } from 'electron-updater';
 import { createVaultService } from 'r2-vault-client';
 import type { BackupResult, DesktopEvent, VaultConfig, VaultService } from 'r2-vault-client';
 import { registerIpc } from './ipc.js';
 import { createSafeStorageSecretStore } from './safe-storage-store.js';
 import { createScheduler } from './scheduler.js';
+import { setupAutoUpdate } from './updater.js';
+import type { UpdaterController } from './updater.js';
 
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; frame-ancestors 'none'";
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -29,6 +32,7 @@ if (!hasSingleInstanceLock) {
   let tray: Tray | null = null;
   let service: VaultService | null = null;
   let scheduler: ReturnType<typeof createScheduler> | null = null;
+  let updater: UpdaterController | null = null;
   let registeredIpc: ReturnType<typeof registerIpc> | null = null;
   let isQuitting = false;
   let pendingFocus = false;
@@ -222,6 +226,20 @@ if (!hasSingleInstanceLock) {
     registeredIpc.setNextRunAtProvider(() => scheduler?.nextRunAt() ?? null);
     mainWindow = await createWindow();
     createTray();
+    updater = setupAutoUpdate({
+      autoUpdater,
+      app,
+      log: () => undefined,
+      onStatus: (status) => {
+        if (status.state === 'downloaded') {
+          showNotification('アップデートがあります', 'アプリを終了すると新しいバージョンに更新されます。');
+        }
+      },
+      setTimeout,
+      setInterval,
+      clearTimeout,
+      clearInterval,
+    });
     await scheduler.start();
     powerMonitor.on('resume', () => { void scheduler?.onResume().catch(() => undefined); });
     powerMonitor.on('on-ac', () => { void scheduler?.onResume().catch(() => undefined); });
@@ -234,6 +252,7 @@ if (!hasSingleInstanceLock) {
   app.on('before-quit', () => {
     isQuitting = true;
     scheduler?.stop();
+    updater?.dispose();
     registeredIpc?.dispose();
   });
   app.on('activate', () => {

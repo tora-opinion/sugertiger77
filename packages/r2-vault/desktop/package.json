@@ -7,19 +7,24 @@
   "description": "r2-vault desktop app (Electron)",
   "main": "dist/main.cjs",
   "scripts": {
-    "build": "node scripts/make-icons.mjs && esbuild src/main/main.ts --bundle --platform=node --format=cjs --target=node22 --tsconfig=tsconfig.json --external:electron --outfile=dist/main.cjs && esbuild src/preload/preload.ts --bundle --platform=node --format=cjs --target=node22 --tsconfig=tsconfig.json --external:electron --outfile=dist/preload.cjs",
+    "build": "node scripts/make-icons.mjs && esbuild src/main/main.ts --bundle --platform=node --format=cjs --target=node22 --tsconfig=tsconfig.json --external:electron --external:electron-updater --outfile=dist/main.cjs && esbuild src/preload/preload.ts --bundle --platform=node --format=cjs --target=node22 --tsconfig=tsconfig.json --external:electron --external:electron-updater --outfile=dist/preload.cjs",
     "start": "npm run build && electron .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "dist": "node build/run-electron-builder.mjs",
+    "dist:win": "node build/run-electron-builder.mjs --win",
+    "dist:mac": "node build/run-electron-builder.mjs --mac"
   },
   "dependencies": {
-    "r2-vault-client": "file:../client",
-    "r2-vault-contracts": "file:../contracts"
+    "electron-updater": "6.8.11"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
     "electron": "^45.7.0",
+    "electron-builder": "26.18.0",
     "esbuild": "^0.28.2",
+    "r2-vault-client": "file:../client",
+    "r2-vault-contracts": "file:../contracts",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }

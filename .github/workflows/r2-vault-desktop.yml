@@ -1,0 +1,92 @@
+name: r2-vault desktop release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - r2vault-v*
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install core dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: packages/r2-vault/core
+
+      - name: Install client dependencies
+        run: npm install --ignore-scripts --no-package-lock --no-audit --no-fund
+        working-directory: packages/r2-vault/client
+
+      - name: Install desktop dependencies
+        # Electron's install hook downloads the runtime binary needed by electron-builder.
+        run: npm install --no-package-lock --no-audit --no-fund
+        working-directory: packages/r2-vault/desktop
+
+      - name: Check client
+        run: npm run typecheck && npm test
+        working-directory: packages/r2-vault/client
+
+      - name: Check desktop
+        run: npm run typecheck && npm test
+        working-directory: packages/r2-vault/desktop
+
+      - name: Build desktop application
+        run: npm run build
+        working-directory: packages/r2-vault/desktop
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        run: npm run dist:win -- --publish ${{ github.event_name == 'push' && 'always' || 'never' }}
+        working-directory: packages/r2-vault/desktop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGN_PUBLISHER_NAME: ${{ vars.AZURE_SIGN_PUBLISHER_NAME }}
+          AZURE_SIGN_ENDPOINT: ${{ vars.AZURE_SIGN_ENDPOINT }}
+          AZURE_SIGN_ACCOUNT_NAME: ${{ vars.AZURE_SIGN_ACCOUNT_NAME }}
+          AZURE_SIGN_PROFILE_NAME: ${{ vars.AZURE_SIGN_PROFILE_NAME }}
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: npm run dist:mac -- --publish ${{ github.event_name == 'push' && 'always' || 'never' }}
+        working-directory: packages/r2-vault/desktop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+
+      - name: Upload unsigned/manual build artifacts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-vault-${{ runner.os }}
+          path: packages/r2-vault/desktop/release/*
+          if-no-files-found: error
