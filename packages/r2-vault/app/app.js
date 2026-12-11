@@ -62,7 +62,9 @@ const HISTORY = [
   { when: '12月7日 03:14', title: '一部のファイルを後回しにしました', sub: '使用中のファイル 3 件。次回の実行で再試行します', warn: true },
 ];
 
-const state = { filter: 'review', query: '', selected: 22, overrides: {} };
+const state = { filter: 'review', query: '', selected: 22, overrides: {}, retention: 0 };
+// プレビュー用の見積もり（実際は、保持中の旧版の合計サイズをアプリが同期結果から受け取る）
+const RETAINED_SAMPLE_BYTES = 4.2 * 1024 ** 3;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -260,6 +262,13 @@ function refreshReview() {
 }
 
 /* ---------- スケジュール ---------- */
+function retentionHelp() {
+  if (state.retention === 7) {
+    return `上書きや削除の前の状態を7日間残します。誤って消したファイルも、7日以内なら戻せます。残した旧版は容量を使います（いまの見込み: ${fmtSize(RETAINED_SAMPLE_BYTES)}）。`;
+  }
+  return '残しません。ファイルを上書き・削除すると、バックアップも最新の状態に置き換わります（容量は節約できます）。';
+}
+
 function viewSchedule() {
   return `
   <div class="page-head"><div><h1>スケジュール</h1><p class="sub">PCを使っていない時間に、自動でバックアップします。</p></div></div>
@@ -281,6 +290,14 @@ function viewSchedule() {
     <div class="field">
       <label for="bw">通信速度の上限</label>
       <select id="bw"><option>制限しない</option><option>回線の半分まで</option><option>10 Mbps まで</option></select>
+    </div>
+    <div class="field">
+      <label for="retention">変更・削除したファイルの旧版</label>
+      <select id="retention" aria-describedby="retention-help">
+        <option value="0"${state.retention === 0 ? ' selected' : ''}>残さない（最新版のみ）</option>
+        <option value="7"${state.retention === 7 ? ' selected' : ''}>7日間残す</option>
+      </select>
+      <span class="help" id="retention-help">${retentionHelp()}</span>
     </div>
     <div class="row"><button class="btn primary" type="button" data-act="save">保存</button></div>
   </form>`;
@@ -312,6 +329,14 @@ function viewKeys() {
   </div>
   <section class="card card-pad" style="margin-top:14px" aria-labelledby="h-restore">
     <div class="card-head"><h2 id="h-restore">復元</h2><span class="hint">別のPCでも、リカバリーフレーズがあれば復元できます</span></div>
+    ${state.retention === 7 ? `<div class="field" style="margin-bottom:14px;max-width:360px">
+      <label for="asof">どの時点に戻しますか</label>
+      <select id="asof">
+        <option>最新の状態</option><option>昨日の状態</option><option>2日前の状態</option><option>3日前の状態</option>
+        <option>4日前の状態</option><option>5日前の状態</option><option>6日前の状態</option><option>7日前の状態</option>
+      </select>
+      <span class="help">旧版を残す設定が「7日間」のときだけ選べます。</span>
+    </div>` : ''}
     <div class="row"><button class="btn primary" type="button" data-act="restore">復元するフォルダを選ぶ</button><button class="btn" type="button" data-act="restore">別のPCに復元する</button></div>
   </section>`;
 }
@@ -364,6 +389,13 @@ document.addEventListener('input', (e) => {
     refreshReview();
     // 一覧だけ差し替えるので入力欄のフォーカスは保たれる
     const q = $('#q'); if (q && document.activeElement !== q) { q.focus(); q.setSelectionRange(pos, pos); }
+  }
+});
+document.addEventListener('change', (e) => {
+  if (e.target && e.target.id === 'retention') {
+    state.retention = Number(e.target.value) === 7 ? 7 : 0;
+    const help = $('#retention-help');
+    if (help) help.textContent = retentionHelp();
   }
 });
 window.addEventListener('hashchange', render);
