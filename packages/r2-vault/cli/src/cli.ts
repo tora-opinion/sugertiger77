@@ -122,7 +122,7 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
       }
       const result = await service.restore(request, { signal: deps.abortSignal });
       writeData(deps.output, options.json, result, formatRestore(result));
-      return result.errors.length > 0 ? 1 : 0;
+      return result.cancelled ? 130 : result.errors.length > 0 ? 1 : 0;
     }
     case 'status': {
       requireCount(positionals, 0);
@@ -148,18 +148,18 @@ async function signup(service: VaultService, json: boolean, deps: CliDependencie
   const repeatedPassword = await deps.prompter.askHidden('パスワード（再入力）: ');
   if (!email || password.length === 0) throw new VaultServiceError('invalid_input', '入力を確認してください。');
   if (password !== repeatedPassword) throw new VaultServiceError('invalid_input', 'パスワードが一致しません。');
-  await service.signUp({ email, password });
+  const session = await service.signUp({ email, password });
 
   const { recoveryPhrase } = await service.beginKeySetup();
   deps.output.stderr.write('この24語を紙などに控えて、安全な場所に保管してください。\n');
   deps.output.stderr.write('失うと復元できません。サービス側でも復元できません。\n');
-  writeData(deps.output, json, { recoveryPhrase }, `リカバリーフレーズ: ${recoveryPhrase}`);
+  deps.output.stderr.write(`リカバリーフレーズ: ${recoveryPhrase}\n`);
 
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     const entered = await deps.prompter.askHidden(`フレーズを再入力してください（${attempt}/3）: `);
     if (entered === recoveryPhrase) {
       await service.confirmRecoveryPhrase(entered);
-      writeData(deps.output, json, { registered: true }, '登録と鍵の設定が完了しました。');
+      writeData(deps.output, json, { ok: true, userId: session.userId, email: session.email, registered: true }, '登録と鍵の設定が完了しました。');
       return 0;
     }
     if (attempt < 3) deps.output.stderr.write('フレーズが一致しません。もう一度入力してください。\n');
@@ -406,7 +406,7 @@ function formatBackup(result: BackupResult): string {
 }
 
 function formatRestore(result: RestoreResult): string {
-  const lines = [`復元: ${result.restored} 件`];
+  const lines = [result.cancelled ? `復元を中断しました（${result.restored} 件を復元済み）` : `復元: ${result.restored} 件`];
   for (const skipped of result.skipped) lines.push(`スキップ: ${skipped.path} — ${skipped.reason}`);
   for (const error of result.errors) lines.push(`失敗: ${error.path} — ${error.error}`);
   return lines.join('\n');

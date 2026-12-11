@@ -80,6 +80,7 @@ async function readBody(value: BodyInit | null | undefined): Promise<Buffer> {
 
 interface FakeServerSettings {
   authStatus?: number;
+  authUserId?: string;
   auth5xxRemaining: number;
   authThrowsRemaining: number;
   meError?: { status: number; code: string; message: string };
@@ -88,6 +89,10 @@ interface FakeServerSettings {
   storagePutStatus?: number;
   llmConfidence: number;
   blockNextMe: boolean;
+  deleteAppliedBeforeFailure: boolean;
+  deleteDropsResponse: boolean;
+  setMeErrorAfterDeleteDrop?: { status: number; code: string; message: string };
+  blockAccountDelete: boolean;
 }
 
 interface FakeServer {
@@ -97,6 +102,7 @@ interface FakeServer {
   authCalls: string[];
   authBodies: unknown[];
   meCalls: number;
+  accountDeleteCalls: number;
   uploadRequests: Array<Array<{ objectKey: string; size: number }>>;
   uploadedKeys: string[];
   downloadRequests: string[][];
@@ -104,6 +110,9 @@ interface FakeServer {
   multipartPaths: string[];
   manifestVersion: number;
   blockStarted: Promise<void>;
+  accountDeleteStarted: Promise<void>;
+  releaseAccountDelete(): void;
+  blockObjectGetAfter(completedGets: number): Promise<void>;
 }
 
 function createFakeServer(): FakeServer {
@@ -122,9 +131,25 @@ function createFakeServer(): FakeServer {
     accountDeleteMessage: 'fake account deletion failure',
     llmConfidence: 0.99,
     blockNextMe: false,
+    deleteAppliedBeforeFailure: false,
+    deleteDropsResponse: false,
+    blockAccountDelete: false,
   };
+  const accountsByEmail = new Map([[FAKE_EMAIL, { userId: FAKE_USER_ID, token: FAKE_TOKEN, email: FAKE_EMAIL }]]);
+  const usersByToken = new Map([[FAKE_TOKEN, FAKE_USER_ID]]);
+  const emailsByUserId = new Map([[FAKE_USER_ID, FAKE_EMAIL]]);
+  const deletedUsers = new Set<string>();
   const multipart = new Map<string, { objectKey: string; parts: Map<number, Buffer> }>();
   let manifestVersion = 0;
+  let nextUserNumber = 2;
+  let accountDeleteCalls = 0;
+  let releaseDelete: (() => void) | undefined;
+  let notifyDeleteStarted: (() => void) | undefined;
+  const accountDeleteStarted = new Promise<void>((resolve) => { notifyDeleteStarted = resolve; });
+  let objectGetCalls = 0;
+  let objectGetTarget: number | undefined;
+  let notifyObjectGetStarted: (() => void) | undefined;
+  let objectGetStarted: Promise<void> | undefined;
   let notifyBlockStarted: (() => void) | undefined;
   const blockStarted = new Promise<void>((resolve) => { notifyBlockStarted = resolve; });
   const base = 'https://storage.test/';
@@ -152,6 +177,23 @@ function createFakeServer(): FakeServer {
         return new Response(null, { status: 200 });
       }
       if (method === 'GET') {
+        objectGetCalls += 1;
+        if (objectGetTarget === objectGetCalls) {
+          objectGetTarget = undefined;
+          notifyObjectGetStarted?.();
+          return new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (!signal) {
+              reject(new Error('fake request missing abort signal'));
+              return;
+            }
+            signal.addEventListener('abort', () => {
+              const error = new Error('fake aborted object request');
+              error.name = 'AbortError';
+              reject(error);
+            }, { once: true });
+          });
+        }
         const bytes = objects.get(key);
         return bytes === undefined ? new Response(null, { status: 404 }) : new Response(new Uint8Array(bytes), { status: 200 });
       }
@@ -173,7 +215,21 @@ function createFakeServer(): FakeServer {
       }
       const status = settings.authStatus ?? (url.pathname.endsWith('/register') ? 201 : 200);
       if (status !== 200 && status !== 201) return jsonResponse(apiError('unauthorized'), status);
-      return jsonResponse({ token: FAKE_TOKEN, userId: FAKE_USER_ID }, status);
+      const auth = typeof parsed === 'object' && parsed !== null && 'email' in parsed && typeof parsed.email === 'string'
+        ? parsed.email
+        : FAKE_EMAIL;
+      let identity = accountsByEmail.get(auth);
+      if (!identity) {
+        const userId = `fake-user-${nextUserNumber++}`;
+        identity = { userId, token: `fake-token-${userId}`, email: auth };
+        accountsByEmail.set(auth, identity);
+        usersByToken.set(identity.token, identity.userId);
+        emailsByUserId.set(identity.userId, identity.email);
+      }
+      const userId = settings.authUserId ?? identity.userId;
+      usersByToken.set(identity.token, userId);
+      emailsByUserId.set(userId, identity.email);
+      return jsonResponse({ token: identity.token, userId }, status);
     }
     if (url.pathname === '/v1/me' && method === 'GET') {
       meCalls += 1;
@@ -193,10 +249,13 @@ function createFakeServer(): FakeServer {
           }, { once: true });
         });
       }
+      const authHeader = new Headers(init?.headers).get('authorization');
+      const userId = authHeader?.startsWith('Bearer ') ? usersByToken.get(authHeader.slice('Bearer '.length)) : undefined;
+      if (!userId || deletedUsers.has(userId)) return jsonResponse(apiError('unauthorized'), 401);
       if (settings.meError) return jsonResponse(apiError(settings.meError.code, settings.meError.message), settings.meError.status);
       return jsonResponse({
-        userId: FAKE_USER_ID,
-        email: FAKE_EMAIL,
+        userId,
+        email: emailsByUserId.get(userId) ?? FAKE_EMAIL,
         plan: 'pro',
         subscriptionStatus: 'active',
         usage: { bytesUsed: [...objects.values()].reduce((sum, item) => sum + item.byteLength, 0), quotaBytes: 1024 * 1024 * 1024 },
@@ -211,7 +270,23 @@ function createFakeServer(): FakeServer {
       return jsonResponse({ url: `https://billing.test/${url.pathname.endsWith('/portal') ? 'portal' : 'checkout'}` });
     }
     if (url.pathname === '/v1/account' && method === 'DELETE') {
-      if (settings.accountDeleteStatus === 204) return new Response(null, { status: 204 });
+      accountDeleteCalls += 1;
+      const authHeader = new Headers(init?.headers).get('authorization');
+      const userId = authHeader?.startsWith('Bearer ') ? usersByToken.get(authHeader.slice('Bearer '.length)) : undefined;
+      if (settings.blockAccountDelete) {
+        notifyDeleteStarted?.();
+        await new Promise<void>((resolve) => { releaseDelete = resolve; });
+      }
+      if (settings.deleteDropsResponse) {
+        if (settings.deleteAppliedBeforeFailure && userId) deletedUsers.add(userId);
+        if (settings.setMeErrorAfterDeleteDrop) settings.meError = settings.setMeErrorAfterDeleteDrop;
+        throw new Error('fake dropped delete response');
+      }
+      if (settings.accountDeleteStatus === 204) {
+        if (userId) deletedUsers.add(userId);
+        return new Response(null, { status: 204 });
+      }
+      if (settings.deleteAppliedBeforeFailure && userId) deletedUsers.add(userId);
       return jsonResponse(apiError(settings.accountDeleteStatus === 401 ? 'unauthorized' : 'internal', settings.accountDeleteMessage), settings.accountDeleteStatus);
     }
     if (url.pathname === '/v1/storage/upload-urls') {
@@ -299,6 +374,15 @@ function createFakeServer(): FakeServer {
     multipartPaths,
     get manifestVersion() { return manifestVersion; },
     blockStarted,
+    accountDeleteStarted,
+    releaseAccountDelete() { releaseDelete?.(); },
+    blockObjectGetAfter(completedGets) {
+      const started = new Promise<void>((resolve) => { notifyObjectGetStarted = resolve; });
+      objectGetStarted = started;
+      objectGetTarget = objectGetCalls + completedGets + 1;
+      return started;
+    },
+    get accountDeleteCalls() { return accountDeleteCalls; },
   };
 }
 
@@ -349,7 +433,7 @@ async function configureScanRoot(f: Fixture, extra: Partial<VaultConfig> = {}): 
 }
 
 async function masterKey(f: Fixture): Promise<Uint8Array> {
-  const value = f.secrets.values.get('master-key');
+  const value = f.secrets.values.get(`master-key-${FAKE_USER_ID}`);
   if (!value) throw new Error('fake test key missing');
   return new Uint8Array(value);
 }
@@ -399,6 +483,17 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     await expect(f.service.updateConfig({ apiUrl: 'https://changed.test' })).rejects.toMatchObject({ code: 'internal' });
     expect(await readFile(configPath, 'utf8')).toBe(before);
     expect(JSON.parse(await readFile(configPath, 'utf8'))).toEqual(partial);
+  });
+
+  it('serializes concurrent config read-merge-write updates without dropping either patch', async () => {
+    const f = await fixture();
+    await Promise.all([
+      f.service.updateConfig({ roots: [f.scanRoot] }),
+      f.service.updateConfig({ include: ['**/keep/**'] }),
+    ]);
+    const config = await f.service.getConfig();
+    expect(config.roots).toEqual([f.scanRoot]);
+    expect(config.include).toEqual(['**/keep/**']);
   });
 
   it('quarantines malformed config JSON and returns defaults on the next read', async () => {
@@ -466,16 +561,45 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     expect((mismatch as Error).message).not.toContain(pending.recoveryPhrase);
     await f.service.confirmRecoveryPhrase(pending.recoveryPhrase.toUpperCase().replaceAll(' ', '\n  '));
     expect(await f.service.hasKey()).toBe(true);
-    expect(f.secrets.values.get('master-key')?.byteLength).toBe(32);
+    expect(f.secrets.values.get(`master-key-${FAKE_USER_ID}`)?.byteLength).toBe(32);
 
     await f.service.signOut();
     expect(await f.service.getSession()).toBe(null);
+    await expect(f.service.hasKey()).rejects.toMatchObject({ code: 'not_signed_in' });
+    await f.service.signIn({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
     expect(await f.service.hasKey()).toBe(true);
     const restored = await fixture();
+    await restored.service.signUp({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
     await expect(restored.service.restoreKeyFromPhrase('fake invalid recovery phrase')).rejects.toMatchObject({ code: 'invalid_input' });
     await restored.service.restoreKeyFromPhrase(pending.recoveryPhrase.toUpperCase().replaceAll(' ', '\n'));
     expect(await restored.service.hasKey()).toBe(true);
-    expect(restored.secrets.values.get('master-key')?.byteLength).toBe(32);
+    expect(restored.secrets.values.get(`master-key-${FAKE_USER_ID}`)?.byteLength).toBe(32);
+  });
+
+  it('keeps master keys account-scoped across logout and account changes', async () => {
+    const f = await fixture();
+    await expect(f.service.hasKey()).rejects.toMatchObject({ code: 'not_signed_in' });
+    await f.service.signUp({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
+    const { recoveryPhrase } = await f.service.beginKeySetup();
+    await f.service.confirmRecoveryPhrase(recoveryPhrase);
+    expect(await f.service.hasKey()).toBe(true);
+
+    await f.service.signOut();
+    await f.service.signUp({ email: 'second@example.invalid', password: FAKE_PASSWORD });
+    expect(await f.service.hasKey()).toBe(false);
+    await expect(f.service.backup()).rejects.toMatchObject({ code: 'no_key' });
+
+    await f.service.signIn({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
+    expect(await f.service.hasKey()).toBe(true);
+    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
+    expect([...f.secrets.values.keys()].filter((name) => name.startsWith('master-key-'))).toEqual([`master-key-${FAKE_USER_ID}`]);
+  });
+
+  it('rejects server user IDs that cannot fit the SecretStore key-name contract', async () => {
+    const f = await fixture();
+    f.server.settings.authUserId = 'x'.repeat(54);
+    await expect(f.service.signUp({ email: FAKE_EMAIL, password: FAKE_PASSWORD })).rejects.toMatchObject({ code: 'internal' });
+    expect(f.secrets.values.has('session-token')).toBe(false);
   });
 
   it('enforces run preconditions and aggregates dry-run counts without uploading', async () => {
@@ -537,6 +661,37 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     expect(await stat(join(f.dataDir, 'status.json'))).toBeTruthy();
   });
 
+  it('returns a partial restore result when cancelled after restoring at least one file', async () => {
+    const f = await fixture();
+    await writeSource(f, 'first.jpg', 'first restore fixture');
+    await writeSource(f, 'second.jpg', 'second restore fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    await f.service.backup();
+
+    const controller = new AbortController();
+    const blockedGet = f.server.blockObjectGetAfter(2); // manifest and first data object complete before the next data object
+    const restore = f.service.restore({ destDir: join(f.root, 'restore-partial'), pathPrefix: f.scanRoot }, { signal: controller.signal });
+    await blockedGet;
+    controller.abort();
+    await expect(restore).resolves.toMatchObject({ restored: 1, cancelled: true });
+  });
+
+  it('rejects restore cancellation when no file has been restored', async () => {
+    const f = await fixture();
+    await writeSource(f, 'only.jpg', 'restore cancellation fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    await f.service.backup();
+
+    const controller = new AbortController();
+    const blockedGet = f.server.blockObjectGetAfter(1); // manifest completes, then block the only data object
+    const restore = f.service.restore({ destDir: join(f.root, 'restore-empty'), pathPrefix: f.scanRoot }, { signal: controller.signal });
+    await blockedGet;
+    controller.abort();
+    await expect(restore).rejects.toMatchObject({ code: 'cancelled' });
+  });
+
   it('restores the retained version as of its original upload time when seven-day retention is enabled', async () => {
     const f = await fixture();
     const source = await writeSource(f, 'history.jpg', 'version one');
@@ -579,6 +734,7 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     const active = f.service.plan({ signal: controller.signal });
     await f.server.blockStarted;
     await expect(f.service.backup()).rejects.toMatchObject({ code: 'busy' });
+    await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({ code: 'busy' });
     controller.abort();
     await expect(active).rejects.toMatchObject({ code: 'cancelled' });
     expect((await f.service.getStatus()).running).toBe(null);
@@ -593,32 +749,103 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     await f.service.backup();
     const stateDir = join(f.dataDir, 'state');
     expect(f.secrets.values.has('session-token')).toBe(true);
-    expect(f.secrets.values.has('master-key')).toBe(true);
+    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
     expect(await readdir(stateDir)).not.toHaveLength(0);
     expect(await stat(join(f.dataDir, 'status.json'))).toBeTruthy();
 
     f.server.settings.accountDeleteStatus = 500;
     await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({ code: 'network' });
     expect(f.secrets.values.has('session-token')).toBe(true);
-    expect(f.secrets.values.has('master-key')).toBe(true);
+    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
     expect(await readdir(stateDir)).not.toHaveLength(0);
     expect(await stat(join(f.dataDir, 'status.json'))).toBeTruthy();
 
     f.server.settings.accountDeleteStatus = 204;
     await f.service.deleteAccount(FAKE_PASSWORD);
     expect(f.secrets.values.has('session-token')).toBe(false);
-    expect(f.secrets.values.has('master-key')).toBe(false);
-    await expect(stat(stateDir)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(false);
+    expect(await readdir(stateDir)).toHaveLength(0);
     await expect(stat(join(f.dataDir, 'status.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect((await f.service.getStatus()).lastBackup).toBeUndefined();
+  });
+
+  it('locks plan and backup while account deletion is in progress', async () => {
+    const f = await fixture();
+    await authenticate(f);
+    f.server.settings.blockAccountDelete = true;
+    const deletion = f.service.deleteAccount(FAKE_PASSWORD);
+    await f.server.accountDeleteStarted;
+    await expect(f.service.plan()).rejects.toMatchObject({ code: 'busy' });
+    await expect(f.service.backup()).rejects.toMatchObject({ code: 'busy' });
+    await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({ code: 'busy' });
+    f.server.releaseAccountDelete();
+    await expect(deletion).resolves.toBeUndefined();
+  });
+
+  it('does not retry an uncertain account delete and cleans up when the same token now gets 401', async () => {
+    const f = await fixture();
+    await writeSource(f, 'delete-lost-response.jpg', 'deletion response fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    await f.service.backup();
+    f.server.settings.deleteAppliedBeforeFailure = true;
+    f.server.settings.deleteDropsResponse = true;
+
+    await expect(f.service.deleteAccount(FAKE_PASSWORD)).resolves.toBeUndefined();
+    expect(f.server.accountDeleteCalls).toBe(1);
+    expect(f.secrets.values.has('session-token')).toBe(false);
+    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(false);
+    expect(await readdir(join(f.dataDir, 'state'))).toHaveLength(0);
+    await expect(stat(join(f.dataDir, 'status.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('retains local credentials and state when delete is uncertain but /me still returns 200', async () => {
+    const f = await fixture();
+    await writeSource(f, 'delete-still-exists.jpg', 'deletion confirmation fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    await f.service.backup();
+    const stateDir = join(f.dataDir, 'state');
+    f.server.settings.accountDeleteStatus = 500;
+
+    await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({ code: 'network' });
+    expect(f.server.accountDeleteCalls).toBe(1);
+    expect(f.secrets.values.has('session-token')).toBe(true);
+    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
+    expect(await readdir(stateDir)).not.toHaveLength(0);
+    expect(await stat(join(f.dataDir, 'status.json'))).toBeTruthy();
+  });
+
+  it('keeps local data on password mismatch and does not treat the DELETE 401 as a deleted account', async () => {
+    const f = await fixture();
+    await authenticate(f);
+    f.server.settings.accountDeleteStatus = 401;
+    const meCallsBefore = f.server.meCalls;
+
+    await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({ code: 'bad_credentials' });
+    expect(f.server.meCalls).toBe(meCallsBefore + 1); // pre-delete account read only; no outcome probe
+    expect(f.secrets.values.has('session-token')).toBe(true);
+    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
+  });
+
+  it('keeps local data and gives a clear network error when the deletion outcome probe fails', async () => {
+    const f = await fixture();
+    await authenticate(f);
+    f.server.settings.deleteDropsResponse = true;
+    f.server.settings.setMeErrorAfterDeleteDrop = { status: 503, code: 'internal', message: 'hidden fake error' };
+    const failure = await f.service.deleteAccount(FAKE_PASSWORD).catch((error: unknown) => error);
+
+    expect(failure).toMatchObject({ code: 'network', message: '結果を確認できませんでした。再度お試しください。' });
+    expect(f.secrets.values.has('session-token')).toBe(true);
+    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
   });
 
   it('keeps passwords, tokens, recovery phrases, and master keys out of errors, files, and console output', async () => {
     const f = await fixture();
     await writeSource(f, 'secret-check.jpg', 'secret scanning fixture');
     await configureScanRoot(f);
-    const { recoveryPhrase } = await f.service.beginKeySetup();
     await f.service.signUp({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
+    const { recoveryPhrase } = await f.service.beginKeySetup();
     await f.service.confirmRecoveryPhrase(recoveryPhrase);
     await f.service.backup();
     const key = await masterKey(f);

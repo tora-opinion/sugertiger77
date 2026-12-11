@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { access, mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { access, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import {
@@ -44,6 +44,8 @@ const MAX_PASSWORD_LENGTH = 1024;
 const MAX_GLOB_COUNT = 256;
 const MAX_GLOB_LENGTH = 256;
 const MAX_ROOT_COUNT = 128;
+const MASTER_KEY_PREFIX = 'master-key-';
+const MAX_USER_ID_LENGTH = 64 - MASTER_KEY_PREFIX.length;
 const SCAN_BATCH_SIZE = 128;
 const REQUEST_TIMEOUT_MS = 30_000;
 const REQUEST_RETRIES = 3;
@@ -188,8 +190,18 @@ function normalizePhrase(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/gu, ' ');
 }
 
+function isValidUserId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_USER_ID_LENGTH
+    && !/[^a-z0-9-]/u.test(value);
+}
+
+function masterKeyName(userId: string): `master-key-${string}` {
+  if (!isValidUserId(userId)) throw internalError();
+  return `${MASTER_KEY_PREFIX}${userId}`;
+}
+
 function isValidMe(value: unknown): value is MeResponse {
-  if (!isRecord(value) || typeof value.userId !== 'string' || value.userId.length === 0 || value.userId.length > 256
+  if (!isRecord(value) || !isValidUserId(value.userId)
     || typeof value.email !== 'string' || value.email.length > MAX_EMAIL_LENGTH
     || (value.plan !== null && !PLAN_IDS.includes(value.plan as PlanId))
     || typeof value.subscriptionStatus !== 'string'
@@ -351,9 +363,12 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
 
   let configPromise: Promise<VaultConfig> | undefined;
   let configWrite = Promise.resolve();
+  let configUpdateQueue = Promise.resolve();
   let running: Operation = null;
+  let operationLocked = false;
+  let accountDeletionInProgress = false;
   let lastBackup: BackupResult | undefined;
-  let pendingRecoveryPhrase: string | undefined;
+  let pendingRecoveryPhrase: { userId: string; phrase: string } | undefined;
 
   async function atomicWrite(filePath: string, contents: string): Promise<void> {
     await mkdir(dirname(filePath), { recursive: true });
@@ -436,7 +451,9 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     return { ...next, roots: next.roots === 'all' ? 'all' : [...next.roots], exclude: [...next.exclude], include: [...next.include], schedule: { ...next.schedule } };
   }
 
-  async function readSecret(name: 'session-token' | 'master-key'): Promise<Uint8Array | null> {
+  type SecretName = 'session-token' | `master-key-${string}`;
+
+  async function readSecret(name: SecretName): Promise<Uint8Array | null> {
     try {
       return await deps.secrets.get(name);
     } catch {
@@ -444,7 +461,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     }
   }
 
-  async function writeSecret(name: 'session-token' | 'master-key', value: Uint8Array): Promise<void> {
+  async function writeSecret(name: SecretName, value: Uint8Array): Promise<void> {
     try {
       await deps.secrets.set(name, value);
     } catch {
@@ -452,7 +469,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     }
   }
 
-  async function deleteSecret(name: 'session-token' | 'master-key'): Promise<void> {
+  async function deleteSecret(name: SecretName): Promise<void> {
     try {
       await deps.secrets.delete(name);
     } catch {
@@ -472,8 +489,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     }
   }
 
-  async function masterKeyValue(): Promise<Uint8Array | null> {
-    const key = await readSecret('master-key');
+  async function masterKeyValue(userId: string): Promise<Uint8Array | null> {
+    const key = await readSecret(masterKeyName(userId));
     return key?.byteLength === 32 ? new Uint8Array(key) : null;
   }
 
@@ -492,7 +509,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     const result = await parseJsonResponse(response);
     if (!isRecord(result) || typeof result.token !== 'string' || result.token.length === 0 || result.token.length > 8192
       || /[\s\u0000-\u001f\u007f]/u.test(result.token)
-      || typeof result.userId !== 'string' || result.userId.length === 0 || result.userId.length > 256) {
+      || !isValidUserId(result.userId)) {
       throw internalError();
     }
     const auth: AuthResponse = { token: result.token, userId: result.userId };
@@ -535,8 +552,9 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     method: 'GET' | 'POST' | 'DELETE',
     body?: unknown,
     signal?: AbortSignal,
+    tokenOverride?: string,
   ): Promise<Response> {
-    const token = await tokenValue();
+    const token = tokenOverride ?? await tokenValue();
     if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
     const config = await getConfigInternal();
     const response = await request(config.apiUrl, path, method, body, token, true, signal);
@@ -544,8 +562,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     return response;
   }
 
-  async function readAccount(signal?: AbortSignal): Promise<MeResponse> {
-    const response = await authenticatedRequest('/v1/me', 'GET', undefined, signal);
+  async function readAccount(signal?: AbortSignal, tokenOverride?: string): Promise<MeResponse> {
+    const response = await authenticatedRequest('/v1/me', 'GET', undefined, signal, tokenOverride);
     if (!response.ok) throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined));
     const value = await parseJsonResponse(response);
     if (!isValidMe(value)) throw internalError();
@@ -577,10 +595,50 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
   async function requireBackupCredentials(signal?: AbortSignal): Promise<{ token: string; key: Uint8Array; userId: string }> {
     const token = await tokenValue();
     if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
-    const key = await masterKeyValue();
+    const account = await readAccount(signal, token);
+    const key = await masterKeyValue(account.userId);
     if (!key) throw new VaultServiceError('no_key', 'この端末に暗号鍵がありません。');
-    const account = await readAccount(signal);
     return { token, key, userId: account.userId };
+  }
+
+  async function clearUserState(userId: string): Promise<void> {
+    const stateDirectory = join(dataDir, 'state');
+    const stateFileName = `sync-${createHash('sha256').update(userId).digest('hex')}.json`;
+    let names: string[];
+    try {
+      names = await readdir(stateDirectory);
+    } catch (error) {
+      if (isRecord(error) && error.code === 'ENOENT') return;
+      throw internalError();
+    }
+    await Promise.all(names
+      .filter((name) => name === stateFileName || name.startsWith(`${stateFileName}.`))
+      .map((name) => rm(join(stateDirectory, name), { recursive: true, force: true })));
+  }
+
+  async function cleanupDeletedAccount(userId: string): Promise<void> {
+    const cleanup = await Promise.allSettled([
+      deleteSecret('session-token'),
+      deleteSecret(masterKeyName(userId)),
+      clearUserState(userId),
+      rm(statusPath, { force: true }),
+    ]);
+    lastBackup = undefined;
+    if (cleanup.some((result) => result.status === 'rejected')) throw internalError();
+  }
+
+  async function confirmDeleteOutcome(apiUrl: string, token: string): Promise<'deleted' | 'exists'> {
+    let response: Response;
+    try {
+      response = await request(apiUrl, '/v1/me', 'GET', undefined, token, true);
+    } catch {
+      throw new VaultServiceError('network', '結果を確認できませんでした。再度お試しください。');
+    }
+    const status = response.status;
+    await response.body?.cancel().catch(() => undefined);
+    if ([401, 404, 410].includes(status)) return 'deleted';
+    if (status === 200) return 'exists';
+    throw new VaultServiceError('network', '結果を確認できませんでした。再度お試しください。');
   }
 
   async function validateRestoreDestination(destDir: string): Promise<string> {
@@ -632,10 +690,11 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     config: VaultConfig,
     signal: AbortSignal | undefined,
     report: (event: ProgressEvent, force?: boolean) => void,
+    tokenOverride?: string,
   ): Promise<{ candidates: Array<{ entry: FileEntry; classification: Classification }>; scanned: number; verdicts: Record<Verdict, number>; skipReasons: Map<string, number>; largestReview: Array<{ path: string; size: number }> }> {
     const roots = config.roots === 'all' ? await listScanRoots(platform) : config.roots;
     const apiConfig = await getConfigInternal();
-    const token = await tokenValue();
+    const token = tokenOverride ?? await tokenValue();
     if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
     const llmFetch = createTimedFetch(baseFetch, signal);
     const api = createApiClient({
@@ -724,16 +783,19 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     signal: AbortSignal | undefined,
     task: (report: (event: ProgressEvent, force?: boolean) => void) => Promise<T>,
     onProgress?: (event: ProgressEvent) => void,
+    cancelledResult?: (result: T) => T | undefined,
   ): Promise<T> {
-    if (running !== null) throw new VaultServiceError('busy', '別の処理が実行中です。');
+    if (operationLocked) throw new VaultServiceError('busy', '別の処理が実行中です。');
     if (signal?.aborted) throw cancelledError();
+    operationLocked = true;
     running = operation;
     const report = progressReporter(onProgress);
     try {
       const result = await task(report);
-      if (signal?.aborted) throw cancelledError();
+      const partialResult = signal?.aborted ? cancelledResult?.(result) : undefined;
+      if (signal?.aborted && partialResult === undefined) throw cancelledError();
       report({ phase: 'done', done: 1, total: 1 }, true);
-      return result;
+      return partialResult ?? result;
     } catch (error) {
       if (signal?.aborted || isAbortError(error)) throw cancelledError();
       if (error instanceof VaultServiceError) throw error;
@@ -741,6 +803,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       throw internalError();
     } finally {
       running = null;
+      operationLocked = false;
     }
   }
 
@@ -750,7 +813,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     signal: AbortSignal | undefined,
     report: (event: ProgressEvent, force?: boolean) => void,
   ): Promise<PlanReport> {
-    const collected = await makeCandidates(config, signal, report);
+    const collected = await makeCandidates(config, signal, report, credentials.token);
     const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, signal);
     let items: SyncPlanItem[];
     try {
@@ -808,9 +871,12 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       if (!isRecord(patch)) throw invalidInput();
       const allowed = ['apiUrl', 'retentionDays', 'roots', 'exclude', 'include', 'schedule'];
       if (Object.keys(patch).some((key) => !allowed.includes(key))) throw invalidInput();
-      const current = await getConfigInternal();
-      const merged = { ...current, ...patch };
-      return setConfigInternal(merged as VaultConfig);
+      const update = configUpdateQueue.catch(() => undefined).then(async () => {
+        const current = await getConfigInternal();
+        return setConfigInternal({ ...current, ...patch } as VaultConfig);
+      });
+      configUpdateQueue = update.then(() => undefined, () => undefined);
+      return update;
     },
     async getSession() {
       const token = await tokenValue();
@@ -827,27 +893,35 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       }
     },
     async hasKey() {
-      return (await masterKeyValue()) !== null;
+      const account = await readAccount();
+      return (await masterKeyValue(account.userId)) !== null;
     },
     async signUp(input) {
+      if (accountDeletionInProgress) throw new VaultServiceError('busy', '別の処理が実行中です。');
       return saveAuthSession('/v1/auth/register', input);
     },
     async signIn(input) {
+      if (accountDeletionInProgress) throw new VaultServiceError('busy', '別の処理が実行中です。');
       return saveAuthSession('/v1/auth/login', input);
     },
     async signOut() {
+      if (accountDeletionInProgress) throw new VaultServiceError('busy', '別の処理が実行中です。');
       pendingRecoveryPhrase = undefined;
       await deleteSecret('session-token');
     },
     async beginKeySetup() {
+      if (accountDeletionInProgress) throw new VaultServiceError('busy', '別の処理が実行中です。');
+      const account = await readAccount();
       const recoveryPhrase = vaultCrypto.generateRecoveryPhrase();
-      pendingRecoveryPhrase = normalizePhrase(recoveryPhrase);
+      pendingRecoveryPhrase = { userId: account.userId, phrase: normalizePhrase(recoveryPhrase) };
       return { recoveryPhrase };
     },
     async confirmRecoveryPhrase(phrase) {
+      if (accountDeletionInProgress) throw new VaultServiceError('busy', '別の処理が実行中です。');
+      const account = await readAccount();
       const normalized = typeof phrase === 'string' ? normalizePhrase(phrase) : '';
-      if (pendingRecoveryPhrase === undefined || !vaultCrypto.isValidRecoveryPhrase(normalized)
-        || normalized !== pendingRecoveryPhrase) {
+      if (pendingRecoveryPhrase === undefined || pendingRecoveryPhrase.userId !== account.userId
+        || !vaultCrypto.isValidRecoveryPhrase(normalized) || normalized !== pendingRecoveryPhrase.phrase) {
         throw invalidInput('リカバリーフレーズが一致しません。');
       }
       let key: Uint8Array;
@@ -857,10 +931,12 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         throw internalError();
       }
       if (key.byteLength !== 32) throw internalError();
-      await writeSecret('master-key', key);
+      await writeSecret(masterKeyName(account.userId), key);
       pendingRecoveryPhrase = undefined;
     },
     async restoreKeyFromPhrase(phrase) {
+      if (accountDeletionInProgress) throw new VaultServiceError('busy', '別の処理が実行中です。');
+      const account = await readAccount();
       const normalized = typeof phrase === 'string' ? normalizePhrase(phrase) : '';
       if (!vaultCrypto.isValidRecoveryPhrase(normalized)) throw invalidInput('リカバリーフレーズを確認してください。');
       let key: Uint8Array;
@@ -870,7 +946,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         throw internalError();
       }
       if (key.byteLength !== 32) throw internalError();
-      await writeSecret('master-key', key);
+      await writeSecret(masterKeyName(account.userId), key);
       pendingRecoveryPhrase = undefined;
     },
     async getAccount() {
@@ -895,21 +971,48 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       return url.toString();
     },
     async deleteAccount(password) {
-      if (typeof password !== 'string' || password.length < 10 || password.length > MAX_PASSWORD_LENGTH) {
-        throw new VaultServiceError('bad_credentials', 'パスワードを確認してください。');
+      if (operationLocked) throw new VaultServiceError('busy', '別の処理が実行中です。');
+      operationLocked = true;
+      accountDeletionInProgress = true;
+      try {
+        if (typeof password !== 'string' || password.length < 10 || password.length > MAX_PASSWORD_LENGTH) {
+          throw new VaultServiceError('bad_credentials', 'パスワードを確認してください。');
+        }
+        const token = await tokenValue();
+        if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
+        const account = await readAccount(undefined, token);
+        const config = await getConfigInternal();
+        let response: Response | undefined;
+        try {
+          response = await request(config.apiUrl, '/v1/account', 'DELETE', { password }, token, false);
+        } catch (error) {
+          if (!(error instanceof VaultServiceError) || error.code !== 'network') throw error;
+        }
+
+        let deleted = response?.ok === true;
+        if (response && !response.ok) {
+          if (response.status >= 500) await response.body?.cancel().catch(() => undefined);
+          if (response.status === 401) {
+            throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined), false, true);
+          }
+          if (response.status < 500) {
+            throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined), false, true);
+          }
+        }
+        if (!deleted) {
+          const outcome = await confirmDeleteOutcome(config.apiUrl, token);
+          if (outcome === 'exists') {
+            throw new VaultServiceError('network', 'アカウントはまだ削除されていません。再度お試しください。');
+          }
+          deleted = true;
+        }
+        if (!deleted) throw new VaultServiceError('network', 'サーバーに接続できませんでした。');
+        pendingRecoveryPhrase = undefined;
+        await cleanupDeletedAccount(account.userId);
+      } finally {
+        accountDeletionInProgress = false;
+        operationLocked = false;
       }
-      await readAccount();
-      const response = await authenticatedRequest('/v1/account', 'DELETE', { password });
-      if (!response.ok) throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined), false, true);
-      pendingRecoveryPhrase = undefined;
-      const cleanup = await Promise.allSettled([
-        deleteSecret('session-token'),
-        deleteSecret('master-key'),
-        rm(join(dataDir, 'state'), { recursive: true, force: true }),
-        rm(statusPath, { force: true }),
-      ]);
-      lastBackup = undefined;
-      if (cleanup.some((result) => result.status === 'rejected')) throw internalError();
     },
     async plan(opts) {
       return runExclusive('plan', opts?.signal, async (report) => {
@@ -924,7 +1027,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         const startedAt = new Date().toISOString();
         const credentials = await requireBackupCredentials(opts?.signal);
         const config = await getConfigInternal();
-        const collected = await makeCandidates(config, opts?.signal, report);
+        const collected = await makeCandidates(config, opts?.signal, report, credentials.token);
         if (opts?.signal?.aborted) throw cancelledError();
         const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, opts?.signal);
         let coreResult: CoreRunResult;
@@ -949,7 +1052,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
           warnings,
         };
         try {
-          const account = await readAccount(opts?.signal);
+          const account = await readAccount(opts?.signal, credentials.token);
           result.usage = account.usage;
         } catch {
           // Backup completion is independent of an optional usage refresh.
@@ -985,7 +1088,6 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         } catch (error) {
           throw apiErrorToService(error);
         }
-        if (opts?.signal?.aborted) throw cancelledError();
         report({ phase: 'commit', done: 1, total: 1 }, true);
         const result: RestoreResult = {
           restored: restored.restored,
@@ -993,7 +1095,9 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
           skipped: (restored.skipped ?? []).map(({ path, reason }) => ({ path, reason })),
         };
         return result;
-      }, opts?.onProgress);
+      }, opts?.onProgress, (result) => opts?.signal?.aborted && result.restored > 0
+        ? { ...result, cancelled: true }
+        : undefined);
     },
     async getStatus() {
       const backup = await getLastBackup();

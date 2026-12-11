@@ -117,16 +117,26 @@ describe('r2vault commands', () => {
     expect(harness.stdout).toContain('signup');
   });
 
-  it('retries the recovery phrase and confirms only after the exact phrase is re-entered', async () => {
+  it('retries the recovery phrase, shows it on stderr, and confirms only after exact re-entry', async () => {
     const { service, methods } = makeService();
     const harness = makeHarness(service, ['person@example.test', 'private-pass', 'private-pass', 'wrong words', phrase]);
     await expect(runCli(['signup'], harness)).resolves.toBe(0);
     expect(methods.signUp).toHaveBeenCalledWith({ email: 'person@example.test', password: 'private-pass' });
     expect(methods.confirmRecoveryPhrase).toHaveBeenCalledTimes(1);
     expect(methods.confirmRecoveryPhrase).toHaveBeenCalledWith(phrase);
-    expect(harness.stdout).toContain(phrase);
+    expect(harness.stderr).toContain(phrase);
+    expect(harness.stdout).not.toContain(phrase);
     expect(harness.stderr).toContain('サービス側でも復元できません');
     expect(harness.stdout).not.toContain('private-pass');
+  });
+
+  it('never includes recovery phrase words in signup JSON stdout', async () => {
+    const harness = makeHarness(undefined, ['person@example.test', 'private-pass', 'private-pass', phrase]);
+    await expect(runCli(['signup', '--json'], harness)).resolves.toBe(0);
+    expect(harness.stdout).not.toContain(phrase);
+    for (const word of phrase.split(' ')) expect(harness.stdout).not.toContain(word);
+    expect(harness.stderr).toContain(phrase);
+    expect(JSON.parse(harness.stdout)).toMatchObject({ ok: true, userId: 'user-1', email: 'person@example.test' });
   });
 
   it('does not confirm a recovery phrase after three mismatches', async () => {
@@ -216,6 +226,17 @@ describe('r2vault commands', () => {
     await expect(runCli(['restore', 'dest'], harness)).resolves.toBe(1);
     expect(harness.stdout).toContain('スキップ: save/b.dat');
     expect(harness.stdout).toContain('失敗: save/a.dat');
+  });
+
+  it('reports a partially completed restore cancellation and returns exit code 130', async () => {
+    const service = makeService({ restore: vi.fn(async () => ({ restored: 2, errors: [], skipped: [], cancelled: true })) }).service;
+    const harness = makeHarness(service);
+    await expect(runCli(['restore', 'dest'], harness)).resolves.toBe(130);
+    expect(harness.stdout).toContain('復元を中断しました（2 件を復元済み）');
+
+    const jsonHarness = makeHarness(service);
+    await expect(runCli(['restore', 'dest', '--json'], jsonHarness)).resolves.toBe(130);
+    expect(JSON.parse(jsonHarness.stdout)).toMatchObject({ restored: 2, cancelled: true });
   });
 
   it('supports config get, retention, roots and glob add/remove', async () => {
