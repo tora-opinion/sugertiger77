@@ -255,6 +255,53 @@ describe('r2vault commands', () => {
     expect(methods.updateConfig).toHaveBeenLastCalledWith({ roots: [process.cwd()] });
   });
 
+  it.each([
+    ['--api-url', ['--api-url', 'https://new.example.test', '--json', 'status'], undefined],
+    ['R2VAULT_API_URL', ['--json', 'status'], 'https://new.example.test'],
+  ] as const)('applies explicit API URL overrides from %s to existing config and clears only the session', async (_source, argv, apiUrlOverride) => {
+    let signedIn = true;
+    const sequence: string[] = [];
+    const session = { userId: 'user-1', email: 'person@example.test' };
+    const getSession = vi.fn(async () => signedIn ? session : null);
+    const { service: baseService, methods } = makeService({
+      getSession,
+      signOut: vi.fn(async () => {
+        sequence.push('signOut');
+        signedIn = false;
+      }),
+    });
+    const updateConfig = vi.fn(async (patch: Partial<VaultConfig>) => {
+      sequence.push('updateConfig');
+      return methods.updateConfig(patch);
+    });
+    const service = { ...baseService, updateConfig } as VaultService;
+    const harness = makeHarness(service);
+
+    await expect(runCli([...argv], { ...harness, apiUrlOverride })).resolves.toBe(0);
+
+    expect(await service.getConfig()).toMatchObject({ apiUrl: 'https://new.example.test' });
+    expect(getSession).not.toHaveBeenCalled();
+    expect(await service.getSession()).toBeNull();
+    expect(await service.hasKey()).toBe(true);
+    expect(sequence).toEqual(['signOut', 'updateConfig']);
+    expect(updateConfig).toHaveBeenCalledWith({ apiUrl: 'https://new.example.test' });
+    expect(harness.stderr).toBe('API URL を切り替えました。\n');
+    expect(() => JSON.parse(harness.stdout)).not.toThrow();
+  });
+
+  it('leaves an existing API URL and session unchanged when no override was explicit', async () => {
+    const { service, methods } = makeService();
+    const harness = makeHarness(service);
+
+    await expect(runCli(['--json', 'status'], harness)).resolves.toBe(0);
+
+    expect(methods.getConfig).not.toHaveBeenCalled();
+    expect(methods.getSession).not.toHaveBeenCalled();
+    expect(methods.signOut).not.toHaveBeenCalled();
+    expect(methods.updateConfig).not.toHaveBeenCalled();
+    expect(harness.stderr).toBe('');
+  });
+
   it('lists config values as JSON', async () => {
     const harness = makeHarness();
     await expect(runCli(['config', 'get', 'include', '--json'], harness)).resolves.toBe(0);

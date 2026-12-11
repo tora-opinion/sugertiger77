@@ -7,6 +7,8 @@ export const CLI_VERSION = '0.1.0';
 
 export interface CliDependencies {
   service?: VaultService;
+  /** 明示された R2VAULT_API_URL。--api-url が指定された場合はそちらを優先する */
+  apiUrlOverride?: string;
   prompter: Prompter;
   output: Output;
   abortSignal?: AbortSignal;
@@ -74,6 +76,8 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
   }
   const service = deps.service;
   if (!service) throw new Error('サービスを初期化できませんでした。');
+  const apiUrlOverride = options.apiUrl ?? deps.apiUrlOverride;
+  if (apiUrlOverride !== undefined) await applyApiUrlOverride(service, normalizeApiUrl(apiUrlOverride), deps.output.stderr);
 
   switch (command) {
     case 'signup':
@@ -140,6 +144,18 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
     default:
       throw new CliArgumentError();
   }
+}
+
+async function applyApiUrlOverride(
+  service: VaultService,
+  apiUrl: string,
+  stderr: Output['stderr'],
+): Promise<void> {
+  const config = await service.getConfig();
+  if (config.apiUrl === apiUrl) return;
+  await service.signOut();
+  await service.updateConfig({ apiUrl });
+  stderr.write('API URL を切り替えました。\n');
 }
 
 async function signup(service: VaultService, json: boolean, deps: CliDependencies): Promise<number> {

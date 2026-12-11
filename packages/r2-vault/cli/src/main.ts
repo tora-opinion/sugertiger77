@@ -53,7 +53,14 @@ async function main(): Promise<number> {
   const onSigint = (): void => controller.abort();
   process.on('SIGINT', onSigint);
   try {
-    return await runCli(argv, { service, output, prompter, abortSignal: controller.signal, openExternal });
+    return await runCli(argv, {
+      service,
+      apiUrlOverride: apiUrl,
+      output,
+      prompter,
+      abortSignal: controller.signal,
+      openExternal,
+    });
   } finally {
     process.off('SIGINT', onSigint);
   }

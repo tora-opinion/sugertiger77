@@ -912,17 +912,41 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return { scannedRoots: [...scope.scannedRoots], unreadable: [...scope.unreadable] };
   }
 
+  type AbsolutePathFormat =
+    | { kind: 'windows-drive'; volume: string }
+    | { kind: 'windows-unc'; volume: string }
+    | { kind: 'posix' }
+    | { kind: 'unknown' };
+
+  function absolutePathFormat(value: string): AbsolutePathFormat {
+    const drive = /^([a-z]):[\\/]/i.exec(value);
+    if (drive) return { kind: 'windows-drive', volume: `${drive[1]!.toLowerCase()}:` };
+    const unc = /^\\\\([^\\/]+)[\\/]([^\\/]+)(?:[\\/]|$)/.exec(value);
+    if (unc) {
+      const server = unc[1]!.normalize('NFC').toLowerCase().normalize('NFC');
+      const share = unc[2]!.normalize('NFC').toLowerCase().normalize('NFC');
+      return { kind: 'windows-unc', volume: `\\\\${server}\\${share}` };
+    }
+    if (value.startsWith('/')) return { kind: 'posix' };
+    return { kind: 'unknown' };
+  }
+
   function isWithinPath(filePath: string, rootPath: string, ignoreCase = false): boolean {
-    const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/i.test(filePath) || /^(?:[a-z]:[\\/]|\\\\)/i.test(rootPath);
+    const fileFormat = absolutePathFormat(filePath);
+    const rootFormat = absolutePathFormat(rootPath);
+    if (fileFormat.kind === 'unknown' || fileFormat.kind !== rootFormat.kind) return false;
+    if (fileFormat.kind === 'windows-drive' && rootFormat.kind === 'windows-drive'
+      && fileFormat.volume !== rootFormat.volume) return false;
+    if (fileFormat.kind === 'windows-unc' && rootFormat.kind === 'windows-unc'
+      && fileFormat.volume !== rootFormat.volume) return false;
+
+    const windowsPath = fileFormat.kind === 'windows-drive' || fileFormat.kind === 'windows-unc';
     const pathApi = windowsPath ? path.win32 : path.posix;
     let normalizedPath = pathApi.normalize(filePath);
     let normalizedRoot = pathApi.normalize(rootPath);
-    if (ignoreCase) {
+    if (ignoreCase || windowsPath) {
       normalizedPath = normalizedPath.normalize('NFC').toLowerCase().normalize('NFC');
       normalizedRoot = normalizedRoot.normalize('NFC').toLowerCase().normalize('NFC');
-    } else if (windowsPath) {
-      normalizedPath = normalizedPath.toLowerCase();
-      normalizedRoot = normalizedRoot.toLowerCase();
     }
     const relative = pathApi.relative(normalizedRoot, normalizedPath);
     return relative === '' || (!pathApi.isAbsolute(relative)
