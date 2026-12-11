@@ -190,9 +190,10 @@ describe('createVaultService', () => {
     await service.confirmRecoveryPhrase(pending.recoveryPhrase.replaceAll(' ', '\n  '));
     expect(await service.hasKey()).toBe(true);
     await service.signOut();
-    expect(await service.hasKey()).toBe(true);
+    await expect(service.hasKey()).rejects.toMatchObject({ code: 'not_signed_in' });
     expect(await service.getSession()).toBe(null);
     await service.signIn({ email, password });
+    expect(await service.hasKey()).toBe(true);
 
     const progress: string[] = [];
     const plan = await service.plan({ onProgress: (event) => progress.push(event.phase) });
@@ -223,7 +224,7 @@ describe('createVaultService', () => {
     expect(await service.getBillingUrl('checkout', 'plus')).toBe('https://billing.test/checkout');
     expect(await service.getBillingUrl('portal')).toBe('https://billing.test/portal');
     await service.deleteAccount(password);
-    expect(await service.hasKey()).toBe(false);
+    await expect(service.hasKey()).rejects.toMatchObject({ code: 'not_signed_in' });
     expect(await service.getSession()).toBe(null);
     expect((await service.getStatus()).lastBackup).toBeUndefined();
     expect(server.authCalls).toEqual(['/v1/auth/register', '/v1/auth/login', '/v1/auth/login']);
@@ -254,26 +255,40 @@ describe('createVaultService', () => {
     const secrets = memorySecrets();
     const token = randomBytes(32).toString('base64url');
     await secrets.set('session-token', new TextEncoder().encode(token));
+    let blockNetwork = false;
     const store = createVaultService({
       dataDir: join(root, 'data'),
       secrets,
       defaultApiUrl: 'https://api.test',
       platform: process.platform as 'win32' | 'darwin',
-      fetch: (_input, init) => new Promise<Response>((_resolve, reject) => {
-        const signal = init?.signal;
-        if (!signal) {
-          reject(new Error('missing signal'));
-          return;
+      fetch: (input, init) => {
+        const url = input instanceof URL ? input : new URL(input instanceof Request ? input.url : String(input));
+        if (!blockNetwork && url.pathname === '/v1/me') {
+          return Promise.resolve(jsonResponse({
+            userId: 'fake-user-for-lock-test',
+            email: 'lock-test@example.invalid',
+            plan: 'pro',
+            subscriptionStatus: 'active',
+            usage: { bytesUsed: 0, quotaBytes: 1024 },
+          }));
         }
-        signal.addEventListener('abort', () => {
-          const error = new Error('aborted');
-          error.name = 'AbortError';
-          reject(error);
-        }, { once: true });
-      }),
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error('missing signal'));
+            return;
+          }
+          signal.addEventListener('abort', () => {
+            const error = new Error('aborted');
+            error.name = 'AbortError';
+            reject(error);
+          }, { once: true });
+        });
+      },
     });
     const keySetup = await store.beginKeySetup();
     await store.confirmRecoveryPhrase(keySetup.recoveryPhrase);
+    blockNetwork = true;
     const controller = new AbortController();
     const active = store.plan({ signal: controller.signal });
     await Promise.resolve();
