@@ -40,7 +40,7 @@ function reservationRow(row: FakeUploadReservation) {
 export function makeStorageEnv() {
   const setup = makeAuthEnv();
   const originalHead = setup.bucket.head.bind(setup.bucket);
-  const bucket = Object.assign(setup.bucket, {
+  const storageMethods = {
     async head(key: string) {
       const object = await originalHead(key);
       return object && {
@@ -54,7 +54,8 @@ export function makeStorageEnv() {
       setup.bucket.objects.set(key, { size: bytes.byteLength, uploaded: new Date() });
       return { httpEtag: '"fake-single-put-etag"' };
     },
-  });
+  };
+  const bucket: typeof storageMethods & typeof setup.bucket = Object.assign(setup.bucket, storageMethods);
   const reservations = new Map<string, FakeUploadReservation>();
   const manifestStates = new Map<string, FakeManifestState>();
   const committedSize = (userId: string, objectKey: string) =>
