@@ -1,9 +1,24 @@
+import { posix, win32 } from 'node:path';
 import type { Platform } from 'r2-vault-contracts';
+
+export function isWindowsPath(path: string): boolean {
+  if (/^\\\\[?.][\\/]/.test(path) || /^[A-Za-z]:/.test(path)) return true;
+  const unc = /^\\\\([^\\/]+)[\\/]([^\\/]+)(?=[\\/]|$)/.exec(path);
+  if (unc === null) return false;
+  const [, server, share] = unc;
+  return server !== '.' && server !== '..' && !/[\p{Cc}\s[\]:|<>?"+*,;=]/u.test(server) &&
+    share !== '.' && share !== '..' && !/[\p{Cc}[\]:|<>+=;,*?"]/u.test(share);
+}
+
+export function pathSyntax(path: string): typeof posix {
+  return isWindowsPath(path) ? win32 : posix;
+}
 
 /** Convert either platform's separators to a stable slash-separated form. */
 export function normalizeClassifierPath(value: string, _platform?: Platform): string {
-  const input = value.replace(/\\/g, '/');
-  const drive = /^([A-Za-z]:)(?:\/|$)/.exec(input)?.[1]?.toLowerCase();
+  const windows = isWindowsPath(value);
+  const input = windows ? value.replace(/\\/g, '/') : value;
+  const drive = windows ? /^([A-Za-z]:)/.exec(input)?.[1]?.toLowerCase() : undefined;
   const absolute = input.startsWith('/') || drive !== undefined;
   const tail = drive === undefined ? input : input.slice(drive.length);
   const parts: string[] = [];
@@ -33,19 +48,22 @@ export function isPathWithin(path: string, root: string): boolean {
 }
 
 export function parentPath(path: string): string {
-  const normalized = trimTrailingSlash(path);
-  const slash = normalized.lastIndexOf('/');
-  if (slash < 0) return '.';
-  if (slash === 0) return '/';
-  if (slash === 2 && /^[a-z]:/.test(normalized)) return `${normalized.slice(0, 2)}/`;
-  return normalized.slice(0, slash);
+  return pathSyntax(path).dirname(path);
 }
 
 export function fileExtension(path: string): string {
-  const base = path.slice(path.lastIndexOf('/') + 1);
-  const dot = base.lastIndexOf('.');
-  if (dot <= 0 || dot === base.length - 1) return '';
-  return base.slice(dot).toLowerCase();
+  const ext = pathSyntax(path).extname(path);
+  return ext === '.' ? '' : ext;
+}
+
+export function* parentDirectories(path: string): Iterable<string> {
+  const syntax = pathSyntax(path);
+  let directory = syntax.dirname(path);
+  while (directory !== '.' && directory !== path) {
+    yield directory;
+    path = directory;
+    directory = syntax.dirname(directory);
+  }
 }
 
 export function globMatch(path: string, pattern: string, platform: Platform = 'darwin'): boolean {
