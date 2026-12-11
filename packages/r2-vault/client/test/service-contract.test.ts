@@ -1,0 +1,652 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { multipartPartCount, multipartPartSize, type Manifest } from 'r2-vault-contracts';
+import { vaultCrypto } from 'r2-vault-core';
+import type { SecretStore } from '../src/key-store.js';
+import { createVaultService, type VaultServiceDeps } from '../src/service.js';
+import { VaultServiceError, type VaultConfig } from '../src/types.js';
+
+const renameFailure = vi.hoisted(() => ({ target: '' }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    async rename(oldPath: Parameters<typeof actual.rename>[0], newPath: Parameters<typeof actual.rename>[1]) {
+      if (renameFailure.target !== '' && String(newPath) === renameFailure.target) {
+        renameFailure.target = '';
+        throw Object.assign(new Error('simulated atomic replacement failure'), { code: 'EIO' });
+      }
+      return actual.rename(oldPath, newPath);
+    },
+  };
+});
+
+const supportedPlatform = process.platform === 'win32' || process.platform === 'darwin';
+const tempDirs: string[] = [];
+const FAKE_TOKEN = 'fake-token-sentinel-not-a-real-credential';
+const FAKE_USER_ID = 'fake-user-123';
+const FAKE_EMAIL = 'vault-test@example.invalid';
+const FAKE_PASSWORD = 'fake-password-sentinel-not-a-real-password-42';
+const AUTH_PATHS = ['/v1/auth/register', '/v1/auth/login'] as const;
+
+async function tempDirectory(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), 'r2-vault-client-contract-'));
+  tempDirs.push(directory);
+  return directory;
+}
+
+afterEach(async () => {
+  renameFailure.target = '';
+  await Promise.all(tempDirs.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+});
+
+function createSecrets(): SecretStore & { values: Map<string, Uint8Array> } {
+  const values = new Map<string, Uint8Array>();
+  return {
+    values,
+    async get(name) {
+      const value = values.get(name);
+      return value === undefined ? null : new Uint8Array(value);
+    },
+    async set(name, value) {
+      values.set(name, new Uint8Array(value));
+    },
+    async delete(name) {
+      values.delete(name);
+    },
+  };
+}
+
+function jsonResponse(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function apiError(code: string, message = 'fake server failure'): { error: { code: string; message: string } } {
+  return { error: { code, message } };
+}
+
+async function readBody(value: BodyInit | null | undefined): Promise<Buffer> {
+  if (value === null || value === undefined) return Buffer.alloc(0);
+  if (typeof value === 'string') return Buffer.from(value);
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  if (value instanceof ArrayBuffer) return Buffer.from(value);
+  const chunks: Buffer[] = [];
+  for await (const chunk of value as unknown as AsyncIterable<Uint8Array>) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
+interface FakeServerSettings {
+  authStatus?: number;
+  auth5xxRemaining: number;
+  authThrowsRemaining: number;
+  meError?: { status: number; code: string; message: string };
+  accountDeleteStatus: number;
+  accountDeleteMessage: string;
+  storagePutStatus?: number;
+  llmConfidence: number;
+  blockNextMe: boolean;
+}
+
+interface FakeServer {
+  fetch: typeof fetch;
+  settings: FakeServerSettings;
+  objects: Map<string, Buffer>;
+  authCalls: string[];
+  authBodies: unknown[];
+  meCalls: number;
+  uploadRequests: Array<Array<{ objectKey: string; size: number }>>;
+  uploadedKeys: string[];
+  downloadRequests: string[][];
+  llmRequests: unknown[];
+  multipartPaths: string[];
+  manifestVersion: number;
+  blockStarted: Promise<void>;
+}
+
+function createFakeServer(): FakeServer {
+  const objects = new Map<string, Buffer>();
+  const authCalls: string[] = [];
+  const authBodies: unknown[] = [];
+  const uploadRequests: Array<Array<{ objectKey: string; size: number }>> = [];
+  const uploadedKeys: string[] = [];
+  const downloadRequests: string[][] = [];
+  const llmRequests: unknown[] = [];
+  const multipartPaths: string[] = [];
+  const settings: FakeServerSettings = {
+    auth5xxRemaining: 0,
+    authThrowsRemaining: 0,
+    accountDeleteStatus: 204,
+    accountDeleteMessage: 'fake account deletion failure',
+    llmConfidence: 0.99,
+    blockNextMe: false,
+  };
+  const multipart = new Map<string, { objectKey: string; parts: Map<number, Buffer> }>();
+  let manifestVersion = 0;
+  let notifyBlockStarted: (() => void) | undefined;
+  const blockStarted = new Promise<void>((resolve) => { notifyBlockStarted = resolve; });
+  const base = 'https://storage.test/';
+
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const url = input instanceof URL ? input : new URL(input instanceof Request ? input.url : String(input));
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+
+    if (url.origin === 'https://storage.test') {
+      const segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+      if (segments[0] === 'multipart' && segments.length === 3) {
+        const upload = multipart.get(segments[1]!);
+        const partNumber = Number(segments[2]);
+        if (!upload || method !== 'PUT' || !Number.isInteger(partNumber)) return new Response(null, { status: 404 });
+        const bytes = await readBody(init?.body);
+        upload.parts.set(partNumber, bytes);
+        return new Response(null, { status: 200, headers: { etag: `fake-etag-${partNumber}` } });
+      }
+      if (segments[0] !== 'objects' || segments.length !== 2) return new Response(null, { status: 404 });
+      const key = segments[1]!;
+      if (method === 'PUT') {
+        if (settings.storagePutStatus !== undefined) return jsonResponse(apiError('internal', 'fake storage rejection'), settings.storagePutStatus);
+        objects.set(key, await readBody(init?.body));
+        uploadedKeys.push(key);
+        return new Response(null, { status: 200 });
+      }
+      if (method === 'GET') {
+        const bytes = objects.get(key);
+        return bytes === undefined ? new Response(null, { status: 404 }) : new Response(new Uint8Array(bytes), { status: 200 });
+      }
+      return new Response(null, { status: 405 });
+    }
+
+    const bodyText = typeof init?.body === 'string' ? init.body : '';
+    const parsed: unknown = bodyText === '' ? undefined : JSON.parse(bodyText);
+    if ((AUTH_PATHS as readonly string[]).includes(url.pathname)) {
+      authCalls.push(url.pathname);
+      authBodies.push(parsed);
+      if (settings.authThrowsRemaining > 0) {
+        settings.authThrowsRemaining -= 1;
+        throw new Error('fake network failure');
+      }
+      if (settings.auth5xxRemaining > 0) {
+        settings.auth5xxRemaining -= 1;
+        return jsonResponse(apiError('internal'), 503);
+      }
+      const status = settings.authStatus ?? (url.pathname.endsWith('/register') ? 201 : 200);
+      if (status !== 200 && status !== 201) return jsonResponse(apiError('unauthorized'), status);
+      return jsonResponse({ token: FAKE_TOKEN, userId: FAKE_USER_ID }, status);
+    }
+    if (url.pathname === '/v1/me' && method === 'GET') {
+      meCalls += 1;
+      if (settings.blockNextMe) {
+        settings.blockNextMe = false;
+        notifyBlockStarted?.();
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error('fake request missing abort signal'));
+            return;
+          }
+          signal.addEventListener('abort', () => {
+            const error = new Error('fake aborted request');
+            error.name = 'AbortError';
+            reject(error);
+          }, { once: true });
+        });
+      }
+      if (settings.meError) return jsonResponse(apiError(settings.meError.code, settings.meError.message), settings.meError.status);
+      return jsonResponse({
+        userId: FAKE_USER_ID,
+        email: FAKE_EMAIL,
+        plan: 'pro',
+        subscriptionStatus: 'active',
+        usage: { bytesUsed: [...objects.values()].reduce((sum, item) => sum + item.byteLength, 0), quotaBytes: 1024 * 1024 * 1024 },
+      });
+    }
+    if (url.pathname === '/v1/llm/classify') {
+      llmRequests.push(parsed);
+      const request = parsed as { items: unknown[] };
+      return jsonResponse({ results: request.items.map((_item, index) => ({ index, verdict: 'keep', confidence: settings.llmConfidence })) });
+    }
+    if (url.pathname === '/v1/billing/checkout' || url.pathname === '/v1/billing/portal') {
+      return jsonResponse({ url: `https://billing.test/${url.pathname.endsWith('/portal') ? 'portal' : 'checkout'}` });
+    }
+    if (url.pathname === '/v1/account' && method === 'DELETE') {
+      if (settings.accountDeleteStatus === 204) return new Response(null, { status: 204 });
+      return jsonResponse(apiError(settings.accountDeleteStatus === 401 ? 'unauthorized' : 'internal', settings.accountDeleteMessage), settings.accountDeleteStatus);
+    }
+    if (url.pathname === '/v1/storage/upload-urls') {
+      const request = parsed as { objects: Array<{ objectKey: string; size: number }> };
+      uploadRequests.push(request.objects);
+      return jsonResponse({ urls: request.objects.map(({ objectKey }) => ({
+        objectKey,
+        url: `${base}objects/${encodeURIComponent(objectKey)}`,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      })) });
+    }
+    if (url.pathname === '/v1/storage/download-urls') {
+      const request = parsed as { objectKeys: string[] };
+      downloadRequests.push(request.objectKeys);
+      return jsonResponse({
+        manifestVersion,
+        urls: request.objectKeys.flatMap((key) => objects.has(key)
+          ? [{ objectKey: key, url: `${base}objects/${encodeURIComponent(key)}`, expiresAt: new Date(Date.now() + 60_000).toISOString() }]
+          : []),
+      });
+    }
+    if (url.pathname === '/v1/storage/commit') {
+      const request = parsed as { uploaded: string[]; deleted: string[]; manifest?: { stagingKey: string } };
+      for (const key of request.deleted) objects.delete(key);
+      if (request.manifest) {
+        const staged = objects.get(request.manifest.stagingKey);
+        if (!staged) return jsonResponse(apiError('invalid_request', 'missing staged object'), 400);
+        objects.set('manifest.enc', staged);
+        manifestVersion += 1;
+      }
+      const bytesUsed = [...objects.values()].reduce((sum, item) => sum + item.byteLength, 0);
+      return jsonResponse({
+        usage: { bytesUsed, quotaBytes: 1024 * 1024 * 1024 },
+        ...(request.manifest ? { manifest: { status: 'applied', version: manifestVersion } } : {}),
+      });
+    }
+    if (url.pathname === '/v1/storage/multipart/create') {
+      multipartPaths.push(url.pathname);
+      const request = parsed as { objectKey: string; size: number };
+      const uploadId = `fake-multipart-${multipart.size + 1}`;
+      multipart.set(uploadId, { objectKey: request.objectKey, parts: new Map() });
+      return jsonResponse({ uploadId, partSize: multipartPartSize(request.size), partCount: multipartPartCount(request.size) });
+    }
+    if (url.pathname === '/v1/storage/multipart/part-urls') {
+      multipartPaths.push(url.pathname);
+      const request = parsed as { uploadId: string; partNumbers: number[] };
+      return jsonResponse({ urls: request.partNumbers.map((partNumber) => ({
+        partNumber,
+        url: `${base}multipart/${encodeURIComponent(request.uploadId)}/${partNumber}`,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      })) });
+    }
+    if (url.pathname === '/v1/storage/multipart/complete') {
+      multipartPaths.push(url.pathname);
+      const request = parsed as { uploadId: string; parts: Array<{ partNumber: number }> };
+      const upload = multipart.get(request.uploadId);
+      if (!upload) return jsonResponse(apiError('not_found'), 404);
+      const bytes = Buffer.concat(request.parts.map(({ partNumber }) => upload.parts.get(partNumber) ?? Buffer.alloc(0)));
+      objects.set(upload.objectKey, bytes);
+      uploadedKeys.push(upload.objectKey);
+      multipart.delete(request.uploadId);
+      return jsonResponse({ size: bytes.byteLength });
+    }
+    if (url.pathname === '/v1/storage/multipart/abort') {
+      multipartPaths.push(url.pathname);
+      const request = parsed as { uploadId: string };
+      multipart.delete(request.uploadId);
+      return jsonResponse({});
+    }
+    return jsonResponse(apiError('not_found'), 404);
+  };
+
+  let meCalls = 0;
+  return {
+    fetch,
+    settings,
+    objects,
+    authCalls,
+    authBodies,
+    get meCalls() { return meCalls; },
+    uploadRequests,
+    uploadedKeys,
+    downloadRequests,
+    llmRequests,
+    multipartPaths,
+    get manifestVersion() { return manifestVersion; },
+    blockStarted,
+  };
+}
+
+interface Fixture {
+  root: string;
+  scanRoot: string;
+  dataDir: string;
+  secrets: ReturnType<typeof createSecrets>;
+  server: FakeServer;
+  service: ReturnType<typeof createVaultService>;
+}
+
+async function fixture(): Promise<Fixture> {
+  const root = await tempDirectory();
+  const scanRoot = join(root, 'scan');
+  const dataDir = join(root, 'data');
+  await mkdir(scanRoot, { recursive: true });
+  const secrets = createSecrets();
+  const server = createFakeServer();
+  const deps: VaultServiceDeps = {
+    dataDir,
+    secrets,
+    defaultApiUrl: 'https://api.test',
+    homeDir: root,
+    platform: process.platform as 'win32' | 'darwin',
+    fetch: server.fetch,
+  };
+  return { root, scanRoot, dataDir, secrets, server, service: createVaultService(deps) };
+}
+
+async function authenticate(f: Fixture, withKey = true): Promise<string | undefined> {
+  await f.service.signUp({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
+  if (!withKey) return undefined;
+  const { recoveryPhrase } = await f.service.beginKeySetup();
+  await f.service.confirmRecoveryPhrase(recoveryPhrase);
+  return recoveryPhrase;
+}
+
+async function writeSource(f: Fixture, relativePath: string, contents: string): Promise<string> {
+  const filePath = join(f.scanRoot, relativePath);
+  await mkdir(join(filePath, '..'), { recursive: true });
+  await writeFile(filePath, contents, 'utf8');
+  return filePath;
+}
+
+async function configureScanRoot(f: Fixture, extra: Partial<VaultConfig> = {}): Promise<void> {
+  await f.service.updateConfig({ roots: [f.scanRoot], ...extra });
+}
+
+async function masterKey(f: Fixture): Promise<Uint8Array> {
+  const value = f.secrets.values.get('master-key');
+  if (!value) throw new Error('fake test key missing');
+  return new Uint8Array(value);
+}
+
+async function listFiles(directory: string): Promise<string[]> {
+  const result: string[] = [];
+  const entries = await readdir(directory, { withFileTypes: true });
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) result.push(...await listFiles(path));
+    else if (entry.isFile()) result.push(path);
+  }
+  return result;
+}
+
+describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
+  it('validates config, retains omitted fields, and keeps the previous file after an atomic replacement failure', async () => {
+    const f = await fixture();
+    const initial = await f.service.getConfig();
+    expect(initial).toEqual({
+      apiUrl: 'https://api.test', retentionDays: 0, roots: 'all', exclude: [], include: [], schedule: { mode: 'off' },
+    });
+
+    const configured = await f.service.updateConfig({ roots: [f.scanRoot], exclude: ['**/*.skip'], schedule: { mode: 'weekly', time: '09:30', weekday: 2 } });
+    const partial = await f.service.updateConfig({ retentionDays: 7 });
+    expect(partial.roots).toEqual([f.scanRoot]);
+    expect(partial.exclude).toEqual(['**/*.skip']);
+    expect(partial.schedule).toEqual(configured.schedule);
+    expect(partial.retentionDays).toBe(7);
+
+    const invalid: Array<Partial<VaultConfig>> = [
+      { retentionDays: 30 as 0 | 7 },
+      { roots: ['relative/path'] },
+      { roots: [''] },
+      { exclude: ['x'.repeat(257)] },
+      { include: Array.from({ length: 257 }, (_value, index) => `pattern-${index}`) },
+      { schedule: { mode: 'daily', time: '24:00' } },
+      { schedule: { mode: 'daily', time: '9:30' } },
+      { schedule: { mode: 'weekly', time: '09:30', weekday: 7 } },
+      { schedule: { mode: 'weekly', time: '09:30', weekday: -1 } },
+    ];
+    for (const patch of invalid) await expect(f.service.updateConfig(patch)).rejects.toMatchObject({ code: 'invalid_input' });
+
+    const configPath = join(f.dataDir, 'config.json');
+    const before = await readFile(configPath, 'utf8');
+    renameFailure.target = configPath;
+    await expect(f.service.updateConfig({ apiUrl: 'https://changed.test' })).rejects.toMatchObject({ code: 'internal' });
+    expect(await readFile(configPath, 'utf8')).toBe(before);
+    expect(JSON.parse(await readFile(configPath, 'utf8'))).toEqual(partial);
+  });
+
+  it('quarantines malformed config JSON and returns defaults on the next read', async () => {
+    const f = await fixture();
+    const configPath = join(f.dataDir, 'config.json');
+    await mkdir(f.dataDir, { recursive: true });
+    await writeFile(configPath, '{ not-json', 'utf8');
+    const restarted = createVaultService({
+      dataDir: f.dataDir,
+      secrets: f.secrets,
+      defaultApiUrl: 'https://api.test',
+      platform: process.platform as 'win32' | 'darwin',
+    });
+    expect(await restarted.getConfig()).toEqual({
+      apiUrl: 'https://api.test', retentionDays: 0, roots: 'all', exclude: [], include: [], schedule: { mode: 'off' },
+    });
+    expect((await readdir(f.dataDir)).some((name) => name.startsWith('config.json.corrupt-'))).toBe(true);
+  });
+
+  it('stores auth tokens only in SecretStore, retries 5xx, maps credential errors, and restores a session', async () => {
+    const f = await fixture();
+    f.server.settings.auth5xxRemaining = 2;
+    const signedUp = await f.service.signUp({ email: `  ${FAKE_EMAIL.toUpperCase()} `, password: FAKE_PASSWORD });
+    expect(signedUp).toEqual({ userId: FAKE_USER_ID, email: FAKE_EMAIL });
+    expect(f.server.authCalls).toEqual(['/v1/auth/register', '/v1/auth/register', '/v1/auth/register']);
+    expect(Buffer.from(f.secrets.values.get('session-token') ?? []).toString('utf8')).toBe(FAKE_TOKEN);
+    expect(await f.service.getConfig()).not.toHaveProperty('token');
+    const configText = await readFile(join(f.dataDir, 'config.json'), 'utf8');
+    expect(configText).not.toContain(FAKE_TOKEN);
+    expect(configText).not.toContain(FAKE_PASSWORD);
+
+    const restarted = createVaultService({
+      dataDir: f.dataDir, secrets: f.secrets, defaultApiUrl: 'https://api.test', platform: process.platform as 'win32' | 'darwin', fetch: f.server.fetch,
+    });
+    expect(await restarted.getSession()).toEqual({ userId: FAKE_USER_ID, email: FAKE_EMAIL });
+    await restarted.signOut();
+    expect(f.secrets.values.has('session-token')).toBe(false);
+    expect(await restarted.getSession()).toBe(null);
+    expect(await restarted.signIn({ email: FAKE_EMAIL, password: FAKE_PASSWORD })).toEqual({ userId: FAKE_USER_ID, email: FAKE_EMAIL });
+    expect(f.secrets.values.has('session-token')).toBe(true);
+    expect(f.server.authCalls.at(-1)).toBe('/v1/auth/login');
+
+    for (const status of [400, 401]) {
+      const failed = await fixture();
+      failed.server.settings.authStatus = status;
+      await expect(failed.service.signIn({ email: FAKE_EMAIL, password: FAKE_PASSWORD })).rejects.toMatchObject({ code: 'bad_credentials' });
+      expect(failed.secrets.values.has('session-token')).toBe(false);
+    }
+
+    const network = await fixture();
+    network.server.settings.authThrowsRemaining = 4;
+    await expect(network.service.signIn({ email: FAKE_EMAIL, password: FAKE_PASSWORD })).rejects.toMatchObject({ code: 'network' });
+    expect(network.server.authCalls).toHaveLength(4);
+  });
+
+  it('clears the session while retaining the master key, and supports phrase normalization and restore validation', async () => {
+    const f = await fixture();
+    await f.service.signUp({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
+    const pending = await f.service.beginKeySetup();
+    expect(pending.recoveryPhrase.trim().split(/\s+/u)).toHaveLength(24);
+    expect(await f.service.hasKey()).toBe(false);
+    const wrongPhrase = `${pending.recoveryPhrase} fake-sentinel`;
+    const mismatch = await f.service.confirmRecoveryPhrase(wrongPhrase).catch((error: unknown) => error);
+    expect(mismatch).toMatchObject({ code: 'invalid_input' });
+    expect((mismatch as Error).message).not.toContain(pending.recoveryPhrase);
+    await f.service.confirmRecoveryPhrase(pending.recoveryPhrase.toUpperCase().replaceAll(' ', '\n  '));
+    expect(await f.service.hasKey()).toBe(true);
+    expect(f.secrets.values.get('master-key')?.byteLength).toBe(32);
+
+    await f.service.signOut();
+    expect(await f.service.getSession()).toBe(null);
+    expect(await f.service.hasKey()).toBe(true);
+    const restored = await fixture();
+    await expect(restored.service.restoreKeyFromPhrase('fake invalid recovery phrase')).rejects.toMatchObject({ code: 'invalid_input' });
+    await restored.service.restoreKeyFromPhrase(pending.recoveryPhrase.toUpperCase().replaceAll(' ', '\n'));
+    expect(await restored.service.hasKey()).toBe(true);
+    expect(restored.secrets.values.get('master-key')?.byteLength).toBe(32);
+  });
+
+  it('enforces run preconditions and aggregates dry-run counts without uploading', async () => {
+    const f = await fixture();
+    await writeSource(f, 'keep.jpg', 'image contents');
+    await writeSource(f, 'skip.skip', 'excluded');
+    await writeSource(f, 'review-small.bak', 'x');
+    await writeSource(f, 'review-large.bak', 'larger review candidate');
+    await configureScanRoot(f, { exclude: ['**/*.skip'] });
+
+    await expect(f.service.plan()).rejects.toMatchObject({ code: 'not_signed_in' });
+    await authenticate(f, false);
+    await expect(f.service.plan()).rejects.toMatchObject({ code: 'no_key' });
+    const { recoveryPhrase } = await f.service.beginKeySetup();
+    await f.service.confirmRecoveryPhrase(recoveryPhrase);
+
+    const plan = await f.service.plan();
+    expect(plan.summary).toEqual({
+      scannedFiles: 4,
+      verdicts: { keep: 1, skip: 1, review: 2 },
+      uploadFiles: 3,
+      uploadBytes: expect.any(Number),
+      unchangedFiles: 0,
+      markMissingFiles: 0,
+      deleteExpiredFiles: 0,
+    });
+    expect(plan.summary.uploadBytes).toBeGreaterThan(3);
+    expect(plan.topSkipReasons).toEqual([{ reason: 'user-rule', count: 1 }]);
+    expect(plan.largestReview).toEqual([
+      { path: join(f.scanRoot, 'review-large.bak'), size: Buffer.byteLength('larger review candidate') },
+      { path: join(f.scanRoot, 'review-small.bak'), size: 1 },
+    ]);
+    expect(f.server.uploadRequests).toEqual([]);
+    expect(f.server.uploadedKeys).toEqual([]);
+  });
+
+  it('backs up and restores with matching SHA-256, then uploads zero data objects for an unchanged run', async () => {
+    const f = await fixture();
+    const source = await writeSource(f, 'nested/fixture.jpg', 'temporary round-trip fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+
+    const first = await f.service.backup();
+    expect(first.uploaded).toBe(1);
+    expect(first.failed).toEqual([]);
+    const dataUploadCount = f.server.uploadedKeys.filter((key) => !key.startsWith('manifest-')).length;
+    expect(dataUploadCount).toBe(1);
+    const restoreDir = join(f.root, 'restore');
+    expect(await f.service.restore({ destDir: restoreDir, pathPrefix: f.scanRoot })).toMatchObject({ restored: 1, errors: [] });
+    const restoredFiles = await listFiles(restoreDir);
+    expect(restoredFiles).toHaveLength(1);
+    const restoredBytes = await readFile(restoredFiles[0]!);
+    expect(createHash('sha256').update(restoredBytes).digest('hex')).toBe(createHash('sha256').update('temporary round-trip fixture').digest('hex'));
+
+    const second = await f.service.backup();
+    expect(second.uploaded).toBe(0);
+    expect(f.server.uploadedKeys.filter((key) => !key.startsWith('manifest-'))).toHaveLength(dataUploadCount);
+    expect((await f.service.getStatus()).lastBackup?.uploaded).toBe(0);
+    expect(await stat(join(f.dataDir, 'status.json'))).toBeTruthy();
+  });
+
+  it('restores the retained version as of its original upload time when seven-day retention is enabled', async () => {
+    const f = await fixture();
+    const source = await writeSource(f, 'history.jpg', 'version one');
+    await configureScanRoot(f, { retentionDays: 7 });
+    await authenticate(f);
+    await f.service.backup();
+    const key = await masterKey(f);
+    const bytes = f.server.objects.get('manifest.enc');
+    if (!bytes) throw new Error('fake manifest missing');
+    const firstManifest = await vaultCrypto.decryptJson<Manifest>(key, new Uint8Array(bytes));
+    const originalUploadedAt = firstManifest.entries[source]?.uploadedAt;
+    expect(originalUploadedAt).toBeDefined();
+
+    await writeFile(source, 'version two', 'utf8');
+    const future = new Date(Date.now() + 3000);
+    await utimes(source, future, future);
+    expect((await f.service.backup()).uploaded).toBe(1);
+    const restoreDir = join(f.root, 'restore-history');
+    const restored = await f.service.restore({ destDir: restoreDir, asOf: originalUploadedAt!, pathPrefix: f.scanRoot });
+    expect(restored.restored).toBe(1);
+    const restoredFiles = await listFiles(restoreDir);
+    expect(restoredFiles).toHaveLength(1);
+    expect(await readFile(restoredFiles[0]!, 'utf8')).toBe('version one');
+  });
+
+  it('maps API error codes, rejects concurrent work, and can run again after cancellation', async () => {
+    const f = await fixture();
+    await writeSource(f, 'active.jpg', 'active test file');
+    await configureScanRoot(f);
+    await authenticate(f);
+
+    for (const [code, expected] of [['subscription_inactive', 'subscription_inactive'], ['quota_exceeded', 'quota_exceeded'], ['unauthorized', 'not_signed_in']] as const) {
+      f.server.settings.meError = { status: code === 'unauthorized' ? 401 : 403, code, message: 'fake error detail' };
+      await expect(f.service.getAccount()).rejects.toMatchObject({ code: expected });
+    }
+    f.server.settings.meError = undefined;
+
+    f.server.settings.blockNextMe = true;
+    const controller = new AbortController();
+    const active = f.service.plan({ signal: controller.signal });
+    await f.server.blockStarted;
+    await expect(f.service.backup()).rejects.toMatchObject({ code: 'busy' });
+    controller.abort();
+    await expect(active).rejects.toMatchObject({ code: 'cancelled' });
+    expect((await f.service.getStatus()).running).toBe(null);
+    expect((await f.service.plan()).summary.uploadFiles).toBe(1);
+  });
+
+  it('deletes local secrets, sync state, and status only after account deletion succeeds', async () => {
+    const f = await fixture();
+    await writeSource(f, 'delete.jpg', 'deletion fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    await f.service.backup();
+    const stateDir = join(f.dataDir, 'state');
+    expect(f.secrets.values.has('session-token')).toBe(true);
+    expect(f.secrets.values.has('master-key')).toBe(true);
+    expect(await readdir(stateDir)).not.toHaveLength(0);
+    expect(await stat(join(f.dataDir, 'status.json'))).toBeTruthy();
+
+    f.server.settings.accountDeleteStatus = 500;
+    await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({ code: 'network' });
+    expect(f.secrets.values.has('session-token')).toBe(true);
+    expect(f.secrets.values.has('master-key')).toBe(true);
+    expect(await readdir(stateDir)).not.toHaveLength(0);
+    expect(await stat(join(f.dataDir, 'status.json'))).toBeTruthy();
+
+    f.server.settings.accountDeleteStatus = 204;
+    await f.service.deleteAccount(FAKE_PASSWORD);
+    expect(f.secrets.values.has('session-token')).toBe(false);
+    expect(f.secrets.values.has('master-key')).toBe(false);
+    await expect(stat(stateDir)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(join(f.dataDir, 'status.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await f.service.getStatus()).lastBackup).toBeUndefined();
+  });
+
+  it('keeps passwords, tokens, recovery phrases, and master keys out of errors, files, and console output', async () => {
+    const f = await fixture();
+    await writeSource(f, 'secret-check.jpg', 'secret scanning fixture');
+    await configureScanRoot(f);
+    const { recoveryPhrase } = await f.service.beginKeySetup();
+    await f.service.signUp({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
+    await f.service.confirmRecoveryPhrase(recoveryPhrase);
+    await f.service.backup();
+    const key = await masterKey(f);
+    const sentinels = [FAKE_PASSWORD, FAKE_TOKEN, recoveryPhrase, key.toString(), Buffer.from(key).toString('base64'), Buffer.from(key).toString('hex')];
+    const echoed = sentinels.join(' ');
+    f.server.settings.accountDeleteStatus = 401;
+    f.server.settings.accountDeleteMessage = echoed;
+
+    const logged: unknown[][] = [];
+    const originalLog = console.log;
+    const originalWarn = console.warn;
+    const originalError = console.error;
+    console.log = (...args: unknown[]) => { logged.push(args); };
+    console.warn = (...args: unknown[]) => { logged.push(args); };
+    console.error = (...args: unknown[]) => { logged.push(args); };
+    try {
+      const failure = await f.service.deleteAccount(FAKE_PASSWORD).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(VaultServiceError);
+      expect((failure as Error).message).not.toContain(echoed);
+      const config = await readFile(join(f.dataDir, 'config.json'), 'utf8');
+      const status = await readFile(join(f.dataDir, 'status.json'), 'utf8');
+      const output = JSON.stringify({ config, status, logged });
+      for (const sentinel of sentinels) expect(output).not.toContain(sentinel);
+      expect(f.server.authBodies.some((body) => JSON.stringify(body).includes(FAKE_PASSWORD))).toBe(true);
+    } finally {
+      console.log = originalLog;
+      console.warn = originalWarn;
+      console.error = originalError;
+    }
+  });
+});

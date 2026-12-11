@@ -487,7 +487,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     }
     const config = await getConfigInternal();
     const body: AuthRequest = { email, password };
-    const response = await request(config.apiUrl, path, 'POST', body, undefined, false);
+    const response = await request(config.apiUrl, path, 'POST', body);
     if (!response.ok) throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined), true);
     const result = await parseJsonResponse(response);
     if (!isRecord(result) || typeof result.token !== 'string' || result.token.length === 0 || result.token.length > 8192
