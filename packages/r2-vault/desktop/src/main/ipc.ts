@@ -202,7 +202,7 @@ export interface RegisteredIpc {
   isBusy(): boolean;
   cancelActive(): void;
   runManualBackup(): Promise<BackupResult>;
-  runScheduledBackup(): Promise<BackupResult>;
+  runScheduledBackup(onStart: () => Promise<void>): Promise<BackupResult>;
   setNextRunAtProvider(provider: () => Date | null): void;
 }
 
@@ -247,12 +247,17 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
     }
   }
 
-  async function runHeavy<T>(operation: HeavyOperation, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  async function runHeavy<T>(
+    operation: HeavyOperation,
+    work: (signal: AbortSignal) => Promise<T>,
+    onStart?: () => Promise<void>,
+  ): Promise<T> {
     if (active) throw new VaultServiceError('busy', 'Another operation is already running.');
     const controller = new AbortController();
     active = { operation, controller };
     await publishStatus();
     try {
+      await onStart?.();
       return await work(controller.signal);
     } finally {
       active = null;
@@ -264,7 +269,11 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
     emit({ type: 'progress', operation, progress: value });
   }
 
-  async function executeBackup(trigger: 'manual' | 'schedule', reportFailure: boolean): Promise<BackupResult> {
+  async function executeBackup(
+    trigger: 'manual' | 'schedule',
+    reportFailure: boolean,
+    onStart?: () => Promise<void>,
+  ): Promise<BackupResult> {
     let started = false;
     try {
       const result = await runHeavy('backup', async (signal) => {
@@ -272,7 +281,7 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
         const backup = await service.backup({ signal, onProgress: (event) => progress('backup', event) });
         emit({ type: 'backup-finished', result: backup, trigger });
         return backup;
-      });
+      }, onStart);
       return result;
     } catch (error) {
       if (reportFailure && started) {
@@ -415,7 +424,7 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
       active?.controller.abort();
     },
     runManualBackup: () => executeBackup('manual', true),
-    runScheduledBackup: () => executeBackup('schedule', false),
+    runScheduledBackup: (onStart) => executeBackup('schedule', false, onStart),
     setNextRunAtProvider(provider) {
       nextRunAtProvider = provider;
       void publishStatus();

@@ -6,6 +6,7 @@ directories:
 files:
   - dist/**
   - renderer/**
+  - '!renderer/dev-mock.js'
   - assets/**
   - package.json
 asar: true

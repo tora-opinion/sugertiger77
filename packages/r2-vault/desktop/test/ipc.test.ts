@@ -156,6 +156,19 @@ describe('registerIpc', () => {
     harness.registered.dispose();
   });
 
+  it('reserves the heavy-operation slot before persisting a scheduled start', async () => {
+    const harness = await makeHarness();
+    const onStart = vi.fn(async () => {
+      expect(harness.registered.isBusy()).toBe(true);
+    });
+
+    await harness.registered.runScheduledBackup(onStart);
+    expect(onStart).toHaveBeenCalledTimes(1);
+    expect(harness.service.backup).toHaveBeenCalledTimes(1);
+    expect(harness.registered.isBusy()).toBe(false);
+    harness.registered.dispose();
+  });
+
   it('restricts external URLs to https and passes --hidden to login-at-startup', async () => {
     const harness = await makeHarness();
     expect(await harness.invoke('openExternal', 'http://example.invalid')).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
