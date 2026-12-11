@@ -912,12 +912,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return { scannedRoots: [...scope.scannedRoots], unreadable: [...scope.unreadable] };
   }
 
-  function isWithinPath(filePath: string, rootPath: string): boolean {
+  function isWithinPath(filePath: string, rootPath: string, ignoreCase = false): boolean {
     const windowsPath = /^(?:[a-z]:[\\/]|\\\\)/i.test(filePath) || /^(?:[a-z]:[\\/]|\\\\)/i.test(rootPath);
     const pathApi = windowsPath ? path.win32 : path.posix;
     let normalizedPath = pathApi.normalize(filePath);
     let normalizedRoot = pathApi.normalize(rootPath);
-    if (windowsPath) {
+    if (ignoreCase) {
+      normalizedPath = normalizedPath.normalize('NFC').toLowerCase().normalize('NFC');
+      normalizedRoot = normalizedRoot.normalize('NFC').toLowerCase().normalize('NFC');
+    } else if (windowsPath) {
       normalizedPath = normalizedPath.toLowerCase();
       normalizedRoot = normalizedRoot.toLowerCase();
     }
@@ -930,7 +933,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   function isScopeProtected(filePath: string, scope: SyncScope | undefined): boolean {
     if (scope === undefined) return false;
     return !scope.scannedRoots.some((root) => isWithinPath(filePath, root))
-      || scope.unreadable.some((root) => isWithinPath(filePath, root));
+      || scope.unreadable.some((root) => isWithinPath(filePath, root, true));
   }
 
   async function retryManifestMerge(

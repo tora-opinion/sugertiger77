@@ -1,10 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import type { Manifest } from 'r2-vault-contracts';
+import { vaultCrypto } from 'r2-vault-core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SecretStore } from '../src/key-store.js';
 import { createVaultService } from '../src/service.js';
+import type { VaultConfig } from '../src/types.js';
 import { VaultServiceError } from '../src/types.js';
 
 const supportedPlatform = process.platform === 'win32' || process.platform === 'darwin';
@@ -230,6 +233,120 @@ describe('createVaultService', () => {
     expect(server.authCalls).toEqual(['/v1/auth/register', '/v1/auth/login', '/v1/auth/login']);
   });
 
+  it.skipIf(!supportedPlatform)('protects files below a skipped symlink but marks an ordinary disappearance missing', async () => {
+    const root = await tempDirectory();
+    const scanRoot = join(root, 'scan');
+    const linkedDir = join(scanRoot, 'linked');
+    const sourcePath = join(linkedDir, 'fixture.jpg');
+    const payload = Buffer.from('temporary symlink-scope fixture');
+    await mkdir(linkedDir, { recursive: true });
+    await writeFile(sourcePath, payload);
+    const sourceStat = await stat(sourcePath);
+
+    const token = randomBytes(32).toString('base64url');
+    const userId = randomBytes(12).toString('hex');
+    const email = 'symlink-test@example.invalid';
+    const password = `${randomBytes(24).toString('base64url')}A1!`;
+    const server = createFakeServer(token, userId, email);
+    let scanMode: 'initial' | 'symlink' | 'empty' = 'initial';
+
+    vi.resetModules();
+    vi.doMock('r2-vault-core', async (importOriginal) => {
+      const core = await importOriginal<typeof import('r2-vault-core')>();
+      return {
+        ...core,
+        scan: (roots: string[], options: Parameters<typeof core.scan>[1]) => {
+          void roots;
+          const withSkip = options as typeof options & {
+            onSkip?: (path: string, reason: 'symlink' | 'pruned') => void;
+          };
+          return (async function* () {
+            if (scanMode === 'initial') {
+              yield { path: sourcePath, size: sourceStat.size, mtimeMs: sourceStat.mtimeMs, isSymlink: false };
+            } else if (scanMode === 'symlink') {
+              withSkip.onSkip?.(linkedDir, 'symlink');
+            }
+          })();
+        },
+      };
+    });
+
+    try {
+      const { createVaultService: createServiceWithMockedScanner } = await import('../src/service.js');
+      const service = createServiceWithMockedScanner({
+        dataDir: join(root, 'data'),
+        secrets: memorySecrets(),
+        defaultApiUrl: 'https://api.test',
+        homeDir: root,
+        platform: process.platform as 'win32' | 'darwin',
+        fetch: server.fetch,
+      });
+      await service.updateConfig({ roots: [scanRoot], include: ['**/fixture.jpg'] });
+      await service.signUp({ email, password });
+      const setup = await service.beginKeySetup();
+      await service.confirmRecoveryPhrase(setup.recoveryPhrase);
+      const initialPlan = await service.plan();
+      expect(initialPlan.summary.scannedFiles).toBe(1);
+      expect(initialPlan.summary.verdicts.keep).toBe(1);
+      const backup = await service.backup();
+      expect(backup).toMatchObject({ uploaded: 1, failed: [] });
+      expect(server.manifestVersion).toBe(1);
+
+      scanMode = 'symlink';
+      const protectedPlan = await service.plan();
+      expect(protectedPlan.items.some((item) => item.path === sourcePath && item.action === 'mark-missing')).toBe(false);
+
+      scanMode = 'empty';
+      const missingPlan = await service.plan();
+      expect(missingPlan.items.find((item) => item.path === sourcePath)?.action).toBe('mark-missing');
+    } finally {
+      vi.doUnmock('r2-vault-core');
+      vi.resetModules();
+    }
+  });
+
+  it.skipIf(!supportedPlatform)('does not pass undefined retention as an engine override', async () => {
+    const root = await tempDirectory();
+    const scanRoot = join(root, 'scan');
+    const sourcePath = join(scanRoot, 'fixture.jpg');
+    await mkdir(scanRoot, { recursive: true });
+    await writeFile(sourcePath, 'temporary retention fixture');
+
+    const token = randomBytes(32).toString('base64url');
+    const userId = randomBytes(12).toString('hex');
+    const email = 'retention-test@example.invalid';
+    const password = `${randomBytes(24).toString('base64url')}A1!`;
+    const server = createFakeServer(token, userId, email);
+    const service = createVaultService({
+      dataDir: join(root, 'data'),
+      secrets: memorySecrets(),
+      defaultApiUrl: 'https://api.test',
+      homeDir: root,
+      platform: process.platform as 'win32' | 'darwin',
+      fetch: server.fetch,
+    });
+    await service.updateConfig({ roots: [scanRoot], include: ['**/fixture.jpg'], retentionDays: undefined } as Partial<VaultConfig>);
+    await service.signUp({ email, password });
+    const setup = await service.beginKeySetup();
+    await service.confirmRecoveryPhrase(setup.recoveryPhrase);
+    await service.backup();
+
+    const key = vaultCrypto.masterKeyFromPhrase(setup.recoveryPhrase);
+    const encryptedManifest = server.objects.get('manifest.enc');
+    expect(encryptedManifest).toBeDefined();
+    const manifest = await vaultCrypto.decryptJson<Manifest>(key, encryptedManifest!);
+    const savedEntry = manifest.entries[sourcePath];
+    expect(savedEntry).toBeDefined();
+    savedEntry!.missingSince = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+    manifest.retentionDays = 7;
+    server.objects.set('manifest.enc', Buffer.from(await vaultCrypto.encryptJson(key, manifest)));
+    await rm(sourcePath);
+
+    const plan = await service.plan();
+
+    expect(plan.items.find((item) => item.path === sourcePath)?.action).toBe('delete-expired');
+  });
+
   it.skipIf(!supportedPlatform)('validates config and recovers a corrupt config atomically', async () => {
     const root = await tempDirectory();
     const dataDir = join(root, 'data');
@@ -239,6 +356,14 @@ describe('createVaultService', () => {
     expect(initial.retentionDays).toBe(0);
     await expect(service.updateConfig({ schedule: { mode: 'daily', time: '25:61' } })).rejects.toMatchObject({ code: 'invalid_input' });
     await expect(service.updateConfig({ retentionDays: 30 as 0 | 7 })).rejects.toMatchObject({ code: 'invalid_input' });
+    await service.updateConfig({ retentionDays: undefined } as Partial<VaultConfig>);
+    expect(Object.hasOwn(JSON.parse(await readFile(join(dataDir, 'config.json'), 'utf8')), 'retentionDays')).toBe(false);
+    await service.updateConfig({ retentionDays: 0 });
+    expect(JSON.parse(await readFile(join(dataDir, 'config.json'), 'utf8')).retentionDays).toBe(0);
+    await service.updateConfig({ retentionDays: 7 });
+    await service.updateConfig({ retentionDays: undefined } as Partial<VaultConfig>);
+    expect((await service.getConfig()).retentionDays).toBe(7);
+    expect(JSON.parse(await readFile(join(dataDir, 'config.json'), 'utf8')).retentionDays).toBe(7);
     await service.updateConfig({ schedule: { mode: 'weekly', time: '09:30', weekday: 2 } });
     const configPath = join(dataDir, 'config.json');
     expect(JSON.parse(await readFile(configPath, 'utf8')).schedule.time).toBe('09:30');

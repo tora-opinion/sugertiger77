@@ -1382,6 +1382,55 @@ describe('createSyncEngine', () => {
     expect(storage.commits.at(-1)?.deleted).not.toContain('outside-old-version');
   });
 
+  it('matches unreadable paths without case or Unicode normalization differences and keeps segment boundaries', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const casePath = '/vault/Folder/gone.txt';
+    const unicodePath = '/vault/Caf\u00e9/gone.txt';
+    const boundaryPath = '/vault/data2/gone.txt';
+    const generatedAt = '2025-10-01T00:00:00.000Z';
+    const missingSince = '2025-11-01T00:00:00.000Z';
+    const makeEntry = (filePath: string, objectKey: string): ManifestEntry => ({
+      path: filePath,
+      objectKey,
+      size: 10,
+      mtimeMs: 1,
+      sha256: '0'.repeat(64),
+      uploadedAt: generatedAt,
+      missingSince,
+    });
+    const manifest: Manifest = {
+      version: 1,
+      generatedAt,
+      retentionDays: 0,
+      entries: {
+        [casePath]: makeEntry(casePath, 'case-current'),
+        [unicodePath]: makeEntry(unicodePath, 'unicode-current'),
+        [boundaryPath]: makeEntry(boundaryPath, 'boundary-current'),
+      },
+    };
+    await seedManifest(storage, crypto, manifest);
+    const sync = engine(storage, crypto, {
+      graceDays: 30,
+      retentionDays: 0,
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      stateStore: createMemoryStateStore({
+        version: 1,
+        knownPaths: [casePath, unicodePath, boundaryPath],
+        updatedAt: generatedAt,
+      }),
+    });
+
+    const items = await sync.plan([], {
+      scope: {
+        scannedRoots: ['/vault'],
+        unreadable: ['/VAULT/fOLDER', '/vault/cafe\u0301', '/vault/data'],
+      },
+    });
+
+    expect(items).toEqual([{ path: boundaryPath, action: 'delete-expired', size: 10 }]);
+  });
+
   it('keeps successful uploads in the manifest and resumes failed files on the next run', async () => {
     const dir = await makeTempDir();
     const one = path.join(dir, 'one.txt');
