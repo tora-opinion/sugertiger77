@@ -75,6 +75,8 @@ export interface RestoreRequest {
   pathPrefix?: string;
 }
 export interface RestoreResult {
+  /** 中断されたが一部は復元済みのとき true（何も復元できていない中断は VaultServiceError('cancelled') で reject する） */
+  cancelled?: boolean;
   restored: number;
   errors: Array<{ path: string; error: string }>;
   skipped: Array<{ path: string; reason: string }>;

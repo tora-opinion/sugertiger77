@@ -483,7 +483,7 @@
       const prefix = f.querySelector('#prefix').value.trim();
       const req = { destDir, ...(days > 0 ? { asOf: new Date(Date.now() - days * 86400000).toISOString() } : {}), ...(prefix ? { pathPrefix: prefix } : {}) };
       state.restoreResult = null;
-      runOp('restore', () => api.restore(req), (res) => { state.restoreResult = res; toast(`${fmtNum(res.restored)} 件を復元しました`); });
+      runOp('restore', () => api.restore(req), (res) => { state.restoreResult = res; toast(res.cancelled ? `中断しました（${fmtNum(res.restored)} 件は復元済み）` : `${fmtNum(res.restored)} 件を復元しました`); });
     } else if (f.id === 'deleteForm') {
       const pw = f.querySelector('#dpw').value;
       const mail = f.querySelector('#dmail').value.trim();
