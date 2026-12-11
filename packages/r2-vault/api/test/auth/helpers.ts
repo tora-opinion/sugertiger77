@@ -1,0 +1,810 @@
+import type { Env } from '../../src/env.js';
+
+export interface FakeUser {
+  id: string;
+  email: string;
+  password_hash: string;
+  password_salt: string;
+  created_at: string;
+  plan: 'basic' | 'plus' | 'pro' | null;
+  subscription_status: 'none' | 'trialing' | 'active' | 'past_due' | 'canceled';
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+  current_period_end: string | null;
+  bytes_used: number;
+  deletion_started_at: string | null;
+  storage_commit_id?: string;
+  tokens_valid_after: number | null;
+}
+
+export const TEST_PLAN_QUOTA_BYTES = {
+  basic: 100 * 1024 ** 3,
+  plus: 500 * 1024 ** 3,
+  pro: 2 * 1024 ** 4,
+} as const;
+
+interface FakeAttempt {
+  count: number;
+  window_started_at: number;
+}
+
+interface FakeObjectUsage {
+  user_id: string;
+  object_key: string;
+  size: number;
+  updated_at: string;
+}
+
+export interface FakeMultipartUploadRow {
+  upload_id: string;
+  user_id: string;
+  object_key: string;
+  size: number;
+  part_size: number;
+  part_count: number;
+  status: 'pending' | 'completed' | 'aborted';
+  created_at: string;
+}
+
+interface FakeMultipartPart {
+  etag: string;
+  size: number;
+}
+
+interface FakeR2Multipart {
+  key: string;
+  parts: Map<number, FakeMultipartPart>;
+  aborted: boolean;
+}
+
+interface FakeResult<T = Record<string, unknown>> {
+  success: true;
+  results: T[];
+  meta: { changes: number };
+}
+
+function copy<T>(value: T): T {
+  return structuredClone(value);
+}
+
+class FakeStatement {
+  private values: unknown[] = [];
+
+  constructor(private readonly db: FakeD1, private readonly sql: string) {}
+
+  bind(...values: unknown[]): this {
+    this.values = values;
+    return this;
+  }
+
+  async first<T = Record<string, unknown>>(): Promise<T | null> {
+    const result = this.db.execute(this.sql, this.values);
+    return (result.results[0] as T | undefined) ?? null;
+  }
+
+  async all<T = Record<string, unknown>>(): Promise<FakeResult<T>> {
+    return this.db.execute(this.sql, this.values) as FakeResult<T>;
+  }
+
+  async run<T = Record<string, unknown>>(): Promise<FakeResult<T>> {
+    return this.db.execute(this.sql, this.values) as FakeResult<T>;
+  }
+
+  get boundSql(): string {
+    return this.sql;
+  }
+
+  get boundValues(): unknown[] {
+    return this.values;
+  }
+}
+
+export class FakeD1 {
+  readonly users = new Map<string, FakeUser>();
+  readonly attempts = new Map<string, FakeAttempt>();
+  readonly cronLeases = new Map<string, { holder: string; expiresAt: number }>();
+  readonly checkoutLeases = new Map<string, { user_id: string; expires_at: number }>();
+  readonly objectUsage = new Map<string, FakeObjectUsage>();
+  readonly multipartUploads = new Map<string, FakeMultipartUploadRow>();
+  readonly llmUsage = new Map<string, { month_count: number; monthly_input_chars: number }>();
+  readonly llmCache = new Set<string>();
+  lifecycleSweepState = {
+    user_cursor: null as string | null,
+    active_user_id: null as string | null,
+    active_user_object_cursor: null as string | null,
+    deleted_prefix_cursor: null as string | null,
+    active_deleted_prefix: null as string | null,
+    active_deleted_object_cursor: null as string | null,
+  };
+  readonly executed: Array<{ sql: string; values: unknown[] }> = [];
+
+  prepare(sql: string): FakeStatement {
+    return new FakeStatement(this, sql);
+  }
+
+  async batch(statements: FakeStatement[]): Promise<FakeResult[]> {
+    const users = copy(this.users);
+    const attempts = copy(this.attempts);
+    const checkoutLeases = copy(this.checkoutLeases);
+    const objectUsage = copy(this.objectUsage);
+    const multipartUploads = copy(this.multipartUploads);
+    const llmUsage = copy(this.llmUsage);
+    try {
+      return statements.map((statement) => this.execute(statement.boundSql, statement.boundValues));
+    } catch (error) {
+      this.replaceMap(this.users, users);
+      this.replaceMap(this.attempts, attempts);
+      this.replaceMap(this.checkoutLeases, checkoutLeases);
+      this.replaceMap(this.objectUsage, objectUsage);
+      this.replaceMap(this.multipartUploads, multipartUploads);
+      this.replaceMap(this.llmUsage, llmUsage);
+      throw error;
+    }
+  }
+
+  addUser(overrides: Partial<FakeUser> = {}): FakeUser {
+    const user: FakeUser = {
+      id: crypto.randomUUID(),
+      email: 'user@example.test',
+      password_hash: '00'.repeat(32),
+      password_salt: '11'.repeat(16),
+      created_at: new Date().toISOString(),
+      plan: 'basic',
+      subscription_status: 'active',
+      stripe_customer_id: null,
+      stripe_subscription_id: null,
+      current_period_end: null,
+      bytes_used: 0,
+      deletion_started_at: null,
+      tokens_valid_after: null,
+      ...overrides,
+    };
+    this.users.set(user.id, user);
+    return user;
+  }
+
+  execute(sql: string, values: unknown[]): FakeResult {
+    this.executed.push({ sql, values: [...values] });
+    const normalized = sql.replace(/\s+/g, ' ').trim().toLowerCase();
+    const result = (rows: Record<string, unknown>[] = [], changes = 0): FakeResult => ({
+      success: true,
+      results: rows,
+      meta: { changes },
+    });
+
+    if (normalized.startsWith('with requested as materialized')) {
+      const requests = JSON.parse(String(values[0])) as Array<{ key: string; limit: number }>;
+      const now = Number(values[1]);
+      if (requests.some(({ key, limit }) => {
+        const prior = this.attempts.get(key);
+        return prior && prior.window_started_at > now - 900 && prior.count >= limit;
+      })) return result();
+      for (const { key } of requests) {
+        const prior = this.attempts.get(key);
+        this.attempts.set(key, prior && prior.window_started_at > now - 900
+          ? { ...prior, count: prior.count + 1 }
+          : { count: 1, window_started_at: now });
+      }
+      return result([], requests.length);
+    }
+
+    if (normalized.startsWith('select count, window_started_at from login_attempts')) {
+      const attempt = this.attempts.get(String(values[0]));
+      return result(attempt ? [{ count: attempt.count, window_started_at: attempt.window_started_at }] : []);
+    }
+    if (normalized.startsWith('select key from login_attempts')) {
+      return result([...this.attempts.keys()].map((key) => ({ key })));
+    }
+    if (normalized === 'select id, password_hash, password_salt, tokens_valid_after from users where email = ?') {
+      const user = [...this.users.values()].find((item) => item.email === values[0]);
+      return result(user ? [{
+        id: user.id,
+        password_hash: user.password_hash,
+        password_salt: user.password_salt,
+        tokens_valid_after: user.tokens_valid_after,
+      }] : []);
+    }
+    if (normalized.startsWith('select id, plan, subscription_status, stripe_customer_id, current_period_end from users')) {
+      const user = normalized.includes('where stripe_customer_id')
+        ? [...this.users.values()].find((item) => item.stripe_customer_id === values[0])
+        : this.users.get(String(values[0]));
+      return result(user ? [{
+        id: user.id,
+        plan: user.plan,
+        subscription_status: user.subscription_status,
+        stripe_customer_id: user.stripe_customer_id,
+        current_period_end: user.current_period_end,
+      }] : []);
+    }
+    if (normalized.startsWith('select id, email, plan, subscription_status, bytes_used from users')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{
+        id: user.id,
+        email: user.email,
+        plan: user.plan,
+        subscription_status: user.subscription_status,
+        bytes_used: user.bytes_used,
+      }] : []);
+    }
+    if (normalized.startsWith('select id, plan, subscription_status, bytes_used, deletion_started_at from users')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{
+        id: user.id,
+        plan: user.plan,
+        subscription_status: user.subscription_status,
+        bytes_used: user.bytes_used,
+        deletion_started_at: user.deletion_started_at,
+      }] : []);
+    }
+    if (normalized.startsWith('select id, plan, subscription_status, bytes_used from users')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{
+        id: user.id,
+        plan: user.plan,
+        subscription_status: user.subscription_status,
+        bytes_used: user.bytes_used,
+      }] : []);
+    }
+    if (normalized === 'select tokens_valid_after from users where id = ?') {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{ tokens_valid_after: user.tokens_valid_after }] : []);
+    }
+    if (normalized === 'select email, password_hash, password_salt, tokens_valid_after from users where id = ?') {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{
+        email: user.email,
+        password_hash: user.password_hash,
+        password_salt: user.password_salt,
+        tokens_valid_after: user.tokens_valid_after,
+      }] : []);
+    }
+    if (normalized === 'select deletion_started_at from users where id = ?') {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{ deletion_started_at: user.deletion_started_at }] : []);
+    }
+    if (normalized.startsWith('select email from users where id')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{ email: user.email }] : []);
+    }
+    if (normalized.startsWith('insert into checkout_in_progress')) {
+      const [leaseId, expiresAt, userId] = values;
+      const user = this.users.get(String(userId));
+      if (!user || user.deletion_started_at !== null) return result();
+      this.checkoutLeases.set(String(leaseId), { user_id: user.id, expires_at: Number(expiresAt) });
+      return result([], 1);
+    }
+    if (normalized.startsWith('select 1 as in_progress from checkout_in_progress')) {
+      const [userId, now] = values;
+      return result([...this.checkoutLeases.values()].some((lease) =>
+        lease.user_id === userId && lease.expires_at > Number(now)) ? [{ in_progress: 1 }] : []);
+    }
+    if (normalized.startsWith('delete from checkout_in_progress')) {
+      const [userId, condition] = values;
+      let changes = 0;
+      for (const [id, lease] of this.checkoutLeases) {
+        const matches = normalized.includes('expires_at <= ?') ? lease.expires_at <= Number(condition) : id === condition;
+        if (lease.user_id === userId && matches && this.checkoutLeases.delete(id)) changes++;
+      }
+      return result([], changes);
+    }
+    if (normalized.startsWith('select stripe_customer_id, stripe_subscription_id from users where id')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{
+        stripe_customer_id: user.stripe_customer_id,
+        stripe_subscription_id: user.stripe_subscription_id,
+      }] : []);
+    }
+    if (normalized.startsWith('select stripe_subscription_id from users where id')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{ stripe_subscription_id: user.stripe_subscription_id }] : []);
+    }
+    if (normalized.startsWith('select id from users where id')) {
+      const user = this.users.get(String(values[0]));
+      return result(user ? [{ id: user.id }] : []);
+    }
+    if (normalized.startsWith('select id from users where (? is null or id > ?)')) {
+      const cursor = values[0] === null ? null : String(values[0]);
+      const next = [...this.users.keys()].sort().find((id) => cursor === null || id > cursor);
+      return result(next ? [{ id: next }] : []);
+    }
+    if (normalized.startsWith('insert into cron_lease')) {
+      const [name, holder, expiresAt, now] = values;
+      const current = this.cronLeases.get(String(name));
+      if (current && current.expiresAt > Number(now)) return result();
+      this.cronLeases.set(String(name), { holder: String(holder), expiresAt: Number(expiresAt) });
+      return result([], 1);
+    }
+    if (normalized.startsWith('delete from cron_lease')) {
+      const [name, holder] = values.map(String);
+      if (this.cronLeases.get(name)?.holder !== holder) return result();
+      return result([], Number(this.cronLeases.delete(name)));
+    }
+    if (normalized.startsWith('select user_cursor, active_user_id, active_user_object_cursor')) {
+      return result([{ ...this.lifecycleSweepState }]);
+    }
+    if (normalized.startsWith('update lifecycle_sweep_state')) {
+      const [userCursor, activeUserId, activeObjectCursor, deletedPrefixCursor, activeDeletedPrefix, activeDeletedObjectCursor] = values;
+      const [name, holder, now] = values.slice(6);
+      const current = this.cronLeases.get(String(name));
+      if (!current || current.holder !== holder || current.expiresAt <= Number(now)) return result();
+      this.lifecycleSweepState = {
+        user_cursor: userCursor === null ? null : String(userCursor),
+        active_user_id: activeUserId === null ? null : String(activeUserId),
+        active_user_object_cursor: activeObjectCursor === null ? null : String(activeObjectCursor),
+        deleted_prefix_cursor: deletedPrefixCursor === null ? null : String(deletedPrefixCursor),
+        active_deleted_prefix: activeDeletedPrefix === null ? null : String(activeDeletedPrefix),
+        active_deleted_object_cursor: activeDeletedObjectCursor === null ? null : String(activeDeletedObjectCursor),
+      };
+      return result([], 1);
+    }
+    if (normalized.startsWith('select (select count(*) from multipart_uploads where user_id = ? and status =')) {
+      const userId = String(values[0]);
+      const countCutoff = String(values[1]);
+      const bytesUserId = String(values[2]);
+      const cutoff = String(values[3]);
+      const allPending = [...this.multipartUploads.values()].filter((upload) =>
+        upload.user_id === userId && upload.status === 'pending' && upload.created_at >= countCutoff,
+      );
+      const reserved = [...this.multipartUploads.values()].filter((upload) =>
+        upload.user_id === bytesUserId && upload.status === 'pending' && upload.created_at >= cutoff,
+      );
+      return result([{ pending_count: allPending.length, pending_bytes: reserved.reduce((sum, upload) => sum + upload.size, 0) }]);
+    }
+    if (normalized.startsWith('select upload_id, user_id, object_key, size, part_size, part_count, status, created_at from multipart_uploads where upload_id = ? and user_id = ? and object_key = ?')) {
+      const upload = this.multipartUploads.get(String(values[0]));
+      return result(upload && upload.user_id === values[1] && upload.object_key === values[2] && upload.status === 'pending'
+        ? [copy(upload) as unknown as Record<string, unknown>]
+        : []);
+    }
+    if (normalized.startsWith('select upload_id, user_id, object_key, size, part_size, part_count, status, created_at from multipart_uploads where upload_id = ?')) {
+      const upload = this.multipartUploads.get(String(values[0]));
+      return result(upload ? [copy(upload) as unknown as Record<string, unknown>] : []);
+    }
+    if (normalized.startsWith('select upload_id, object_key from multipart_uploads where user_id = ? and status =')) {
+      const userId = String(values[0]);
+      const uploads = [...this.multipartUploads.values()]
+        .filter((upload) => upload.user_id === userId && upload.status === 'pending')
+        .map(({ upload_id, object_key }) => ({ upload_id, object_key }));
+      return result(uploads);
+    }
+    if (normalized.startsWith("select upload_id, user_id, object_key from multipart_uploads where status = 'pending' and created_at <=")) {
+      const cutoff = String(values[0]);
+      const limit = Number(values[1]);
+      const uploads = [...this.multipartUploads.values()]
+        .filter((upload) => upload.status === 'pending' && upload.created_at <= cutoff)
+        .sort((left, right) => left.created_at.localeCompare(right.created_at))
+        .slice(0, limit)
+        .map(({ upload_id, user_id, object_key }) => ({ upload_id, user_id, object_key }));
+      return result(uploads);
+    }
+    if (normalized.startsWith('insert into multipart_uploads')) {
+      const [uploadId, userId, objectKey, size, partSize, partCount, createdAt, guardUserId, addedSize,
+        sumUserId, cutoff, quota, countUserId, countCutoff, maxPending] = values;
+      const user = this.users.get(String(guardUserId));
+      const active = [...this.multipartUploads.values()].filter((upload) =>
+        upload.user_id === String(sumUserId) && upload.status === 'pending' && upload.created_at >= String(cutoff),
+      );
+      const activeCount = [...this.multipartUploads.values()].filter((upload) =>
+        upload.user_id === String(countUserId) && upload.status === 'pending' && upload.created_at >= String(countCutoff),
+      ).length;
+      if (!user || user.deletion_started_at !== null || user.bytes_used + Number(addedSize) + active.reduce((sum, upload) => sum + upload.size, 0) > Number(quota) || activeCount >= Number(maxPending)) {
+        return result();
+      }
+      const id = String(uploadId);
+      if (this.multipartUploads.has(id)) throw new Error('UNIQUE constraint failed: multipart_uploads.upload_id');
+      this.multipartUploads.set(id, {
+        upload_id: id,
+        user_id: String(userId),
+        object_key: String(objectKey),
+        size: Number(size),
+        part_size: Number(partSize),
+        part_count: Number(partCount),
+        status: 'pending',
+        created_at: String(createdAt),
+      });
+      return result([], 1);
+    }
+    if (normalized.startsWith('update multipart_uploads set status =')) {
+      const status = normalized.includes("status = 'completed'") ? 'completed' : 'aborted';
+      const [uploadId, userId] = values;
+      const upload = this.multipartUploads.get(String(uploadId));
+      if (!upload || upload.user_id !== userId || upload.status !== 'pending') return result();
+      upload.status = status;
+      return result([], 1);
+    }
+    if (normalized.startsWith('delete from multipart_uploads where user_id =')) {
+      const userId = String(values[0]);
+      let changes = 0;
+      for (const [uploadId, upload] of this.multipartUploads) {
+        if (upload.user_id === userId) {
+          this.multipartUploads.delete(uploadId);
+          changes += 1;
+        }
+      }
+      return result([], changes);
+    }
+    if (normalized.startsWith("delete from multipart_uploads where upload_id = ? and status = 'pending' and created_at <= ?")) {
+      const [uploadId, cutoff] = values.map(String);
+      const upload = this.multipartUploads.get(uploadId!);
+      if (!upload || upload.status !== 'pending' || upload.created_at > cutoff!) return result();
+      this.multipartUploads.delete(uploadId!);
+      return result([], 1);
+    }
+    if (normalized.startsWith('insert into users')) {
+      const [id, email, passwordHash, passwordSalt, createdAt] = values.map(String);
+      if ([...this.users.values()].some((user) => user.email === email)) {
+        throw new Error('UNIQUE constraint failed: users.email');
+      }
+      this.users.set(id, {
+        id,
+        email,
+        password_hash: passwordHash,
+        password_salt: passwordSalt,
+        created_at: createdAt,
+        plan: null,
+        subscription_status: 'none',
+        stripe_customer_id: null,
+        stripe_subscription_id: null,
+        current_period_end: null,
+        bytes_used: 0,
+        deletion_started_at: null,
+        tokens_valid_after: null,
+      });
+      return result([], 1);
+    }
+    if (normalized.startsWith('insert into login_attempts')) {
+      const [keyValue, insertedAt, resetAt, windowCheckAt, resetStartedAt] = values;
+      const key = String(keyValue);
+      const now = Number(insertedAt);
+      const current = this.attempts.get(key);
+      if (!current) this.attempts.set(key, { count: 1, window_started_at: now });
+      else if (current.window_started_at <= Number(resetAt) - 900) {
+        this.attempts.set(key, { count: 1, window_started_at: Number(resetStartedAt) });
+      } else {
+        this.attempts.set(key, { count: current.count + 1, window_started_at: current.window_started_at });
+      }
+      void windowCheckAt;
+      return result([{ count: this.attempts.get(key)!.count }], 1);
+    }
+    if (normalized.startsWith('delete from login_attempts where window_started_at')) {
+      const cutoff = Number(values[0]);
+      let changes = 0;
+      for (const [key, attempt] of this.attempts) {
+        if (attempt.window_started_at <= cutoff) {
+          this.attempts.delete(key);
+          changes += 1;
+        }
+      }
+      return result([], changes);
+    }
+    if (normalized.startsWith('delete from llm_usage where user_id')) {
+      return result([], Number(this.llmUsage.delete(String(values[0]))));
+    }
+    if (normalized.startsWith('delete from llm_cache where cache_key like')) {
+      const prefix = String(values[0]).replace(/%$/, '');
+      let changes = 0;
+      for (const key of this.llmCache) {
+        if (key.startsWith(prefix)) {
+          this.llmCache.delete(key);
+          changes += 1;
+        }
+      }
+      return result([], changes);
+    }
+    if (normalized.startsWith('delete from login_attempts')) {
+      const changed = this.attempts.delete(String(values[0]));
+      return result([], Number(changed));
+    }
+    if (normalized.startsWith('update users set bytes_used')) {
+      const uploads = JSON.parse(String(values[0])) as Array<{ objectKey: string; size: number }>;
+      const deleted = JSON.parse(String(values[1])) as Array<Pick<FakeObjectUsage, 'object_key' | 'size' | 'updated_at'>>;
+      const [, , , commitId, userId, inactive, hasNew, plan, used] = values;
+      const user = this.users.get(String(userId));
+      const allowInactive = Number(inactive) === 1;
+      if (
+        !user || (Number(hasNew) === 1 && (user.plan !== plan || user.bytes_used !== used)) ||
+        (normalized.includes('deletion_started_at is null') && user.deletion_started_at !== null) ||
+        (normalized.includes("subscription_status in ('active', 'trialing')")
+          && user.subscription_status !== 'active' && user.subscription_status !== 'trialing' && !allowInactive)
+      ) return result();
+      let delta = 0;
+      for (const upload of uploads) {
+        const prior = this.objectUsage.get(`${user.id}\0${upload.objectKey}`);
+        if (!prior) delta += upload.size;
+      }
+      for (const generation of deleted) {
+        const prior = this.objectUsage.get(`${user.id}\0${generation.object_key}`);
+        if (prior?.size === generation.size && prior.updated_at === generation.updated_at) delta -= prior.size;
+      }
+      user.bytes_used = Math.max(0, user.bytes_used + delta);
+      user.storage_commit_id = String(commitId);
+      return result([{ bytes_used: user.bytes_used, plan: user.plan }], 1);
+    }
+    if (normalized.startsWith('insert into object_usage')) {
+      const [userId, updatedAt, uploadJson] = values;
+      const guardUser = this.users.get(String(values[3]));
+      if (!guardUser || guardUser.storage_commit_id !== values[4]) return result();
+      const uploads = JSON.parse(String(uploadJson)) as Array<{ objectKey: string; size: number }>;
+      let inserted = 0;
+      for (const upload of uploads) {
+        if (this.objectUsage.has(`${userId}\0${upload.objectKey}`)) continue;
+        inserted += 1;
+        this.objectUsage.set(`${userId}\0${upload.objectKey}`, {
+          user_id: String(userId),
+          object_key: upload.objectKey,
+          size: upload.size,
+          updated_at: String(updatedAt),
+        });
+      }
+      return result([], inserted);
+    }
+    if (normalized.startsWith('delete from object_usage')) {
+      const [userId, deletedJson] = values;
+      const guardUser = this.users.get(String(values[2]));
+      if (!guardUser || guardUser.storage_commit_id !== values[3]) return result();
+      const deleted = JSON.parse(String(deletedJson)) as Array<Pick<FakeObjectUsage, 'object_key' | 'size' | 'updated_at'>>;
+      const removed = deleted.flatMap((generation) => {
+        const key = `${userId}\0${generation.object_key}`;
+        const prior = this.objectUsage.get(key);
+        if (prior?.size !== generation.size || prior.updated_at !== generation.updated_at) return [];
+        this.objectUsage.delete(key);
+        return [generation.object_key];
+      });
+      return result(removed.map((object_key) => ({ object_key })), removed.length);
+    }
+    if (normalized.startsWith('delete from users where id')) {
+      const id = String(values[0]);
+      const changed = this.users.delete(id);
+      if (changed) {
+        for (const [leaseId, lease] of this.checkoutLeases) {
+          if (lease.user_id === id) this.checkoutLeases.delete(leaseId);
+        }
+        for (const [key, usage] of this.objectUsage) {
+          if (usage.user_id === id) this.objectUsage.delete(key);
+        }
+        for (const [uploadId, upload] of this.multipartUploads) {
+          if (upload.user_id === id) this.multipartUploads.delete(uploadId);
+        }
+      }
+      return result([], Number(changed));
+    }
+    if (normalized.startsWith('update users set tokens_valid_after = ?, deletion_started_at = coalesce')) {
+      const [cutoff, startedAt, userId, iat] = values;
+      const user = this.users.get(String(userId));
+      if (!user || (user.tokens_valid_after !== null && Number.isInteger(user.tokens_valid_after)
+        && user.tokens_valid_after > Number(iat))) return result();
+      user.tokens_valid_after = Number(cutoff);
+      user.deletion_started_at ??= String(startedAt);
+      return result([], 1);
+    }
+    if (normalized.startsWith('update users set deletion_started_at = null where id = ? and deletion_started_at = ?')) {
+      const [userId, startedAt] = values.map(String);
+      const user = this.users.get(userId!);
+      if (!user || user.deletion_started_at !== startedAt) return result();
+      user.deletion_started_at = null;
+      return result([], 1);
+    }
+    if (normalized.startsWith('update users set password_hash')) {
+      const [passwordHash, passwordSalt, userId] = values.map(String);
+      const user = this.users.get(userId);
+      if (!user) return result();
+      user.password_hash = passwordHash;
+      user.password_salt = passwordSalt;
+      return result([], 1);
+    }
+    if (normalized.startsWith('update users set ')) {
+      const match = normalized.match(/^update users set (.+) where id = \?$/);
+      if (!match) throw new Error(`unsupported fake SQL: ${normalized}`);
+      const assignments = match[1].split(', ');
+      const userId = String(values[assignments.length]);
+      const user = this.users.get(userId);
+      if (!user) return result();
+      const columnMap: Record<string, keyof FakeUser> = {
+        plan: 'plan',
+        subscription_status: 'subscription_status',
+        stripe_customer_id: 'stripe_customer_id',
+        stripe_subscription_id: 'stripe_subscription_id',
+        current_period_end: 'current_period_end',
+        tokens_valid_after: 'tokens_valid_after',
+      };
+      assignments.forEach((assignment, index) => {
+        const column = assignment.split(' = ')[0];
+        const field = columnMap[column];
+        if (field) (user[field] as unknown) = values[index];
+      });
+      return result([], 1);
+    }
+    throw new Error(`unsupported fake SQL: ${normalized}`);
+  }
+
+  seedAttempt(key: string, count: number, startedAt: number): void {
+    this.attempts.set(key, { count, window_started_at: startedAt });
+  }
+
+  private replaceMap<K, V>(target: Map<K, V>, source: Map<K, V>): void {
+    target.clear();
+    for (const [key, value] of source) target.set(key, value);
+  }
+}
+
+export class FakeBucket {
+  readonly objects = new Map<string, { size: number; uploaded?: Date }>();
+  readonly heads: string[] = [];
+  readonly deletes: string[] = [];
+  readonly listPrefixes: string[] = [];
+  readonly multipartUploads = new Map<string, FakeR2Multipart>();
+  readonly abortedUploadIds: string[] = [];
+  readonly completedUploadIds: string[] = [];
+  readonly abortFailures = new Set<string>();
+  readonly missingMultipartUploadIds = new Set<string>();
+  readonly completeSizeOverrides = new Map<string, number>();
+  private nextUploadId = 1;
+
+  async createMultipartUpload(key: string): Promise<{ uploadId: string }> {
+    const uploadId = `fake-upload-${this.nextUploadId++}`;
+    this.multipartUploads.set(uploadId, { key, parts: new Map(), aborted: false });
+    return { uploadId };
+  }
+
+  resumeMultipartUpload(key: string, uploadId: string) {
+    const multipart = this.multipartUploads.get(uploadId);
+    const requireMultipart = () => {
+      if (!multipart || multipart.key !== key || multipart.aborted) throw new Error('multipart upload not found');
+      return multipart;
+    };
+    return {
+      uploadPart: async (partNumber: number, body: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob) => {
+        const upload = requireMultipart();
+        const size = await this.bodyLength(body);
+        const etag = `fake-etag-${uploadId}-${partNumber}-${size}`;
+        upload.parts.set(partNumber, { etag, size });
+        return { partNumber, etag };
+      },
+      complete: async (parts: Array<{ partNumber: number; etag: string }>) => {
+        const upload = requireMultipart();
+        let size = 0;
+        for (const part of parts) {
+          const stored = upload.parts.get(part.partNumber);
+          if (!stored || stored.etag !== part.etag) throw new Error('invalid multipart parts');
+          size += stored.size;
+        }
+        const actualSize = this.completeSizeOverrides.get(uploadId) ?? size;
+        this.objects.set(key, { size: actualSize, uploaded: new Date() });
+        this.completedUploadIds.push(uploadId);
+        this.multipartUploads.delete(uploadId);
+        return { size: actualSize };
+      },
+      abort: async () => {
+        if (this.abortFailures.has(uploadId)) throw new Error('simulated R2 abort failure');
+        if (this.missingMultipartUploadIds.has(uploadId)) throw new Error('NoSuchUpload: multipart upload does not exist (10024)');
+        if (!multipart || multipart.key !== key) return;
+        multipart.aborted = true;
+        this.abortedUploadIds.push(uploadId);
+      },
+    };
+  }
+
+  private async bodyLength(body: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob): Promise<number> {
+    if (typeof body === 'string') return new TextEncoder().encode(body).byteLength;
+    if (body instanceof ArrayBuffer) return body.byteLength;
+    if (ArrayBuffer.isView(body)) return body.byteLength;
+    if (body instanceof Blob) return body.size;
+    let size = 0;
+    const reader = body.getReader();
+    try {
+      while (true) {
+        const item = await reader.read();
+        if (item.done) break;
+        size += item.value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return size;
+  }
+
+  async head(key: string) {
+    this.heads.push(key);
+    const object = this.objects.get(key);
+    if (!object) return null;
+    const uploaded = object.uploaded ?? new Date(0);
+    return { key, size: object.size, uploaded, etag: String(object.size), version: String(uploaded.getTime()) };
+  }
+
+  async delete(keys: string | string[]): Promise<void> {
+    for (const key of typeof keys === 'string' ? [keys] : keys) {
+      this.deletes.push(key);
+      this.objects.delete(key);
+    }
+  }
+
+  async list(options: { prefix?: string; limit?: number; cursor?: string; delimiter?: string; startAfter?: string } = {}): Promise<{
+    objects: Array<{ key: string; uploaded: Date; etag: string; version: string }>;
+    delimitedPrefixes: string[];
+    truncated: boolean;
+    cursor?: string;
+  }> {
+    const prefix = options.prefix ?? '';
+    this.listPrefixes.push(prefix);
+    const limit = options.limit ?? 1000;
+    const after = options.cursor ?? options.startAfter;
+    if (options.delimiter) {
+      const allKeys = [...this.objects.keys()].filter((key) => key.startsWith(prefix)).sort();
+      const prefixes = [...new Set(allKeys.flatMap((key) => {
+        const remainder = key.slice(prefix.length);
+        const delimiterIndex = remainder.indexOf(options.delimiter!);
+        return delimiterIndex < 0 ? [] : [`${prefix}${remainder.slice(0, delimiterIndex + 1)}`];
+      }))].filter((item) => !after || item > after).sort();
+      const delimitedPrefixes = prefixes.slice(0, limit);
+      return {
+        objects: [],
+        delimitedPrefixes,
+        truncated: prefixes.length > limit,
+        ...(prefixes.length > limit && delimitedPrefixes.length > 0 ? { cursor: delimitedPrefixes[delimitedPrefixes.length - 1] } : {}),
+      };
+    }
+    const keys = [...this.objects.keys()]
+      .filter((key) => key.startsWith(prefix) && (!after || key > after))
+      .sort();
+    const pageKeys = keys.slice(0, limit);
+    const objects = pageKeys.map((key) => {
+      const object = this.objects.get(key)!;
+      const uploaded = object.uploaded ?? new Date(0);
+      return { key, uploaded, etag: String(object.size), version: String(uploaded.getTime()) };
+    });
+    const truncated = keys.length > limit;
+    return {
+      objects,
+      delimitedPrefixes: [],
+      truncated,
+      ...(truncated && objects.length ? { cursor: objects[objects.length - 1].key } : {}),
+    };
+  }
+}
+
+export function makeEnv(): { env: Env; db: FakeD1; bucket: FakeBucket } {
+  const db = new FakeD1();
+  const bucket = new FakeBucket();
+  const env = {
+    DB: db,
+    BUCKET: bucket,
+    JWT_SECRET: 'test-only-secret-that-is-not-a-real-credential',
+    R2_ACCESS_KEY_ID: 'test-access-key',
+    R2_SECRET_ACCESS_KEY: 'test-secret-key-not-real',
+    STRIPE_SECRET_KEY: 'test-stripe-key',
+    STRIPE_WEBHOOK_SECRET: 'test-webhook-key',
+    OPENAI_API_KEY: 'test-llm-key',
+    R2_ACCOUNT_ID: 'abc123def456',
+    R2_BUCKET_NAME: 'test-vault',
+    APP_URL: 'https://app.example.test',
+    LLM_MODEL: 'test-model',
+    LLM_MONTHLY_CALL_LIMIT: '100',
+    STRIPE_PRICE_BASIC: 'price-basic',
+    STRIPE_PRICE_PLUS: 'price-plus',
+    STRIPE_PRICE_PRO: 'price-pro',
+  };
+  return { env: env as unknown as Env, db, bucket };
+}
+
+export function executionContext(): ExecutionContext {
+  return { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+}
+
+export async function registerUser(env: Env, email: string, password = 'correct horse battery'): Promise<{ userId: string; token: string }> {
+  const { handleAuth } = await import('../../src/auth/index.js');
+  const response = await handleAuth(
+    new Request('https://api.example.test/v1/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    }),
+    env,
+    executionContext(),
+  );
+  if (!response || !response.ok) throw new Error(`test registration failed: ${response?.status}`);
+  return response.json() as Promise<{ userId: string; token: string }>;
+}
+
+export function bearer(token: string): HeadersInit {
+  return { Authorization: `Bearer ${token}` };
+}

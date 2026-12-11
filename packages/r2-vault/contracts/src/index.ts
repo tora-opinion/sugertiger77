@@ -1,0 +1,409 @@
+/**
+ * r2-vault 共通コントラクト（型のみ・ランタイム依存ゼロ）
+ *
+ * 5つの並列タスク（A〜E）はこのファイルだけを共通の約束事として参照する。
+ * このファイルの変更は司令塔（Claude Code）のみが行う。必要な変更があれば
+ * 勝手に書き換えず、報告に「契約変更の提案」として書くこと。
+ */
+
+// ───────────────────────── A: スキャン & 選別 ─────────────────────────
+
+export type Platform = 'win32' | 'darwin';
+
+/** スキャナが返す1ファイル。path は絶対パス（OSネイティブ区切り） */
+export interface FileEntry {
+  path: string;
+  size: number;
+  mtimeMs: number;
+  isSymlink: boolean;
+}
+
+export type Verdict = 'keep' | 'skip' | 'review';
+
+export type ReasonCode =
+  | 'personal-file' //   写真・動画・書類・自作コード・設定など → keep
+  | 'secret' //          .env・秘密鍵・認証情報 → keep（sensitive=true）
+  | 'rule-db' //         自前ルールDB（セーブ場所=keep / インストール先=skip）
+  | 'heuristic' //       Steam/Epic配下・node_modules 等 → skip
+  | 'llm' //             LLM判定
+  | 'low-confidence' //  確信度不足 → review（=保存扱い）
+  | 'user-rule'; //      ユーザー指定の除外/包含
+
+export interface Classification {
+  path: string;
+  verdict: Verdict;
+  reason: ReasonCode;
+  /** 人間が読める理由（UIのレビュー画面にそのまま出す） */
+  detail: string;
+  /** 0..1 */
+  confidence: number;
+  /** 機密ファイル。keep のときも必ず暗号化対象（全ファイル暗号化だが、UIで強調表示する） */
+  sensitive: boolean;
+}
+
+/** LLMに送ってよいのは「メタ情報のみ」。ファイルの中身は絶対に送らない */
+export interface LlmClassifyItem {
+  /** 拡張子（小文字、先頭ドット付き。無ければ空文字） */
+  ext: string;
+  size: number;
+  /**
+   * フォルダーパスのみ。**ファイル名(basename)は絶対に送らない**。
+   * ホームディレクトリ配下は `~` に置換し、ホーム外でもユーザー名の区間（Users/<name>, home/<name> 等）は `~` に置換して送る。
+   * （実装は C 側 ApiClient で担保。サーバーも絶対パスのユーザー名らしき区間・長すぎる値を拒否する）
+   */
+  parentDir: string;
+}
+export interface LlmClassifyRequest {
+  items: LlmClassifyItem[]; // 1リクエスト最大 100 件
+}
+export interface LlmClassifyResult {
+  /** リクエスト `items` の添字（0始まり）。パスでは対応づけない */
+  index: number;
+  verdict: 'keep' | 'skip';
+  confidence: number; // 0..1
+}
+export interface LlmClassifyResponse {
+  results: LlmClassifyResult[];
+}
+/** A が受け取り、C(ApiClient) が実装する。A は HTTP を一切知らない */
+export interface LlmClient {
+  classify(req: LlmClassifyRequest): Promise<LlmClassifyResponse>;
+}
+
+export interface UserRules {
+  /** glob。一致したら必ず除外 / 必ず保存（includeが優先） */
+  exclude: string[];
+  include: string[];
+}
+
+// ───────────────────────── B: 暗号化 ─────────────────────────
+
+/** マスター鍵は32バイト。リカバリーフレーズ(BIP39英語24語)から決定論的に導出される */
+export type MasterKey = Uint8Array;
+
+/**
+ * B が実装する（core/src/crypto/index.ts から export）
+ * - ファイル本体: チャンク分割 AES-256-GCM（チャンクごとに認証タグ、ノンスはカウンタ由来）。
+ *   ファイルごとにランダムなDEKを生成し、マスター鍵由来の鍵でラップしてヘッダに格納。
+ * - 改ざん/鍵違いは必ず例外（部分的に平文を返さない。先頭チャンク検証前に出力しない）
+ */
+export interface CryptoApi {
+  generateRecoveryPhrase(): string;
+  isValidRecoveryPhrase(phrase: string): boolean;
+  masterKeyFromPhrase(phrase: string): MasterKey;
+  /** 平文ストリーム → 暗号文ストリーム（Node Readable 互換のAsyncIterable<Uint8Array>） */
+  encryptStream(key: MasterKey, plaintext: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array>;
+  decryptStream(key: MasterKey, ciphertext: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array>;
+  /** マニフェスト等の小さなJSON用 */
+  encryptJson(key: MasterKey, value: unknown): Promise<Uint8Array>;
+  decryptJson<T>(key: MasterKey, data: Uint8Array): Promise<T>;
+  /**
+   * パスから決定論的なR2オブジェクトキーを作る（HMAC-SHA256 → base64url、43文字）。
+   * 同じパスなら常に同じキー（差分同期のため）。パス自体はR2に現れない。
+   */
+  objectKeyForPath(key: MasterKey, path: string): string;
+  /**
+   * encryptStream が出力する暗号文の総バイト数を、平文サイズだけから厳密に計算する（I/Oなし）。
+   * 単発PUTの Content-Length、マルチパートのパート数・パートサイズ決定に使う。
+   * 実際の encryptStream 出力長と必ず一致すること（テストで保証）。
+   */
+  ciphertextSize(plaintextSize: number): number;
+}
+
+// ───────────────────────── C: 同期 ─────────────────────────
+
+export interface ManifestEntry {
+  path: string;
+  objectKey: string;
+  size: number;
+  mtimeMs: number;
+  /** 平文のsha256(hex)。差分検出用（マニフェスト自体が暗号化されるので平文ハッシュを持ってよい） */
+  sha256: string;
+  uploadedAt: string; // ISO8601
+  /** ローカルから消えたファイルの猶予期間マーカー。猶予(N日)を過ぎたらR2から削除 */
+  missingSince?: string; // ISO8601
+  /**
+   * 過去版（世代保持が有効なときだけ）。新しい順。各版は**不変**のobjectKey（版ごとにランダム生成）で保存され、
+   * 上書きされない。`supersededAt` から `retentionDays` 日を過ぎた版は、マニフェスト確定後にR2から削除する。
+   */
+  versions?: ManifestVersion[];
+}
+
+/** 保持できる世代期間（日）。0 = 最新版のみ（同期型・既定）。7 = 変更/削除したファイルの旧版を7日間保持（オプション） */
+export const RETENTION_DAYS_OPTIONS = [0, 7] as const;
+export type RetentionDays = (typeof RETENTION_DAYS_OPTIONS)[number];
+
+export interface ManifestVersion {
+  objectKey: string;
+  size: number;
+  mtimeMs: number;
+  /** 平文のsha256(hex)。復元時の照合用 */
+  sha256: string;
+  uploadedAt: string; //   ISO8601
+  /** この版が最新でなくなった（更新された/削除が確定した）時刻。保持期限の起点 */
+  supersededAt: string; // ISO8601
+}
+
+export interface Manifest {
+  version: 1;
+  generatedAt: string; // ISO8601
+  /** 世代保持の設定。端末間で共有するためマニフェストに持つ。省略 = 0（最新版のみ） */
+  retentionDays?: RetentionDays;
+  entries: Record<string, ManifestEntry>; // key = path
+  /**
+   * マニフェストから外れたが、R2側の削除（commit の `deleted`）がまだ確認できていない objectKey。
+   * **世代の確定（マニフェストのCAS）と同じ書き込みで記録する**ので、クライアントがCAS直後に落ちても、
+   * 次回の同期（どの端末でも）がここから削除を再送できる。`entries`/`versions` から参照されているキーは送らない。
+   * 削除の commit が成功したら、次のマニフェスト更新でこのリストから外す。サーバー側の削除は冪等。
+   */
+  pendingDeleted?: string[];
+}
+
+/** マニフェストはこのオブジェクトキーに暗号化(encryptJson)して保存する */
+export const MANIFEST_OBJECT_KEY = 'manifest.enc';
+
+/**
+ * マニフェストの入れ替え（ステージング→CAS採用）に限り、プランの容量を超えていても許す追加枠。
+ * 容量が満杯のときに「期限切れの旧版を外したマニフェスト」すら保存できず、永久に空きが作れなくなるのを防ぐ。
+ * 採用後の使用量は「新実体 − 旧実体」で更新する。枠を超えるマニフェストは通常どおり容量判定する。
+ */
+export const MANIFEST_QUOTA_ALLOWANCE_BYTES = 64 * 1024 * 1024;
+
+export interface SyncPlanItem {
+  path: string;
+  action: 'upload' | 'unchanged' | 'mark-missing' | 'delete-expired';
+  size: number;
+}
+
+// ───────────────────────── API（D / E がサーバー側、C がクライアント側） ─────────────────────────
+
+export const API_PREFIX = '/v1';
+
+export type PlanId = 'basic' | 'plus' | 'pro';
+/** 価格・容量は仮置き（事業側で未決）。変更しやすいよう定数化 */
+export const PLAN_QUOTA_BYTES: Record<PlanId, number> = {
+  basic: 100 * 1024 ** 3,
+  plus: 500 * 1024 ** 3,
+  pro: 2 * 1024 ** 4,
+};
+
+export type SubscriptionStatus =
+  | 'none'
+  | 'trialing'
+  | 'active'
+  | 'past_due'
+  | 'canceled';
+
+/** active / trialing のときだけアップロードとLLMが使える。それ以外は既存データの読み出し・削除のみ */
+export function isSubscriptionUsable(s: SubscriptionStatus): boolean {
+  return s === 'active' || s === 'trialing';
+}
+
+export type ApiErrorCode =
+  | 'unauthorized'
+  | 'invalid_request'
+  | 'subscription_inactive'
+  | 'quota_exceeded'
+  | 'rate_limited'
+  | 'llm_budget_exceeded'
+  | 'not_found'
+  | 'internal';
+
+export interface ApiError {
+  error: { code: ApiErrorCode; message: string };
+}
+
+// --- auth（D） ---
+export interface AuthRequest {
+  email: string;
+  password: string;
+}
+export interface AuthResponse {
+  token: string; // Bearer
+  userId: string;
+}
+
+// GET /v1/me（D）
+export interface MeResponse {
+  userId: string;
+  email: string;
+  plan: PlanId | null;
+  subscriptionStatus: SubscriptionStatus;
+  usage: { bytesUsed: number; quotaBytes: number };
+}
+
+// --- storage（D） ---
+/** objectKey は ^[A-Za-z0-9_-]{1,128}(\.enc)?$ のみ許可。サーバー側のR2キーは `u/{userId}/{objectKey}` */
+export interface UploadUrlsRequest {
+  objects: Array<{ objectKey: string; size: number }>;
+}
+export interface UploadUrlsResponse {
+  urls: Array<{ objectKey: string; url: string; expiresAt: string }>;
+}
+export interface DownloadUrlsRequest {
+  objectKeys: string[];
+}
+export interface DownloadUrlsResponse {
+  /**
+   * `objectKeys` に MANIFEST_OBJECT_KEY を含めると、サーバーは「現在のマニフェスト実体」のURLをその名前で返す
+   * （実体は版ごとの別オブジェクト。クライアントは名前の違いを意識しない）。マニフェスト未作成なら urls に含めない。
+   */
+  urls: Array<{ objectKey: string; url: string; expiresAt: string }>;
+  /** 現在のマニフェスト版数。未作成は 0。マニフェストを更新するときは「読んだ時点のこの値」を commit の baseVersion に使う */
+  manifestVersion: number;
+}
+/** アップロード完了/削除の確定。サーバーはR2にHEADして実サイズで使用量を更新する（クライアント申告を信用しない） */
+export interface CommitRequest {
+  /** データオブジェクトの objectKey。**マニフェストはここに入れず `manifest` で渡す**（500件上限は各配列ごと） */
+  uploaded: string[];
+  /** 削除する objectKey。**冪等**（存在しない/未確定/既に削除済みでも成功扱い）。現行マニフェストの実体は指定できない */
+  deleted: string[];
+  /**
+   * マニフェスト更新（任意）。クライアントは `manifest-<ランダム16〜64文字>.enc`（objectKey規則に合う名前）で
+   * 先に暗号化マニフェストをアップロードしておき、ここで採用を申請する。
+   * サーバーは baseVersion が現在の版数と一致したときだけ原子的に採用し、版数を+1する（古い実体は削除）。
+   * 不一致なら採用せず、アップロード済みのステージング実体を削除して `manifest.status:'conflict'` を返す。
+   * データオブジェクトの commit は、マニフェストの成否と無関係に常に処理される。
+   */
+  manifest?: { stagingKey: string; baseVersion: number };
+}
+export interface CommitResponse {
+  usage: { bytesUsed: number; quotaBytes: number };
+  /** 容量超過で拒否されて削除されたキー（F1。無ければ空配列または省略） */
+  rejectedObjectKeys?: string[];
+  /**
+   * `uploaded` のうち、**R2に実体が無い（予約が期限切れで回収された等）ため確定できなかったキー**。
+   * クライアントはこのキーをマニフェストに載せず、次回の同期で再アップロードする。無ければ空配列または省略。
+   */
+  missingObjectKeys?: string[];
+  /** `request.manifest` を送ったときだけ入る */
+  manifest?: { status: 'applied' | 'conflict'; version: number };
+}
+/** DELETE /v1/account : 全データ削除 + アカウント削除（退会）。トークン漏洩での破壊を防ぐため、パスワードでの再認証が必須（不一致は 401 `unauthorized`） */
+export interface DeleteAccountRequest {
+  password: string;
+}
+
+// --- storage / multipart（大容量ファイル。D がサーバー側、C がクライアント側） ---
+//
+// 流れ: create → part-urls(必要分ずつ) → 各URLへPUT(ETag控え) → complete → 既存の commit
+// - 暗号文サイズが MULTIPART_THRESHOLD_BYTES 以下なら従来の単発PUT、超えたらマルチパート。
+// - size はすべて「暗号文のバイト数」（CryptoApi.ciphertextSize で計算）。
+// - サーバーは R2 バインディング(createMultipartUpload / resumeMultipartUpload)で
+//   create/complete/abort を行う。署名URLでの UploadPart は R2 公式ドキュメントに明記が無いため
+//   当面は使わず、パートは Worker 経由(プロキシ)で R2 に書く。URLの実体はサーバーが決めるので、
+//   将来R2直の署名URLに切り替えてもクライアントは変更不要。
+// - パートURLは自己完結（短寿命トークン入り）。クライアントは URL に PUT するだけ。
+//   Content-Length 必須。パート本体は partSize ちょうど（最後のパートのみ端数）。
+//   サーバーはパートの実バイト数が期待値と一致しなければ 400 `invalid_request` で拒否する（容量超過対策）。
+//   レスポンスヘッダ `ETag` をクライアントが記録して complete に渡す。
+// - 同じ partNumber への再PUTは上書き（リトライ可）。
+// - 未完了のアップロードは R2 側で7日後に自動破棄される（既定）。クライアントは失敗時に abort を呼ぶ。
+
+const MIB = 1024 * 1024;
+/** 暗号文がこれ以下なら単発PUT。超えたらマルチパート */
+export const MULTIPART_THRESHOLD_BYTES = 64 * MIB;
+/** 単発PUTの絶対上限（R2: 5GiB − 5MiB） */
+export const SINGLE_PUT_MAX_BYTES = 5 * 1024 ** 3 - 5 * MIB;
+/** R2の制約: パートは最後以外すべて同サイズ・5MiB〜5GiB・最大10,000パート */
+export const MULTIPART_MIN_PART_BYTES = 5 * MIB;
+export const MULTIPART_MAX_PARTS = 10_000;
+export const MULTIPART_DEFAULT_PART_BYTES = 64 * MIB;
+/** パートは Worker 経由で送るため、Workerのリクエスト本文上限(100MB)未満に抑える */
+export const MULTIPART_MAX_PART_BYTES = 90 * MIB;
+/** マルチパートで扱える暗号文の最大サイズ（約879GiB。署名URL直送に切り替えれば約4.99TiBまで拡張可能） */
+export const MULTIPART_MAX_OBJECT_BYTES = MULTIPART_MAX_PARTS * MULTIPART_MAX_PART_BYTES;
+
+/**
+ * 暗号文サイズからパートサイズを決める。サーバーとクライアントが同じ関数を使う（決定論的）。
+ * 通常は既定の64MiB。パート数が10,000を超える場合だけMiB単位で切り上げて大きくする。
+ * MULTIPART_MAX_OBJECT_BYTES を超える場合は例外。
+ */
+export function multipartPartSize(ciphertextBytes: number): number {
+  if (!Number.isSafeInteger(ciphertextBytes) || ciphertextBytes < 1) {
+    throw new RangeError('invalid size');
+  }
+  if (ciphertextBytes > MULTIPART_MAX_OBJECT_BYTES) {
+    throw new RangeError('object too large for multipart');
+  }
+  if (Math.ceil(ciphertextBytes / MULTIPART_DEFAULT_PART_BYTES) <= MULTIPART_MAX_PARTS) {
+    return MULTIPART_DEFAULT_PART_BYTES;
+  }
+  return Math.ceil(ciphertextBytes / MULTIPART_MAX_PARTS / MIB) * MIB;
+}
+export function multipartPartCount(ciphertextBytes: number): number {
+  return Math.ceil(ciphertextBytes / multipartPartSize(ciphertextBytes));
+}
+
+// POST /v1/storage/multipart/create
+export interface MultipartCreateRequest {
+  objectKey: string;
+  size: number; // 暗号文バイト数
+}
+export interface MultipartCreateResponse {
+  uploadId: string;
+  partSize: number; //  multipartPartSize(size) と一致
+  partCount: number; // multipartPartCount(size) と一致
+}
+
+// POST /v1/storage/multipart/part-urls（1リクエスト最大500パート。partNumber は 1 始まり）
+export interface MultipartPartUrlsRequest {
+  objectKey: string;
+  uploadId: string;
+  partNumbers: number[];
+}
+export interface MultipartPartUrlsResponse {
+  urls: Array<{ partNumber: number; url: string; expiresAt: string }>;
+}
+
+// POST /v1/storage/multipart/complete（parts は partNumber 昇順・全パート分）
+export interface MultipartCompleteRequest {
+  objectKey: string;
+  uploadId: string;
+  parts: Array<{ partNumber: number; etag: string }>;
+}
+export interface MultipartCompleteResponse {
+  size: number; // R2上の実サイズ（暗号文バイト数）。使用量の確定は従来どおり commit で行う
+}
+
+// POST /v1/storage/multipart/abort
+export interface MultipartAbortRequest {
+  objectKey: string;
+  uploadId: string;
+}
+
+// --- billing（E） ---
+export interface CheckoutRequest {
+  plan: PlanId;
+}
+export interface UrlResponse {
+  url: string;
+}
+// POST /v1/billing/checkout → UrlResponse
+// POST /v1/billing/portal   → UrlResponse
+// POST /v1/billing/webhook  （Stripe署名検証。認証ヘッダなし）
+
+// --- llm（E） --- POST /v1/llm/classify : LlmClassifyRequest → LlmClassifyResponse
+
+// ───────────────────────── D ↔ E の境界（ストア・インターフェース） ─────────────────────────
+// D が D1 で実装し、E は DI で受け取る（E のテストはメモリ実装を使う）
+
+export interface SubscriptionRecord {
+  userId: string;
+  plan: PlanId | null;
+  status: SubscriptionStatus;
+  stripeCustomerId: string | null;
+  currentPeriodEnd: string | null; // ISO8601
+}
+
+export interface SubscriptionStore {
+  get(userId: string): Promise<SubscriptionRecord | null>;
+  findByStripeCustomerId(customerId: string): Promise<SubscriptionRecord | null>;
+  /** 部分更新。存在しない userId は例外 */
+  update(userId: string, patch: Partial<Omit<SubscriptionRecord, 'userId'>>): Promise<void>;
+  getEmail(userId: string): Promise<string | null>;
+}
+
+export interface AuthedUser {
+  userId: string;
+}

@@ -1,0 +1,372 @@
+import { Buffer } from 'node:buffer';
+import type { Env } from '../../src/env.js';
+import router from '../../src/index.js';
+import { createSubscriptionStore } from '../../src/auth/index.js';
+import type { FakeD1, FakeBucket } from '../auth/helpers.js';
+import {
+  bearer,
+  executionContext,
+  makeStorageEnv,
+  readPutBytes,
+} from '../storage/helpers.js';
+
+const API_BASE = 'https://api.example.test';
+
+type FakeLlmUsage = {
+  month_count: number;
+  monthly_input_chars: number;
+  minute_key: string;
+  minute_count: number;
+};
+
+type FakeLlmCache = {
+  verdict: string;
+  confidence: number;
+  created_at: number;
+  expires_at: number;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function equalBytes(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    result.set(part, offset);
+    offset += part.byteLength;
+  }
+  return result;
+}
+
+async function bodyBytes(body: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob): Promise<Uint8Array> {
+  if (typeof body === 'string') return new TextEncoder().encode(body);
+  if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
+  if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength));
+  if (body instanceof Blob) return new Uint8Array(await body.arrayBuffer());
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  try {
+    for (;;) {
+      const result = await reader.read();
+      if (result.done) break;
+      chunks.push(result.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return equalBytes(chunks);
+}
+
+export interface RouterHarness {
+  env: Env;
+  db: FakeD1;
+  bucket: FakeBucket;
+  storageManifestStates: Map<string, { user_id: string; version: number; object_key: string | null }>;
+  /** Exact bytes of committed R2 objects, indexed by their full R2 key. */
+  objectBytes: Map<string, Uint8Array>;
+  /** Writes received through Worker PUT URLs or completed multipart uploads. */
+  putKeys: string[];
+  /** Part counts observed when the fake bucket completed multipart objects. */
+  completedMultipartPartCounts: number[];
+  /** Manifest versions returned to clients while testing a concurrent read. */
+  manifestVersionsRead: number[];
+  /** Injected worker-proxy failures for the next multipart part PUTs. */
+  failPartPuts: number;
+  routerFetch: typeof fetch;
+  apiFetch: typeof fetch;
+  signedFetch: typeof fetch;
+  barrierNextManifestReads(count: number): void;
+}
+
+export function makeRouterHarness(): RouterHarness {
+  const setup = makeStorageEnv();
+  const objectBytes = new Map<string, Uint8Array>();
+  const putKeys: string[] = [];
+  const completedMultipartPartCounts: number[] = [];
+  const manifestVersionsRead: number[] = [];
+  const multipartPartBytes = new Map<string, Map<number, Uint8Array>>();
+  const llmUsage = new Map<string, FakeLlmUsage>();
+  const llmCache = new Map<string, FakeLlmCache>();
+
+  const originalExecute = setup.db.execute.bind(setup.db);
+  setup.db.execute = ((sql: string, values: unknown[]) => {
+    const normalized = sql.replace(/\s+/g, ' ').trim().toLowerCase();
+    const result = (rows: Record<string, unknown>[] = [], changes = 0): ReturnType<typeof setup.db.execute> => ({
+      success: true,
+      results: rows,
+      meta: { changes },
+    });
+
+    if (normalized.startsWith('select verdict, confidence, created_at, expires_at from llm_cache where cache_key')) {
+      const row = llmCache.get(String(values[0]));
+      return result(row ? [{ ...row }] : []);
+    }
+    if (normalized.startsWith('insert into llm_cache')) {
+      const [cacheKey, verdict, confidence, createdAt, expiresAt] = values;
+      llmCache.set(String(cacheKey), {
+        verdict: String(verdict),
+        confidence: Number(confidence),
+        created_at: Number(createdAt),
+        expires_at: Number(expiresAt),
+      });
+      setup.db.llmCache.add(String(cacheKey));
+      return result([], 1);
+    }
+    if (normalized.startsWith('insert into llm_usage')) {
+      const [userIdValue, monthKeyValue, charsValue, minuteKeyValue, ,
+        monthlyLimitValue, inputLimitValue, minuteLimitValue] = values;
+      const userId = String(userIdValue);
+      const monthKey = String(monthKeyValue);
+      const key = `${userId}\0${monthKey}`;
+      const prior = llmUsage.get(key);
+      const chars = Number(charsValue);
+      const minuteKey = String(minuteKeyValue);
+      const monthlyLimit = Number(monthlyLimitValue);
+      const inputLimit = Number(inputLimitValue);
+      const minuteLimit = Number(minuteLimitValue);
+      if (chars > inputLimit) return result();
+      if (prior && (prior.month_count >= monthlyLimit
+        || prior.monthly_input_chars + chars > inputLimit
+        || (prior.minute_key === minuteKey && prior.minute_count >= minuteLimit))) {
+        return result();
+      }
+      const next: FakeLlmUsage = prior
+        ? {
+          month_count: prior.month_count + 1,
+          monthly_input_chars: prior.monthly_input_chars + chars,
+          minute_key: minuteKey,
+          minute_count: prior.minute_key === minuteKey ? prior.minute_count + 1 : 1,
+        }
+        : { month_count: 1, monthly_input_chars: chars, minute_key: minuteKey, minute_count: 1 };
+      llmUsage.set(key, next);
+      setup.db.llmUsage.set(userId, {
+        month_count: next.month_count,
+        monthly_input_chars: next.monthly_input_chars,
+      });
+      return result([{ month_count: next.month_count, monthly_input_chars: next.monthly_input_chars, minute_count: next.minute_count }], 1);
+    }
+    if (normalized.startsWith('select month_count, monthly_input_chars, minute_key, minute_count from llm_usage')) {
+      const row = llmUsage.get(`${String(values[0])}\0${String(values[1])}`);
+      return result(row ? [{ ...row }] : []);
+    }
+    if (normalized.startsWith('delete from llm_usage where user_id')) {
+      const userId = String(values[0]);
+      for (const key of llmUsage.keys()) {
+        if (key.startsWith(`${userId}\0`)) llmUsage.delete(key);
+      }
+      return originalExecute(sql, values);
+    }
+    if (normalized.startsWith('delete from llm_cache where cache_key like')) {
+      const prefix = String(values[0]).replace(/%$/, '');
+      for (const key of llmCache.keys()) {
+        if (key.startsWith(prefix)) llmCache.delete(key);
+      }
+      return originalExecute(sql, values);
+    }
+    return originalExecute(sql, values);
+  }) as typeof setup.db.execute;
+
+  setup.bucket.put = async (key, body) => {
+    const bytes = await readPutBytes(body);
+    setup.bucket.objects.set(key, { size: bytes.byteLength, uploaded: new Date() });
+    objectBytes.set(key, bytes);
+    putKeys.push(key);
+    return { httpEtag: '"fake-single-put-etag"' };
+  };
+
+  const originalDelete = setup.bucket.delete.bind(setup.bucket);
+  setup.bucket.delete = async (keys: string | string[]): Promise<void> => {
+    const list = typeof keys === 'string' ? [keys] : keys;
+    await originalDelete(keys);
+    for (const key of list) objectBytes.delete(key);
+  };
+
+  const originalResume = setup.bucket.resumeMultipartUpload.bind(setup.bucket);
+  setup.bucket.resumeMultipartUpload = (key: string, uploadId: string) => {
+    const upload = originalResume(key, uploadId);
+    return {
+      async uploadPart(partNumber: number, body: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob) {
+        const bytes = await bodyBytes(body);
+        let parts = multipartPartBytes.get(uploadId);
+        if (!parts) {
+          parts = new Map<number, Uint8Array>();
+          multipartPartBytes.set(uploadId, parts);
+        }
+        parts.set(partNumber, bytes);
+        return upload.uploadPart(partNumber, Buffer.from(bytes));
+      },
+      async complete(parts: Array<{ partNumber: number; etag: string }>) {
+        const completed = await upload.complete(parts);
+        const storedParts = multipartPartBytes.get(uploadId);
+        if (!storedParts) throw new Error('test multipart bytes are missing');
+        objectBytes.set(key, equalBytes(parts.map((part) => {
+          const bytes = storedParts.get(part.partNumber);
+          if (!bytes) throw new Error(`test multipart part ${part.partNumber} is missing`);
+          return bytes;
+        })));
+        completedMultipartPartCounts.push(parts.length);
+        putKeys.push(key);
+        multipartPartBytes.delete(uploadId);
+        return completed;
+      },
+      async abort() {
+        multipartPartBytes.delete(uploadId);
+        return upload.abort();
+      },
+    };
+  };
+
+  let harness!: RouterHarness;
+  let manifestReadGate: { remaining: number; arrivals: number; promise: Promise<void>; release: () => void } | undefined;
+
+  const dispatchRouter: typeof fetch = async (input, init) => {
+    const request = input instanceof Request && init === undefined
+      ? input.clone()
+      : new Request(input instanceof Request ? input.url : input, init);
+    const url = new URL(request.url);
+    const isManifestRead = request.method === 'POST' && url.pathname === '/v1/storage/download-urls'
+      ? await request.clone().json().then((body: unknown) => isRecord(body)
+        && Array.isArray(body.objectKeys) && body.objectKeys.includes('manifest.enc'))
+      : false;
+    const response = await router.fetch(request, setup.env, executionContext());
+    if (isManifestRead && manifestReadGate) {
+      const gate = manifestReadGate;
+      const payload: unknown = await response.clone().json().catch(() => undefined);
+      if (isRecord(payload) && Number.isSafeInteger(payload.manifestVersion)) {
+        manifestVersionsRead.push(payload.manifestVersion as number);
+      }
+      gate.arrivals += 1;
+      if (gate.arrivals >= gate.remaining) {
+        manifestReadGate = undefined;
+        gate.release();
+      }
+      await gate.promise;
+    }
+    return response;
+  };
+
+  const dispatchSigned: typeof fetch = async (input, init) => {
+    const request = input instanceof Request && init === undefined
+      ? input.clone()
+      : new Request(input instanceof Request ? input.url : input, init);
+    const url = new URL(request.url);
+    if (url.hostname === `${setup.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`) {
+      const segments = url.pathname.split('/').filter(Boolean).map((segment) => decodeURIComponent(segment));
+      const [bucketName, userPrefix, userId, objectKey, ...extra] = segments;
+      if (bucketName !== setup.env.R2_BUCKET_NAME || userPrefix !== 'u' || !userId || !objectKey || extra.length > 0) {
+        return new Response(null, { status: 403 });
+      }
+      const r2Key = `u/${userId}/${objectKey}`;
+      if (request.method === 'GET') {
+        const bytes = objectBytes.get(r2Key);
+        if (!bytes) return new Response(null, { status: 404 });
+        return new Response(bytes.slice(), { status: 200, headers: { 'content-length': String(bytes.byteLength) } });
+      }
+      return new Response(null, { status: 405 });
+    }
+
+    if (url.origin !== API_BASE) return new Response(null, { status: 502 });
+    if (request.method === 'PUT' && url.pathname === '/v1/storage/multipart/part' && harness.failPartPuts > 0) {
+      harness.failPartPuts -= 1;
+      return new Response('simulated multipart part failure', { status: 503 });
+    }
+    return dispatchRouter(request);
+  };
+
+  harness = {
+    env: setup.env,
+    db: setup.db,
+    bucket: setup.bucket,
+    storageManifestStates: setup.manifestStates,
+    objectBytes,
+    putKeys,
+    completedMultipartPartCounts,
+    manifestVersionsRead,
+    failPartPuts: 0,
+    routerFetch: dispatchRouter,
+    apiFetch: dispatchRouter,
+    signedFetch: dispatchSigned,
+    barrierNextManifestReads(count: number) {
+      if (!Number.isSafeInteger(count) || count < 1) throw new RangeError('manifest read barrier count must be positive');
+      let release = (): void => undefined;
+      const promise = new Promise<void>((resolve) => { release = resolve; });
+      manifestReadGate = { remaining: count, arrivals: 0, promise, release };
+    },
+  };
+  return harness;
+}
+
+export async function responseRecord(response: Response): Promise<Record<string, unknown>> {
+  const value: unknown = await response.json();
+  if (!isRecord(value)) throw new Error('API response was not an object');
+  return value;
+}
+
+export function recordString(record: Record<string, unknown>, key: string): string {
+  const value = record[key];
+  if (typeof value !== 'string') throw new Error(`API response field ${key} was not a string`);
+  return value;
+}
+
+export function recordArray(record: Record<string, unknown>, key: string): unknown[] {
+  const value = record[key];
+  if (!Array.isArray(value)) throw new Error(`API response field ${key} was not an array`);
+  return value;
+}
+
+export function recordObject(value: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error(`${label} was not an object`);
+  return value;
+}
+
+export async function registerAndLogin(
+  harness: RouterHarness,
+  email: string,
+  password = 'e2e-fixture-password-only',
+): Promise<{ userId: string; token: string }> {
+  const register = await harness.routerFetch(`${API_BASE}/v1/auth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!register.ok) throw new Error(`register failed with HTTP ${register.status}`);
+  const registerBody = await responseRecord(register);
+  const userId = recordString(registerBody, 'userId');
+
+  const login = await harness.routerFetch(`${API_BASE}/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!login.ok) throw new Error(`login failed with HTTP ${login.status}`);
+  const loginBody = await responseRecord(login);
+  const token = recordString(loginBody, 'token');
+  if (recordString(loginBody, 'userId') !== userId) throw new Error('login returned a different user');
+  return { userId, token };
+}
+
+export async function activateSubscription(harness: RouterHarness, userId: string): Promise<void> {
+  await createSubscriptionStore(harness.env).update(userId, { plan: 'basic', status: 'active' });
+}
+
+export async function apiJson(
+  harness: RouterHarness,
+  token: string,
+  route: string,
+  body: unknown,
+): Promise<Response> {
+  return harness.routerFetch(`${API_BASE}${route}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...bearer(token) },
+    body: JSON.stringify(body),
+  });
+}
+
+export function signedUrlFetch(harness: RouterHarness): typeof fetch {
+  return harness.signedFetch;
+}
+
