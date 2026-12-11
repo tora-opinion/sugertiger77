@@ -181,6 +181,22 @@ describe('r2vault commands', () => {
     expect(JSON.parse(jsonHarness.stdout)).toEqual(planReport);
   });
 
+  it('passes the abort signal to plan and returns 130 with the standard cancellation message', async () => {
+    const controller = new AbortController();
+    const plan = vi.fn(async (opts?: { signal?: AbortSignal }) => {
+      expect(opts?.signal).toBe(controller.signal);
+      expect(opts?.signal?.aborted).toBe(true);
+      throw new VaultServiceError('cancelled', 'safe');
+    });
+    const service = makeService({ plan: plan as VaultService['plan'] }).service;
+    const harness = makeHarness(service);
+    controller.abort();
+
+    await expect(runCli(['plan'], { ...harness, abortSignal: controller.signal })).resolves.toBe(130);
+    expect(plan).toHaveBeenCalledOnce();
+    expect(harness.stderr).toContain('処理を中断しました');
+  });
+
   it('passes an AbortSignal to backup and emits progress on stderr', async () => {
     const controller = new AbortController();
     const backup = vi.fn(async (opts?: { signal?: AbortSignal; onProgress?: (event: { phase: 'upload'; done: number; total: number }) => void }) => {
@@ -287,6 +303,25 @@ describe('r2vault commands', () => {
     expect(updateConfig).toHaveBeenCalledWith({ apiUrl: 'https://new.example.test' });
     expect(harness.stderr).toBe('API URL を切り替えました。\n');
     expect(() => JSON.parse(harness.stdout)).not.toThrow();
+  });
+
+  it.each([
+    ['restore destination is required', ['restore']],
+    ['restore date must be valid', ['restore', 'out', '--as-of', 'yesterday']],
+    ['config values must be valid', ['config', 'set', 'retention', '30']],
+    ['billing plan must be known', ['billing', 'checkout', 'unknown']],
+    ['account subcommand must be known', ['account', 'remove']],
+    ['commands reject extra positionals', ['status', 'extra']],
+    ['commands reject unknown options', ['restore', 'out', '--unknown']],
+  ] as const)('validates %s before applying an API URL override', async (_case, commandArgs) => {
+    const { service, methods } = makeService();
+    const harness = makeHarness(service);
+
+    await expect(runCli(['--api-url', 'https://new.example.test', ...commandArgs], harness)).resolves.toBe(2);
+
+    expect(methods.getConfig).not.toHaveBeenCalled();
+    expect(methods.signOut).not.toHaveBeenCalled();
+    expect(methods.updateConfig).not.toHaveBeenCalled();
   });
 
   it('leaves an existing API URL and session unchanged when no override was explicit', async () => {
