@@ -51,8 +51,9 @@ export function parentPath(path: string): string {
   return pathSyntax(path).dirname(path);
 }
 
-export function fileExtension(path: string): string {
-  const ext = pathSyntax(path).extname(path);
+export function fileExtension(path: string, platform?: NodeJS.Platform): string {
+  const syntax = platform === undefined || platform === 'win32' ? pathSyntax(path) : posix;
+  const ext = syntax.extname(path);
   return ext === '.' ? '' : ext;
 }
 

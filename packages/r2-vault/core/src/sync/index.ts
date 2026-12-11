@@ -1,7 +1,7 @@
 // 担当C: 同期エンジン + APIクライアント。このファイルとサブディレクトリ sync/ 配下だけ編集してよい。
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, rename, rm, lstat, open, realpath } from 'node:fs/promises';
+import { link, mkdir, rm, lstat, open, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -46,21 +46,25 @@ import type {
   UploadUrlsRequest,
   UploadUrlsResponse,
 } from 'r2-vault-contracts';
-import { isSafeLlmClassifyRequest, projectLlmClassifyRequest } from '../classify/llm-metadata.js';
+import { batchLlmItems, isSafeLlmClassifyRequest, projectLlmClassifyItem } from '../classify/llm-metadata.js';
 import { createMemoryStateStore, type SyncStateStore } from './state-store.js';
 import {
+  iso8601TimestampMs,
   newVersionObjectKey,
   pruneExpiredVersions,
+  requireIso8601TimestampMs,
   retainedVersionBytes,
-  selectVersionAsOf,
+  selectVersionAsOfDetailed,
   supersedeCurrent,
   type NewVersionInput,
 } from './versions.js';
 
-export { listVersions, type VersionListing } from './versions.js';
+export { listVersions, selectVersionAsOfDetailed, type VersionListing, type VersionSelection } from './versions.js';
+export { createFileStateStore } from './state-store.js';
 
 const API_URL_CHUNK_SIZE = 500;
-const LLM_CHUNK_SIZE = 100;
+const MAX_PENDING_DELETED = 5_000;
+const UPLOAD_COMMIT_DELAY_MS = 60_000;
 const MAX_RETRIES = 3;
 const MAX_MANIFEST_CONFLICT_ATTEMPTS = 5;
 
@@ -241,11 +245,13 @@ export function createApiClient(opts: {
   fetch?: typeof fetch;
   /** ホームディレクトリ以下のパスは相対化してLLMに送る */
   homeDir: string;
+  platform?: NodeJS.Platform;
   /** テストで再試行待ちを即時化する */
   sleep?: Sleep;
 }): VaultApiClient {
   const fetchImpl: FetchLike = opts.fetch ?? globalThis.fetch;
   const sleep = opts.sleep ?? defaultSleep;
+  const platform = opts.platform ?? process.platform;
   const baseUrl = opts.baseUrl.replace(/\/+$/, '');
 
   async function requestJson(urlPath: string, body: unknown, allowEmpty = false, allowPartialRejection = false): Promise<unknown> {
@@ -371,8 +377,9 @@ export function createApiClient(opts: {
       || response.usage.quotaBytes < 0) {
       throw new VaultApiError('internal', 'Malformed commit response');
     }
-    if (response.rejectedObjectKeys !== undefined
-      && (!Array.isArray(response.rejectedObjectKeys) || response.rejectedObjectKeys.some((objectKey) => !validObjectKey(objectKey)))) {
+    const requestedUploads = new Set(uploaded);
+    if ([response.rejectedObjectKeys, response.missingObjectKeys].some((keys) => keys !== undefined
+      && (!Array.isArray(keys) || keys.some((key: unknown) => !validObjectKey(key) || !requestedUploads.has(key))))) {
       throw new VaultApiError('internal', 'Malformed commit response');
     }
     if (manifest !== undefined && (!isRecord(response.manifest)
@@ -467,13 +474,13 @@ export function createApiClient(opts: {
         || typeof item.parentDir !== 'string') {
         throw new VaultApiError('invalid_request', 'Invalid classify request');
       }
-      sourceItems.push({ ext: item.ext, size: item.size, parentDir: item.parentDir });
+      sourceItems.push(projectLlmClassifyItem({ ext: item.ext, size: item.size, parentDir: item.parentDir }, opts.homeDir, platform));
     }
     const results: LlmClassifyResponse['results'] = [];
-    for (let start = 0; start < sourceItems.length; start += LLM_CHUNK_SIZE) {
-      const sourceChunk = sourceItems.slice(start, start + LLM_CHUNK_SIZE);
-      const request: LlmClassifyRequest = projectLlmClassifyRequest(sourceChunk, opts.homeDir);
-      if (!isSafeLlmClassifyRequest(request)) {
+    let start = 0;
+    for (const sourceChunk of batchLlmItems(sourceItems, (item) => item)) {
+      const request: LlmClassifyRequest = { items: sourceChunk };
+      if (!isSafeLlmClassifyRequest(request, platform)) {
         throw new VaultApiError('invalid_request', 'Invalid classify request');
       }
       const raw = await requestJson('/v1/llm/classify', request);
@@ -481,6 +488,7 @@ export function createApiClient(opts: {
       results.push(...response.results
         .filter((result) => result.index >= 0 && result.index < sourceChunk.length)
         .map((result) => ({ ...result, index: result.index + start })));
+      start += sourceChunk.length;
     }
     return { results };
   }
@@ -492,7 +500,7 @@ export interface SyncEngineOptions {
   api: VaultApiClient;
   crypto: CryptoApi;
   key: MasterKey;
-  /** ローカル消失ファイルをR2から消すまでの猶予（日）。既定 30 */
+  /** ローカル消失ファイルをR2から消すまでの猶予（日）。既定は世代保持日数、保持なしなら30日 */
   graceDays?: number;
   retentionDays?: RetentionDays;
   stateStore?: SyncStateStore;
@@ -517,14 +525,20 @@ type HashedFile = { sha256: string; size: number; mtimeMs: number; cipherSize: n
 type InternalPlan = { items: SyncPlanItem[]; hashes: Map<string, HashedFile>; hashErrors: Map<string, string> };
 type SyncFailure = { path: string; error: string };
 type LoadedManifest = { manifest: Manifest; version: number };
-type ManifestUpdate = { manifest: Manifest; removedKeys: Set<string>; changed: boolean };
-export type RunResult = { manifest: Manifest; uploaded: number; failed: SyncFailure[]; retainedVersionBytes: number };
+type ManifestUpdate = { manifest: Manifest; changed: boolean; deferred: boolean; backlogBlocked?: true };
+export type RunResult = {
+  manifest: Manifest;
+  uploaded: number;
+  failed: SyncFailure[];
+  retainedVersionBytes: number;
+  warnings?: Array<'pending-delete-limit' | 'state-recovered-invalid-json' | 'state-recovered-invalid-schema'>;
+};
 export type RestoreFilter = (path: string) => boolean;
 export type RestoreOptions = { filter?: RestoreFilter; asOf?: string | Date };
 export type RestoreResult = {
   restored: number;
   errors?: SyncFailure[];
-  skipped?: Array<{ path: string; reason: 'not-existing-at-asOf' }>;
+  skipped?: Array<{ path: string; reason: 'deleted-at-that-time' | 'before-history' | 'outside-retention' | 'conflict' | 'unsafe-name' }>;
 };
 
 function emptyManifest(now: Date): Manifest {
@@ -532,14 +546,12 @@ function emptyManifest(now: Date): Manifest {
 }
 
 function isManifestDate(value: unknown): value is string {
-  return typeof value === 'string'
-    && /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}(?:T|$)/.test(value)
-    && Number.isFinite(Date.parse(value));
+  return iso8601TimestampMs(value) !== null;
 }
 
 type VersionMetadata = Omit<ManifestVersion, 'supersededAt'>;
 
-function validateVersionMetadata(value: Record<string, unknown>): VersionMetadata {
+function validateVersionMetadata(value: Record<string, unknown>, objectKeys: Set<string>): VersionMetadata {
   const { objectKey, size, mtimeMs, sha256, uploadedAt } = value;
   if (!validObjectKey(objectKey)
     || objectKey === MANIFEST_OBJECT_KEY
@@ -550,15 +562,20 @@ function validateVersionMetadata(value: Record<string, unknown>): VersionMetadat
     || !isManifestDate(uploadedAt)) {
     throw new Error('Remote manifest contains invalid version metadata');
   }
+  if (objectKeys.has(objectKey)) throw new Error('Remote manifest contains a duplicate objectKey');
+  objectKeys.add(objectKey);
   return { objectKey, size, mtimeMs, sha256, uploadedAt };
 }
 
 function validateManifest(value: unknown): Manifest {
   if (!isRecord(value) || value.version !== 1 || !isManifestDate(value.generatedAt) || !isRecord(value.entries)
-    || (value.retentionDays !== undefined && value.retentionDays !== 0 && value.retentionDays !== 7)) {
+    || (value.retentionDays !== undefined && value.retentionDays !== 0 && value.retentionDays !== 7)
+    || (value.pendingDeleted !== undefined && (!Array.isArray(value.pendingDeleted)
+      || value.pendingDeleted.some((key: unknown) => !validObjectKey(key) || key === MANIFEST_OBJECT_KEY || isManifestStagingKey(key))))) {
     throw new Error('Remote manifest has an invalid shape');
   }
   const entries = Object.create(null) as Manifest['entries'];
+  const objectKeys = new Set<string>();
   for (const [manifestPath, rawEntry] of Object.entries(value.entries)) {
     if (!manifestPath || manifestPath.includes('\0') || !isRecord(rawEntry) || rawEntry.path !== manifestPath
       || (rawEntry.missingSince !== undefined && !isManifestDate(rawEntry.missingSince))
@@ -569,11 +586,11 @@ function validateManifest(value: unknown): Manifest {
       if (!isRecord(rawVersion) || !isManifestDate(rawVersion.supersededAt)) {
         throw new Error('Remote manifest contains an invalid historical version');
       }
-      return { ...validateVersionMetadata(rawVersion), supersededAt: rawVersion.supersededAt };
+      return { ...validateVersionMetadata(rawVersion, objectKeys), supersededAt: rawVersion.supersededAt };
     });
     entries[manifestPath] = {
       path: manifestPath,
-      ...validateVersionMetadata(rawEntry),
+      ...validateVersionMetadata(rawEntry, objectKeys),
       ...(rawEntry.missingSince !== undefined ? { missingSince: rawEntry.missingSince } : {}),
       ...(versions !== undefined ? { versions } : {}),
     };
@@ -582,6 +599,7 @@ function validateManifest(value: unknown): Manifest {
     version: 1,
     generatedAt: value.generatedAt,
     ...(value.retentionDays !== undefined ? { retentionDays: value.retentionDays } : {}),
+    ...(value.pendingDeleted !== undefined ? { pendingDeleted: [...new Set<string>(value.pendingDeleted)] } : {}),
     entries,
   };
 }
@@ -690,20 +708,25 @@ function targetCandidates(candidates: Candidate[]): Map<string, FileEntry> {
   return targets;
 }
 
-function pathForRestore(sourcePath: string, destRoot: string): string {
+function pathForRestore(sourcePath: string, destRoot: string): string | undefined {
   if (sourcePath.includes('\0')) throw new Error('Path contains a NUL byte');
-  const normalized = sourcePath.replace(/\\/g, '/');
+  if (sourcePath.startsWith('\\\\')) throw new Error('Path uses a device or UNC namespace');
+  const windowsSource = /^[A-Za-z]:[\\/]/.test(sourcePath);
+  if (process.platform === 'win32' && !windowsSource && sourcePath.includes('\\')) return undefined;
+  const normalized = windowsSource ? sourcePath.replace(/\\/g, '/') : sourcePath;
   if (!normalized || normalized.startsWith('//')) {
     throw new Error('Path is empty or uses a device namespace');
   }
   let relativePath = normalized.replace(/^\/+/, '');
-  const drive = /^([A-Za-z]):(?:\/|$)/.exec(relativePath);
+  const drive = windowsSource ? /^([A-Za-z]):\//.exec(relativePath) : null;
   if (drive) relativePath = `${drive[1]}/${relativePath.slice(drive[0].length)}`;
-  if (relativePath.includes(':')) throw new Error('Path contains an invalid drive marker');
   const segments = relativePath.split('/');
   if (segments.length === 0 || segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
     throw new Error('Path contains an unsafe segment');
   }
+  if (process.platform === 'win32' && segments.some((segment) =>
+    /[<>:"|?*\x00-\x1f]/.test(segment) || /[. ]$/.test(segment)
+    || /^(?:con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(segment))) return undefined;
   const target = path.resolve(destRoot, ...segments);
   const relative = path.relative(destRoot, target);
   if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
@@ -746,7 +769,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     throw new RangeError('Invalid retention days');
   }
   const stateStore = opts.stateStore ?? createMemoryStateStore();
-  const graceDays = opts.graceDays === undefined || !Number.isFinite(opts.graceDays) ? 30 : Math.max(0, opts.graceDays);
+  const graceDays = Number.isFinite(opts.graceDays) ? opts.graceDays : undefined;
   const requestedConcurrency = opts.concurrency ?? 4;
   const concurrency = Number.isFinite(requestedConcurrency) ? Math.max(1, Math.floor(requestedConcurrency)) : 4;
   const multipartThreshold = opts.multipartThresholdBytes ?? MULTIPART_THRESHOLD_BYTES;
@@ -759,8 +782,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   const multipartSleep = opts.multipartSleep ?? defaultSleep;
   let multipartProducerLocked = false;
   const multipartProducerWaiters: Array<() => void> = [];
-  const pendingUploaded = new Set<string>();
-  const pendingDeleted = new Set<string>();
+  // This queue lives for the engine's lifetime. Process loss requires a
+  // separate recovery mechanism for committed objects without a manifest reference.
+  // A null value means the key has never been sent in a manifest CAS.
+  const unpublished = new Map<string, number | null>();
   let previousRun = Promise.resolve();
 
   async function acquireMultipartProducer(): Promise<void> {
@@ -774,38 +799,20 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     else multipartProducerLocked = false;
   }
 
-  async function flushUploaded(failures: SyncFailure[]): Promise<{ failed: boolean; rejected: Set<string> }> {
-    let failed = false;
-    const rejected = new Set<string>();
-    for (const batch of chunk([...pendingUploaded], API_URL_CHUNK_SIZE)) {
-      try {
-        const result = await opts.api.commit(batch, []);
-        for (const key of result.rejectedObjectKeys ?? []) rejected.add(key);
-        for (const key of batch) pendingUploaded.delete(key);
-      } catch (error) {
-        failed = true;
-        const message = `Commit failed: ${errorText(error)}`;
-        for (const key of batch) failures.push({ path: key, error: message });
-      }
-    }
-    return { failed, rejected };
-  }
-
-  async function flushDeleted(manifest: Manifest, failures: SyncFailure[]): Promise<void> {
-    if (pendingDeleted.size === 0) return;
-    for (const entry of Object.values(manifest.entries)) {
-      pendingDeleted.delete(entry.objectKey);
-      for (const version of entry.versions ?? []) pendingDeleted.delete(version.objectKey);
-    }
-    for (const batch of chunk([...pendingDeleted], API_URL_CHUNK_SIZE)) {
+  async function flushDeleted(keys: string[], manifest: Manifest, failures: SyncFailure[]): Promise<Set<string>> {
+    const acknowledged = new Set<string>();
+    if (keys.length === 0) return acknowledged;
+    const references = referencedKeys(manifest);
+    for (const batch of chunk(keys.filter((key) => !references.has(key)), API_URL_CHUNK_SIZE)) {
       try {
         await opts.api.commit([], batch);
-        for (const key of batch) pendingDeleted.delete(key);
+        for (const key of batch) acknowledged.add(key);
       } catch (error) {
         const message = `Delete commit failed: ${errorText(error)}`;
         for (const key of batch) failures.push({ path: key, error: message });
       }
     }
+    return acknowledged;
   }
 
   async function readManifest(): Promise<LoadedManifest> {
@@ -826,6 +833,28 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const decrypted = await opts.crypto.decryptJson<unknown>(opts.key, encrypted);
     const manifest = validateManifest(decrypted);
     return { manifest, version: manifestVersion };
+  }
+
+  function referencedKeys(manifest: Manifest): Set<string> {
+    const references = new Set<string>();
+    for (const entry of Object.values(manifest.entries)) {
+      references.add(entry.objectKey);
+      for (const version of entry.versions ?? []) references.add(version.objectKey);
+    }
+    return references;
+  }
+
+  async function cleanupUnpublished(keys: string[], { manifest, version }: LoadedManifest, failures: SyncFailure[]): Promise<void> {
+    const references = referencedKeys(manifest);
+    const unreferenced = keys.filter((key) => {
+      const baseVersion = unpublished.get(key);
+      if (baseVersion === undefined || (baseVersion !== null && version <= baseVersion)) return false;
+      if (!references.has(key)) return true;
+      unpublished.delete(key);
+      return false;
+    });
+    const acknowledged = await flushDeleted(unreferenced, manifest, failures);
+    for (const key of acknowledged) unpublished.delete(key);
   }
 
   async function stageManifest(manifest: Manifest): Promise<string> {
@@ -852,8 +881,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   }
 
   function missingAction(entry: ManifestEntry, retention: RetentionDays, timestamp: Date): 'mark-missing' | 'delete-expired' {
-    const grace = Math.max(graceDays, retention);
-    const elapsed = entry.missingSince === undefined ? Number.NaN : timestamp.getTime() - Date.parse(entry.missingSince);
+    const grace = Math.max(graceDays ?? (retention || 30), retention);
+    const elapsed = entry.missingSince === undefined ? Number.NaN
+      : timestamp.getTime() - requireIso8601TimestampMs(entry.missingSince, 'missingSince');
     return elapsed >= grace * 86_400_000 ? 'delete-expired' : 'mark-missing';
   }
 
@@ -861,6 +891,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     loaded: LoadedManifest,
     applyChanges: (manifest: Manifest) => ManifestUpdate,
     update: ManifestUpdate,
+    uploadedKeys: ReadonlySet<string>,
   ): Promise<{ update: ManifestUpdate; applied: boolean }> {
     let latest = loaded;
     for (let attempt = 1; attempt <= MAX_MANIFEST_CONFLICT_ATTEMPTS; attempt += 1) {
@@ -870,6 +901,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
       if (!update.changed) return { update, applied: false };
       const stagingKey = await stageManifest(update.manifest);
+      if (uploadedKeys.size > 0) {
+        // A lost response may leave the CAS in flight until its base version is superseded.
+        const references = referencedKeys(update.manifest);
+        for (const key of uploadedKeys) {
+          if (references.has(key)) unpublished.set(key, latest.version);
+        }
+      }
       const result = await opts.api.commit([], [], { stagingKey, baseVersion: latest.version });
       if (result.manifest?.status === 'applied') return { update, applied: true };
       if (result.manifest?.status !== 'conflict') throw new Error('Manifest commit result is missing or invalid');
@@ -881,7 +919,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     entry: FileEntry,
     objectKey: string,
     hash: HashedFile,
-    state: { objectStored: boolean },
   ): Promise<void> {
     const filePath = entry.path;
     let sourceHandle: FileHandle | undefined;
@@ -1056,7 +1093,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         return { partNumber, etag };
       });
       const result = await opts.api.multipartComplete(objectKey, uploadId, parts);
-      state.objectStored = true;
       if (!isRecord(result) || result.size !== hash.cipherSize) throw new Error('Multipart complete response size does not match ciphertext');
       completed = true;
     } catch (error) {
@@ -1087,6 +1123,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const items: SyncPlanItem[] = [];
     const hashes = new Map<string, HashedFile>();
     const hashErrors = new Map<string, string>();
+    const retention = effectiveRetention(manifest);
 
     for (const [filePath, entry] of targets) {
       if (entry.isSymlink) {
@@ -1095,7 +1132,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         continue;
       }
       const existing = manifest.entries[filePath];
-      if (existing && knownPaths.has(filePath) && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
+      const tracksReappearance = existing?.missingSince !== undefined;
+      if (existing && !tracksReappearance && knownPaths.has(filePath) && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
         items.push({ path: filePath, action: 'unchanged', size: entry.size });
         continue;
       }
@@ -1108,29 +1146,39 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         items.push({ path: filePath, action: 'upload', size: entry.size });
         continue;
       }
-      if (existing && existing.sha256 === hash.sha256) {
+      if (existing && !tracksReappearance && existing.sha256 === hash.sha256) {
         items.push({ path: filePath, action: 'unchanged', size: entry.size });
       } else {
         items.push({ path: filePath, action: 'upload', size: entry.size });
       }
     }
 
-    const retention = effectiveRetention(manifest);
     for (const [filePath, existing] of Object.entries(manifest.entries)) {
-      if (targets.has(filePath) || !knownPaths.has(filePath)) continue;
+      if (targets.has(filePath) || (!knownPaths.has(filePath) && existing.missingSince === undefined)) continue;
       items.push({ path: filePath, action: missingAction(existing, retention, timestamp), size: existing.size });
     }
     return { items, hashes, hashErrors };
   }
 
   async function plan(candidates: Candidate[]): Promise<SyncPlanItem[]> {
-    const loaded = await readManifest();
-    const state = await stateStore.load();
-    return (await calculatePlan(candidates, loaded.manifest, new Set(state.knownPaths), now())).items;
+    return withStateLock(async () => {
+      const state = await stateStore.load();
+      const loaded = await readManifest();
+      return (await calculatePlan(candidates, loaded.manifest, new Set(state.knownPaths), now())).items;
+    });
+  }
+
+  async function withStateLock<T>(operation: () => Promise<T>): Promise<T> {
+    const release = await stateStore.acquireLock?.();
+    try {
+      return await operation();
+    } finally {
+      await release?.();
+    }
   }
 
   function run(candidates: Candidate[], onProgress?: (done: number, total: number, path: string) => void): Promise<RunResult> {
-    const result = previousRun.then(() => runSync(candidates, onProgress));
+    const result = previousRun.then(() => withStateLock(() => runSync(candidates, onProgress)));
     previousRun = result.then(() => undefined, () => undefined);
     return result;
   }
@@ -1145,6 +1193,19 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const timestamp = now();
     const loaded = await readManifest();
     const baseManifest = loaded.manifest;
+    const warnings: NonNullable<RunResult['warnings']> = [];
+    if (state.recovered) {
+      warnings.push(state.recoveryReason === 'invalid-json' ? 'state-recovered-invalid-json' : 'state-recovered-invalid-schema');
+    }
+    if (unpublished.size > 0) await cleanupUnpublished([...unpublished.keys()], loaded, failures);
+    const acknowledged = await flushDeleted(baseManifest.pendingDeleted ?? [], baseManifest, failures);
+    const backlogError = `Pending delete backlog still exceeds ${MAX_PENDING_DELETED} keys after recovery; retry sync to continue`;
+    const pendingAfterFlush = (base: Manifest): string[] => (base.pendingDeleted ?? []).filter((key) => !acknowledged.has(key));
+    if (pendingAfterFlush(baseManifest).length > MAX_PENDING_DELETED) {
+      warnings.push('pending-delete-limit');
+      failures.push({ path: MANIFEST_OBJECT_KEY, error: backlogError });
+      return { manifest: baseManifest, uploaded: 0, failed: failures, retainedVersionBytes: retainedVersionBytes(baseManifest), warnings };
+    }
     const internal = await calculatePlan(candidates, baseManifest, knownPaths, timestamp);
     const total = internal.items.length;
     let done = 0;
@@ -1154,15 +1215,22 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     };
     const targets = targetCandidates(candidates);
     const replacements = new Map<string, Omit<NewVersionInput, 'uploadedAt'>>();
+    const unavailablePaths = new Set<string>();
 
     // Reapply local observations on each CAS attempt. Prune the latest history,
     // and only expire a missing entry if its observed current object still matches.
     function applyChanges(base: Manifest): ManifestUpdate {
+      const pending = new Set(pendingAfterFlush(base));
+      if (pending.size > MAX_PENDING_DELETED) {
+        return { manifest: base, changed: false, deferred: true, backlogBlocked: true };
+      }
       const manifest = cloneManifest(base);
-      const removedKeys = new Set<string>();
+      const originalPending = base.pendingDeleted ?? [];
+      let deferred = false;
       const retention = effectiveRetention(base);
       const changedPaths = new Set<string>();
       const publishedAt = now();
+      const expiredPaths = new Set<string>();
       manifest.retentionDays = retention;
       for (const item of internal.items) {
         const entry = manifest.entries[item.path];
@@ -1177,15 +1245,16 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         }
         if (!entry || item.action === 'upload' || entry.objectKey !== baseManifest.entries[item.path]?.objectKey) continue;
         if (item.action === 'unchanged') {
+          // A marker first seen after a CAS conflict may postdate this scan.
+          if (entry.missingSince !== undefined && baseManifest.entries[item.path]?.missingSince === undefined) continue;
           const local = internal.hashes.get(item.path) ?? targets.get(item.path);
           if (!local || (local.size === entry.size && local.mtimeMs === entry.mtimeMs && entry.missingSince === undefined)) continue;
           entry.size = local.size;
           entry.mtimeMs = local.mtimeMs;
           delete entry.missingSince;
         } else if (missingAction(entry, retention, timestamp) === 'delete-expired') {
-          removedKeys.add(entry.objectKey);
-          for (const version of entry.versions ?? []) removedKeys.add(version.objectKey);
-          delete manifest.entries[item.path];
+          expiredPaths.add(item.path);
+          continue;
         } else if (entry.missingSince === undefined) {
           entry.missingSince = timestamp.toISOString();
         } else {
@@ -1193,19 +1262,104 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         }
         changedPaths.add(item.path);
       }
+      const removals: Array<{ filePath: string; key: string; time: number; current: boolean }> = [];
       for (const [filePath, entry] of Object.entries(manifest.entries)) {
-        const pruned = pruneExpiredVersions(entry, retention, publishedAt);
-        if (pruned.removed.length > 0 || (entry.versions !== undefined && pruned.entry.versions === undefined)) {
-          manifest.entries[filePath] = pruned.entry;
+        if (unavailablePaths.has(filePath)) continue;
+        let currentRemovalTime = entry.missingSince === undefined ? Infinity
+          : requireIso8601TimestampMs(entry.missingSince, 'missingSince');
+        const { removed } = pruneExpiredVersions(entry, retention, publishedAt);
+        for (const version of removed) {
+          const time = requireIso8601TimestampMs(version.supersededAt, 'supersededAt');
+          removals.push({ filePath, key: version.objectKey, time, current: false });
+          currentRemovalTime = Math.max(currentRemovalTime, time);
+        }
+        // The manifest cannot represent a tombstone with history. Keep the
+        // missing current object and entry until all history can be pruned.
+        if (expiredPaths.has(filePath) && removed.length === (entry.versions?.length ?? 0)) {
+          removals.push({ filePath, key: entry.objectKey, time: currentRemovalTime, current: true });
+        }
+        if (entry.versions?.length === 0) {
+          delete entry.versions;
           changedPaths.add(filePath);
         }
-        for (const version of pruned.removed) removedKeys.add(version.objectKey);
       }
-      return { manifest, removedKeys, changed: changedPaths.size > 0 || retention !== base.retentionDays };
+
+      // Keep references for the overflow so a later sync can enqueue them.
+      // Queue older removals first. An expired current entry can only leave once
+      // its history has been reserved too.
+      removals.sort((a, b) => a.time - b.time || Number(a.current) - Number(b.current));
+      const removedHistory = new Map<string, Set<string>>();
+      for (const removal of removals) {
+        const entry = manifest.entries[removal.filePath];
+        if ((removal.current && (entry.versions?.length ?? 0) !== (removedHistory.get(removal.filePath)?.size ?? 0))
+          || (!pending.has(removal.key) && pending.size >= MAX_PENDING_DELETED)) {
+          deferred = true;
+          continue;
+        }
+        pending.add(removal.key);
+        changedPaths.add(removal.filePath);
+        if (removal.current) {
+          delete manifest.entries[removal.filePath];
+        } else {
+          const keys = removedHistory.get(removal.filePath) ?? new Set<string>();
+          keys.add(removal.key);
+          removedHistory.set(removal.filePath, keys);
+        }
+      }
+      for (const [filePath, keys] of removedHistory) {
+        const entry = manifest.entries[filePath];
+        if (!entry) continue;
+        const kept = entry.versions?.filter((version) => !keys.has(version.objectKey)) ?? [];
+        if (kept.length) entry.versions = kept;
+        else delete entry.versions;
+      }
+
+      const references = referencedKeys(manifest);
+      const nextPending = [...pending].filter((key) => !references.has(key));
+      if (nextPending.length > 0) manifest.pendingDeleted = nextPending;
+      else delete manifest.pendingDeleted;
+      return {
+        manifest,
+        deferred,
+        changed: changedPaths.size > 0 || retention !== base.retentionDays || nextPending.length !== originalPending.length
+          || nextPending.some((key, index) => key !== originalPending[index]),
+      };
+    }
+
+    const unavailable = new Map<string, string>();
+    const uploadedThisRun = new Set<string>();
+    let bufferedUploads: string[] = [];
+    let commitQueue = Promise.resolve();
+    let commitTimer: ReturnType<typeof setTimeout> | undefined;
+    function commitBufferedUploads(): void {
+      clearTimeout(commitTimer);
+      commitTimer = undefined;
+      const batches = chunk(bufferedUploads, API_URL_CHUNK_SIZE);
+      bufferedUploads = [];
+      commitQueue = commitQueue.then(async () => {
+        for (const batch of batches) {
+          try {
+            const result = await opts.api.commit(batch, []);
+            for (const key of result.rejectedObjectKeys ?? []) unavailable.set(key, 'Uploaded object was rejected by the server');
+            for (const key of result.missingObjectKeys ?? []) unavailable.set(key, 'Uploaded object is missing on the server');
+          } catch (error) {
+            const message = `Commit failed: ${errorText(error)}`;
+            for (const key of batch) unavailable.set(key, message);
+          }
+        }
+      });
+    }
+
+    function recordUpload(key: string): void {
+      uploadedThisRun.add(key);
+      unpublished.set(key, null);
+      bufferedUploads.push(key);
+      if (bufferedUploads.length === API_URL_CHUNK_SIZE) commitBufferedUploads();
+      else commitTimer ??= setTimeout(commitBufferedUploads, UPLOAD_COMMIT_DELAY_MS);
     }
 
     const uploadItems = internal.items.filter((item) => item.action === 'upload');
-    for (const batch of chunk(uploadItems, concurrency)) {
+    for (const batch of chunk(uploadItems, Math.min(concurrency, API_URL_CHUNK_SIZE))) {
       const batchFiles = batch.map((item) => ({
         item,
         entry: targets.get(item.path),
@@ -1243,7 +1397,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       const batchResults = await Promise.all([
         ...singleFiles.map(async (file) => {
         const { objectKey } = file;
-        let putCompleted = false;
         let sourceHandle: FileHandle | undefined;
         try {
           if (uploadUrlsError) throw new Error(uploadUrlsError);
@@ -1287,7 +1440,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           } as RequestInit;
           const response = await fetchImpl(url, streamRequest);
           if (!response.ok) throw new Error(`File upload failed with HTTP ${response.status}`);
-          putCompleted = true;
           await assertSourceFileUnchanged(file.entry, source.handle, source.snapshot);
           if (!uploadedSha256
             || uploadedSha256 !== hash.sha256
@@ -1296,31 +1448,30 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
             || !sameFileSnapshot(source.snapshot, hash.snapshot)) {
             throw new Error('Source or ciphertext size changed during upload');
           }
-          return { file, objectKey, hash, putCompleted, error: undefined } as const;
+          return { file, objectKey, hash, error: undefined } as const;
         } catch (error) {
-          return { file, objectKey, putCompleted, error: errorText(error) } as const;
+          return { file, objectKey, error: errorText(error) } as const;
         } finally {
-          if (sourceHandle) await sourceHandle.close();
+          await closeReadOnlyHandle(sourceHandle);
         }
         }),
         ...multipartFiles.map(async (file) => {
           const { objectKey } = file;
-          let putCompleted = false;
-          const multipartState = { objectStored: false };
           try {
-            await uploadMultipartFile(file.entry, objectKey, file.hash, multipartState);
-            putCompleted = multipartState.objectStored;
-            return { file, objectKey, hash: file.hash, putCompleted, error: undefined } as const;
+            await uploadMultipartFile(file.entry, objectKey, file.hash);
+            return { file, objectKey, hash: file.hash, error: undefined } as const;
           } catch (error) {
-            putCompleted = multipartState.objectStored;
-            return { file, objectKey, putCompleted, error: errorText(error) } as const;
+            return { file, objectKey, error: errorText(error) } as const;
           }
         }),
-      ]);
+      ].map(async (upload) => {
+        const result = await upload;
+        if (result.hash) recordUpload(result.objectKey);
+        return result;
+      }));
 
       for (const result of batchResults) {
-        if (result.putCompleted) pendingUploaded.add(result.objectKey);
-        if (result.error || !('hash' in result) || !result.hash) {
+        if (!result.hash) {
           failures.push({ path: result.file.item.path, error: result.error ?? 'Upload failed' });
         } else {
           replacements.set(result.file.item.path, {
@@ -1332,48 +1483,59 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         }
         progress(result.file.item.path);
       }
+      // Keep a slow commit from accumulating a queue of newly reserved uploads.
+      await commitQueue;
     }
 
-    const dataCommit = await flushUploaded(failures);
+    commitBufferedUploads();
+    await commitQueue;
     for (const [filePath, replacement] of replacements) {
-      if (!dataCommit.rejected.has(replacement.objectKey)) continue;
+      const error = unavailable.get(replacement.objectKey);
+      if (!error) continue;
       replacements.delete(filePath);
-      failures.push({ path: filePath, error: 'Uploaded object was rejected by the server' });
+      knownPaths.delete(filePath);
+      unavailablePaths.add(filePath);
+      failures.push({ path: filePath, error });
     }
 
     let manifest = baseManifest;
-    if (dataCommit.failed) {
-      failures.push({ path: MANIFEST_OBJECT_KEY, error: 'Manifest update deferred because a data commit failed' });
-    } else {
-      try {
-        const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest));
-        manifest = outcome.update.manifest;
-        if (outcome.applied) {
-          for (const key of outcome.update.removedKeys) pendingDeleted.add(key);
+    try {
+      const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest), uploadedThisRun);
+      manifest = outcome.update.manifest;
+      if (outcome.update.deferred) warnings.push('pending-delete-limit');
+      if (outcome.update.backlogBlocked) throw new Error(backlogError);
+      if (outcome.applied) await flushDeleted(manifest.pendingDeleted ?? [], manifest, failures);
+      for (const item of internal.items) {
+        const entry = manifest.entries[item.path];
+        const replacement = replacements.get(item.path);
+        const original = baseManifest.entries[item.path];
+        if (replacement && replacement.objectKey === entry?.objectKey) unpublished.delete(replacement.objectKey);
+        if (entry && (replacement?.objectKey === entry.objectKey
+          || (item.action === 'unchanged' && entry.sha256 === original?.sha256 && entry.size === targets.get(item.path)?.size))) {
+          knownPaths.add(item.path);
         }
-        for (const item of internal.items) {
-          const entry = manifest.entries[item.path];
-          const replacement = replacements.get(item.path);
-          const original = baseManifest.entries[item.path];
-          if (entry && (replacement?.objectKey === entry.objectKey
-            || (item.action === 'unchanged' && entry.sha256 === original?.sha256 && entry.size === targets.get(item.path)?.size))) {
-            knownPaths.add(item.path);
-          }
-        }
-        try {
-          await stateStore.save({ version: 1, knownPaths: [...knownPaths].sort(), updatedAt: timestamp.toISOString() });
-        } catch (error) {
-          failures.push({ path: '<sync-state>', error: errorText(error) });
-        }
-        await flushDeleted(manifest, failures);
-      } catch (error) {
-        failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
       }
+    } catch (error) {
+      failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
+    }
+    const cleanupKeys = [...uploadedThisRun].filter((key) => unpublished.get(key) === null);
+    if (cleanupKeys.length > 0) {
+      try {
+        const latest = await readManifest();
+        await cleanupUnpublished(cleanupKeys, latest, failures);
+      } catch (error) {
+        failures.push({ path: MANIFEST_OBJECT_KEY, error: `Upload cleanup deferred: ${errorText(error)}` });
+      }
+    }
+    try {
+      await stateStore.save({ version: 1, knownPaths: [...knownPaths].sort(), updatedAt: timestamp.toISOString() });
+    } catch {
+      failures.push({ path: '<sync-state>', error: 'Sync state save failed' });
     }
     for (const item of internal.items) {
       if (item.action !== 'upload') progress(item.path);
     }
-    return { manifest, uploaded: replacements.size, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest) };
+    return { manifest, uploaded: replacements.size, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };
   }
 
   async function restore(
@@ -1393,22 +1555,68 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       filter = filterOrOptions.filter;
       asOfInput = asOf ?? filterOrOptions.asOf;
     }
-    const asOfDate = asOfInput instanceof Date ? new Date(asOfInput.getTime()) : typeof asOfInput === 'string' ? new Date(asOfInput) : undefined;
-    if (asOfInput !== undefined && (!asOfDate || !Number.isFinite(asOfDate.getTime()))) throw new RangeError('Invalid asOf date');
+    if (typeof asOfInput === 'string') {
+      requireIso8601TimestampMs(asOfInput, 'asOf');
+    } else if (asOfInput !== undefined) {
+      if (!(asOfInput instanceof Date) || !Number.isFinite(asOfInput.getTime())) throw new RangeError('Invalid asOf date');
+      asOfInput = new Date(asOfInput.getTime());
+    }
     const loaded = await readManifest();
     const manifest = loaded.manifest;
     const skipped: NonNullable<RestoreResult['skipped']> = [];
-    const entries: Array<VersionMetadata & { path: string }> = [];
-    for (const entry of Object.values(manifest.entries)) {
-      if (filter && !filter(entry.path)) continue;
-      const version = asOfDate ? selectVersionAsOf(entry, asOfDate) : entry;
-      if (version) entries.push({ ...version, path: entry.path });
-      else skipped.push({ path: entry.path, reason: 'not-existing-at-asOf' });
-    }
     const errors: SyncFailure[] = [];
     let restored = 0;
     await mkdir(destDir, { recursive: true });
     const destRoot = await realpath(destDir);
+    const entries: Array<VersionMetadata & { path: string; outputPath: string }> = [];
+    const outputFiles = new Set<string>();
+    const outputDirectories = new Set<string>();
+    const restoreNow = now();
+    // Sort by code unit so the winner does not depend on the system locale.
+    for (const sourcePath of Object.keys(manifest.entries).sort()) {
+      const entry = manifest.entries[sourcePath]!;
+      if (filter && !filter(sourcePath)) continue;
+      const selection = asOfInput !== undefined
+        ? selectVersionAsOfDetailed(entry, asOfInput, { days: effectiveRetention(manifest), now: restoreNow })
+        : { status: 'found' as const, version: entry };
+      if (selection.status !== 'found') {
+        skipped.push({ path: sourcePath, reason: selection.status });
+        continue;
+      }
+      let outputPath: string | undefined;
+      try {
+        outputPath = pathForRestore(sourcePath, destRoot);
+      } catch (error) {
+        errors.push({ path: sourcePath, error: errorText(error) });
+        continue;
+      }
+      if (outputPath === undefined) {
+        skipped.push({ path: sourcePath, reason: 'unsafe-name' });
+        continue;
+      }
+      const relative = path.relative(destRoot, outputPath);
+      const folded = process.platform === 'darwin' ? relative.normalize('NFD') : relative;
+      const outputKey = process.platform === 'win32' || process.platform === 'darwin' ? folded.toLowerCase() : folded;
+      const ancestors: string[] = [];
+      for (let parent = path.dirname(outputKey); parent !== '.'; parent = path.dirname(parent)) ancestors.push(parent);
+      if (outputFiles.has(outputKey) || outputDirectories.has(outputKey) || ancestors.some((key) => outputFiles.has(key))) {
+        skipped.push({ path: sourcePath, reason: 'conflict' });
+        continue;
+      }
+      try {
+        await lstat(outputPath);
+        skipped.push({ path: sourcePath, reason: 'conflict' });
+        continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          errors.push({ path: sourcePath, error: errorText(error) });
+          continue;
+        }
+      }
+      outputFiles.add(outputKey);
+      for (const parent of ancestors) outputDirectories.add(parent);
+      entries.push({ ...selection.version, path: sourcePath, outputPath });
+    }
 
     for (const batch of chunk(entries, API_URL_CHUNK_SIZE)) {
       let download: DownloadUrlMap;
@@ -1427,7 +1635,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         }
         let temporaryPath: string | undefined;
         try {
-          const outputPath = pathForRestore(entry.path, destRoot);
+          const { outputPath } = entry;
           const parentDir = path.dirname(outputPath);
           await mkdir(parentDir, { recursive: true });
           const validateParent = async (): Promise<void> => {
@@ -1458,12 +1666,19 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           if (plaintextSize !== entry.size || plaintextHash.digest('hex') !== entry.sha256) {
             throw new Error('Restored content does not match manifest metadata');
           }
-          // Recheck with lstat + realpath immediately before rename; no await separates the check from rename.
+          // Recheck the parent immediately before publishing the hard link.
           // Directory-handle-relative operations are needed to fully close the remaining TOCTOU window.
           await validateParent();
-          await rename(temporaryPath, outputPath);
-          temporaryPath = undefined;
+          try {
+            await link(temporaryPath, outputPath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+            skipped.push({ path: entry.path, reason: 'conflict' });
+            continue;
+          }
           restored += 1;
+          await rm(temporaryPath);
+          temporaryPath = undefined;
         } catch (error) {
           errors.push({ path: entry.path, error: errorText(error) });
         } finally {

@@ -38,9 +38,10 @@ function isLeapYear(year: number): boolean {
   return positiveModulo(year, 4) === 0 && (positiveModulo(year, 100) !== 0 || positiveModulo(year, 400) === 0);
 }
 
-function iso8601TimestampMs(value: string): number | null {
+export function iso8601TimestampMs(value: unknown): number | null {
+  if (typeof value !== 'string') return null;
   const match = ISO8601_TIMESTAMP_PATTERN.exec(value);
-  if (!match) return null;
+  if (!match || match[0] !== value) return null;
   const year = Number(match[1]);
   if (match[1].startsWith('-') && year === 0) return null;
   const month = Number(match[2]);
@@ -72,8 +73,7 @@ function iso8601TimestampMs(value: string): number | null {
   return time;
 }
 
-function requireIso8601TimestampMs(value: string, field: string): number {
-  if (typeof value !== 'string') throw new RangeError(`Invalid ${field}`);
+export function requireIso8601TimestampMs(value: string, field: string): number {
   const time = iso8601TimestampMs(value);
   if (time === null) throw new RangeError(`Invalid ${field}`);
   return time;
@@ -156,7 +156,7 @@ export function listVersions(entry: ManifestEntry): VersionListing[] {
 }
 
 /**
- * 更新: 現行版を `versions` の先頭（新しい順）へ移し（supersededAt = now）、`replacement` を現行にした新しいエントリを返す。
+ * 更新: 現行版を `versions` の先頭（新しい順）へ移し（supersededAt = missingSince または now）、`replacement` を現行にした新しいエントリを返す。
  * `missingSince` は外す。入力を変更しない。replacement.objectKey が既存の現行/過去版のkeyと同じなら例外（不変性の違反）。
  */
 export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionInput, now: Date): ManifestEntry {
@@ -175,7 +175,7 @@ export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionIn
     mtimeMs: entry.mtimeMs,
     sha256: entry.sha256,
     uploadedAt: entry.uploadedAt,
-    supersededAt,
+    supersededAt: entry.missingSince ?? supersededAt,
   };
   return {
     ...currentEntry,
@@ -188,19 +188,49 @@ export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionIn
   };
 }
 
-/** `asOf` 時点で最新だった版（uploadedAt <= asOf の中で最新）。無ければ null。現行版も候補。 */
-export function selectVersionAsOf(entry: ManifestEntry, asOf: Date): VersionListing | null {
-  const cutoff = requireDateMs(asOf, 'asOf');
+export type VersionSelection =
+  | { status: 'found'; version: VersionListing }
+  | { status: 'deleted-at-that-time' | 'before-history' | 'outside-retention' };
+
+/** Select the version whose half-open validity interval contains asOf. */
+export function selectVersionAsOfDetailed(
+  entry: ManifestEntry,
+  asOf: Date | string,
+  retention?: { days: RetentionDays; now: Date },
+): VersionSelection {
+  const cutoff = typeof asOf === 'string' ? requireIso8601TimestampMs(asOf, 'asOf') : requireDateMs(asOf, 'asOf');
+  const missing = entry.missingSince === undefined
+    ? Infinity : requireIso8601TimestampMs(entry.missingSince, 'missingSince');
+  const versions = listVersions(entry);
   let latestTime = -Infinity;
-  let latest: VersionListing | null = null;
-  for (const version of listVersions(entry)) {
-    const uploadedAt = requireIso8601TimestampMs(version.uploadedAt, 'uploadedAt');
-    if (uploadedAt <= cutoff && uploadedAt > latestTime) {
+  let latest: VersionListing | undefined;
+  let endedHistory = false;
+  // Without a monotonic server clock, skew can still distort interval boundaries.
+  // For overlaps, use the latest upload and break ties by opaque key.
+  for (const version of versions) {
+    const start = requireIso8601TimestampMs(version.uploadedAt, 'uploadedAt');
+    const end = version.supersededAt === null ? missing : requireIso8601TimestampMs(version.supersededAt, 'supersededAt');
+    if (!version.current && start <= end && end <= cutoff) endedHistory = true;
+    if (start <= cutoff && cutoff < end
+      && (start > latestTime || (start === latestTime && latest && version.objectKey < latest.objectKey))) {
       latest = version;
-      latestTime = uploadedAt;
+      latestTime = start;
     }
   }
-  return latest;
+  if (latest) return { status: 'found', version: latest };
+  const currentStart = requireIso8601TimestampMs(entry.uploadedAt, 'uploadedAt');
+  if (cutoff >= missing || (endedHistory && cutoff < currentStart)) return { status: 'deleted-at-that-time' };
+  if (retention && (retention.days === 0
+    ? cutoff < currentStart
+    : cutoff < requireDateMs(retention.now, 'now') - retention.days * DAY_MS)) {
+    return { status: 'outside-retention' };
+  }
+  return { status: 'before-history' };
+}
+
+export function selectVersionAsOf(entry: ManifestEntry, asOf: Date): VersionListing | null {
+  const result = selectVersionAsOfDetailed(entry, asOf);
+  return result.status === 'found' ? result.version : null;
 }
 
 /**

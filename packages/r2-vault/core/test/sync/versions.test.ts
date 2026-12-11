@@ -7,6 +7,7 @@ import {
   pruneExpiredVersions,
   retainedVersionBytes,
   selectVersionAsOf,
+  selectVersionAsOfDetailed,
   supersedeCurrent,
 } from '../../src/sync/versions.js';
 
@@ -141,7 +142,7 @@ describe('supersedeCurrent', () => {
     expect(result).toEqual({
       path,
       ...replacement,
-      versions: [{ ...currentVersion, supersededAt: updateAt.toISOString() }, previous, oldest],
+      versions: [{ ...currentVersion, supersededAt: input.missingSince }, previous, oldest],
     });
     expect(result).not.toHaveProperty('missingSince');
     expect(result).not.toBe(input);
@@ -218,6 +219,42 @@ describe('selectVersionAsOf', () => {
     expect(selectVersionAsOf(entry, new Date('2026-01-01T11:59:59.999Z'))).toBeNull();
   });
 
+  it('reports known deletion gaps before applying the retention horizon', () => {
+    const input = { ...current, versions: [oldest] };
+    const cutoff = new Date(oldest.supersededAt);
+    expect(selectVersionAsOfDetailed(input, cutoff)).toEqual({ status: 'deleted-at-that-time' });
+    expect(selectVersionAsOfDetailed(input, cutoff, { days: 7, now: new Date('2026-02-01') }))
+      .toEqual({ status: 'deleted-at-that-time' });
+    expect(selectVersionAsOfDetailed(input, new Date(oldest.uploadedAt), { days: 7, now: new Date('2026-02-01') }))
+      .toMatchObject({ status: 'found', version: { objectKey: oldest.objectKey } });
+    expect(selectVersionAsOfDetailed(input, new Date('2025-12-31T12:00:00Z'), { days: 7, now: updateAt }))
+      .toEqual({ status: 'before-history' });
+    expect(selectVersionAsOfDetailed(input, new Date('2025-12-31T12:00:00Z'), { days: 7, now: new Date('2026-02-01') }))
+      .toEqual({ status: 'outside-retention' });
+    expect(selectVersionAsOf(input, new Date(cutoff.getTime() - 1))?.objectKey).toBe(oldest.objectKey);
+    expect(selectVersionAsOf(input, new Date(current.uploadedAt))?.objectKey).toBe(current.objectKey);
+  });
+
+  it('reports pre-current requests as outside retention at zero days', () => {
+    const retention = { days: 0, now: updateAt } as const;
+    expect(selectVersionAsOfDetailed(current, '2026-01-03T11:59:59.999Z', retention))
+      .toEqual({ status: 'outside-retention' });
+    expect(selectVersionAsOfDetailed(current, current.uploadedAt, retention))
+      .toMatchObject({ status: 'found', version: { objectKey: current.objectKey } });
+    expect(selectVersionAsOfDetailed({ ...current, missingSince: updateAt.toISOString() }, updateAt, retention))
+      .toEqual({ status: 'deleted-at-that-time' });
+  });
+
+  it('chooses the greatest upload timestamp in overlapping intervals and breaks ties by object key', () => {
+    const newer = { ...previous, objectKey: 'a-newer', uploadedAt: '2026-01-04T12:00:00.000Z', supersededAt: '2026-01-06T12:00:00.000Z' };
+    const tied = { ...newer, objectKey: 'z-newer' };
+    const cutoff = new Date(newer.uploadedAt);
+    for (const versions of [[newer, tied], [tied, newer]]) {
+      expect(selectVersionAsOf({ ...current, versions }, cutoff)?.objectKey).toBe(newer.objectKey);
+    }
+    expect(selectVersionAsOf({ ...current, versions: [newer] }, new Date(newer.supersededAt))?.objectKey).toBe(current.objectKey);
+  });
+
   it('rejects an invalid asOf or upload timestamp', () => {
     expect(() => selectVersionAsOf(entry, new Date(NaN))).toThrow(RangeError);
     expect(() => selectVersionAsOf({ ...entry, uploadedAt: 'invalid' }, updateAt)).toThrow(RangeError);
@@ -234,6 +271,7 @@ describe('selectVersionAsOf', () => {
 
     expect(selectVersionAsOf(precise, new Date('2026-01-01T00:00:00.000Z'))).toBeNull();
     expect(selectVersionAsOf(precise, new Date('2026-01-01T00:00:00.001Z'))?.objectKey).toBe(current.objectKey);
+    expect(selectVersionAsOfDetailed(precise, '2026-01-01T09:00:00.0004+09:00')).toMatchObject({ status: 'found' });
   });
 });
 

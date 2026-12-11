@@ -12,14 +12,13 @@ import type {
 } from 'r2-vault-contracts';
 import type { Classifier, ClassifierOptions } from './index.js';
 import { CLASSIFIER_RULES } from './rules/index.js';
-import { isSafeLlmClassifyRequest, projectLlmClassifyItem } from './llm-metadata.js';
+import { batchLlmItems, isSafeLlmClassifyRequest, llmParentPath, projectLlmClassifyItem } from './llm-metadata.js';
 import {
   fileExtension,
   globMatchNormalizedPath,
   isPathWithin,
   normalizeClassifierPath,
   parentDirectories,
-  parentPath,
   pathSegments,
   pathSyntax,
 } from './paths.js';
@@ -74,7 +73,6 @@ const INSTALL_EMBEDDED_CONFIG_EXTENSIONS = new Set(['.ini', '.cfg', '.conf']);
 const INSTALL_EMBEDDED_SAVE_DIRECTORY_NAMES = new Set([
   'save', 'saves', 'savegame', 'savegames', 'savedgames', 'profiles', 'playerprofiles',
 ]);
-const LLM_BATCH_SIZE = 100;
 const LLM_TIMEOUT_MS = 30_000;
 
 const PERSONAL_HOME_FOLDERS = ['documents', 'desktop', 'pictures', 'videos', 'music'] as const;
@@ -218,10 +216,9 @@ export function createClassifierImpl(opts: ClassifierOptions): Classifier {
       }
 
       if (opts.llm !== undefined) {
-        const undecidedGroups = groupUndecided(entries, decisions, opts.homeDir);
-        for (let offset = 0; offset < undecidedGroups.length; offset += LLM_BATCH_SIZE) {
-          const batch = undecidedGroups.slice(offset, offset + LLM_BATCH_SIZE);
-          const outcomes = await classifyBatch(opts.llm, batch);
+        const undecidedGroups = groupUndecided(entries, decisions, opts.homeDir, platform);
+        for (const batch of batchLlmItems(undecidedGroups, (group) => group.item)) {
+          const outcomes = await classifyBatch(opts.llm, batch, platform);
           for (const [batchIndex, group] of batch.entries()) {
             const outcome = outcomes.get(batchIndex) ?? fallbackLlmOutcome();
             for (const index of group.indices) {
@@ -426,16 +423,17 @@ function groupUndecided(
   entries: readonly FileEntry[],
   decisions: readonly (Classification | null)[],
   homeDir: string,
+  platform: Platform,
 ): LlmGroup[] {
   const groups = new Map<string, LlmGroup>();
   for (const [index, entry] of entries.entries()) {
     if (decisions[index] !== null) continue;
     const size = Number.isSafeInteger(entry.size) && entry.size >= 0 ? entry.size : 0;
     const item = projectLlmClassifyItem({
-      ext: fileExtension(entry.path),
+      ext: fileExtension(entry.path, platform),
       size,
-      parentDir: parentPath(entry.path),
-    }, homeDir);
+      parentDir: llmParentPath(entry.path, platform),
+    }, homeDir, platform);
     const sizeBand = Math.floor(Math.log2(Math.max(1, size)));
     const key = JSON.stringify([item.ext, item.parentDir, sizeBand]);
     const existing = groups.get(key);
@@ -451,13 +449,14 @@ function groupUndecided(
 async function classifyBatch(
   llm: LlmClient,
   batch: readonly LlmGroup[],
+  platform: Platform,
 ): Promise<Map<number, LlmOutcome>> {
   const fallback = fallbackLlmOutcome();
   const fallbackAll = (): Map<number, LlmOutcome> => new Map(batch.map((_, index) => [index, fallback]));
   let response: unknown;
   try {
     const request: LlmClassifyRequest = { items: batch.map((group) => group.item) };
-    if (!isSafeLlmClassifyRequest(request)) return fallbackAll();
+    if (!isSafeLlmClassifyRequest(request, platform)) return fallbackAll();
     response = await withTimeout(Promise.resolve(llm.classify(request)), LLM_TIMEOUT_MS);
   } catch {
     return fallbackAll();
