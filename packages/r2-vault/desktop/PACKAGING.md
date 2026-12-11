@@ -53,6 +53,8 @@ Apple Developer Program に参加し、Certificates, Identifiers & Profiles か�
 
 Workflow は値をソースに書かず、GitHub Actions の `secrets.*` と `vars.*` から受け取ります。Windows 署名・Azure 署名・macOS 署名は、それぞれ必要な方式だけ登録してください。
 
+ビルドと公開は別ジョブです。Windows / macOS のビルドジョブだけが署名用 Secrets を受け取り、`--publish never` でインストーラー、`latest*.yml`、ブロックマップを Actions artifact に保存します。公開ジョブはタグ push のときだけ動き、artifact をダウンロードして draft release を作ります。公開ジョブはリポジトリを checkout せず、npm スクリプトも実行しません。トップレベルとビルドジョブの権限は `contents: read`、公開ジョブだけ `contents: write` です。
+
 | 用途 | GitHub 登録名 |
 | --- | --- |
 | GitHub Releases へのアップロード | `GITHUB_TOKEN`（Actions が提供） |
@@ -67,10 +69,14 @@ Workflow は値をソースに書かず、GitHub Actions の `secrets.*` と `va
 
 1. `packages/r2-vault/desktop/package.json` の version を更新し、変更をコミットします。
 2. 同じバージョン番号で `r2vault-v<version>` タグを作成して push します。例: `r2vault-v0.1.0`。
-3. `r2-vault desktop release` Workflow が Windows / macOS の成果物を作って GitHub の draft release にアップロードします。
-4. 署名・公証と成果物を確認し、GitHub 上で draft を公開します。draft release は自動更新の利用者には見えないため、公開後に更新確認が可能になります。
+3. `r2-vault desktop release` Workflow の build ジョブが Windows / macOS の成果物と updater metadata を Actions artifact に保存し、release ジョブがそれらを GitHub の draft release に添付します。
+4. 署名・公証、インストーラー、`latest*.yml`、ブロックマップを確認し、GitHub 上で draft を公開します。draft release は自動更新の利用者には見えないため、公開後に更新確認が可能になります。
 
-`workflow_dispatch` での実行は Releases に公開せず、成果物を Actions artifact として保存します。
+`workflow_dispatch` での実行はビルドと artifact の保存までです。release ジョブはタグ push 以外では動かず、Releases には公開しません。
+
+### Action の SHA を更新する
+
+この Workflow の `uses:` は可変タグではなく、40 桁の完全なコミット SHA に固定しています。更新時は各 Action の公式リポジトリで使うリリースのコミット SHA を確認し、`uses:` の SHA と隣の `# vX.Y.Z` コメントを同じ版にそろえてください。`test/packaging.test.ts` で SHA 形式、権限、公開条件、シェルへの式展開がないことを確認し、変更後に desktop の `npx tsc --noEmit`、`npx vitest run`、`npm run build` を実行します。指定バージョン以外の Action SHA を使う場合は、更新理由とリリース版をレビューに記載してください。
 
 ## 自動アップデート
 

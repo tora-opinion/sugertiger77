@@ -7,11 +7,19 @@ import type { BackupResult, DesktopEvent, RunStatus, ScheduleConfig, VaultServic
 
 const HOUR_MS = 60 * 60 * 1_000;
 const MINUTE_MS = 60 * 1_000;
+const BUSY_RECHECK_MS = 5 * MINUTE_MS;
 const NETWORK_RETRY_MS = 15 * MINUTE_MS;
 export const MAX_NETWORK_RETRIES = 3;
 
 interface PersistedSchedulerState {
+  /** Wall-clock time when the backup operation actually began. */
   lastAttemptAt?: string;
+  /** Wall-clock time when that attempt settled, whether it succeeded or failed. */
+  lastCompletedAt?: string;
+  /** Schedule point claimed by the most recently started attempt. */
+  lastScheduledAt?: string;
+  /** Schedule point intentionally skipped before starting (for example, on battery). */
+  lastSkippedAt?: string;
   retryAt?: string;
   retryCount?: number;
 }
@@ -26,7 +34,7 @@ export interface SchedulerDeps {
   dataDir: string;
   isBusy(): boolean;
   isOnBatteryPower(): boolean;
-  runScheduledBackup(): Promise<BackupResult>;
+  runScheduledBackup(onStart: () => Promise<void>): Promise<BackupResult>;
   emit(event: DesktopEvent): void;
   now?: () => Date;
   timers?: SchedulerTimerApi;
@@ -191,6 +199,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   let retryTimer: NodeJS.Timeout | undefined;
   let stopped = true;
   let retryGeneration = 0;
+  let busyRecheckAt: Date | undefined;
 
   async function persistState(): Promise<void> {
     await mkdir(dirname(statePath), { recursive: true });
@@ -222,13 +231,24 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed)
         || (parsed.lastAttemptAt !== undefined && (typeof parsed.lastAttemptAt !== 'string' || !Number.isFinite(Date.parse(parsed.lastAttemptAt))))
+        || (parsed.lastCompletedAt !== undefined && (typeof parsed.lastCompletedAt !== 'string' || !Number.isFinite(Date.parse(parsed.lastCompletedAt))))
+        || (parsed.lastScheduledAt !== undefined && (typeof parsed.lastScheduledAt !== 'string' || !Number.isFinite(Date.parse(parsed.lastScheduledAt))))
+        || (parsed.lastSkippedAt !== undefined && (typeof parsed.lastSkippedAt !== 'string' || !Number.isFinite(Date.parse(parsed.lastSkippedAt))))
         || (parsed.retryAt !== undefined && (typeof parsed.retryAt !== 'string' || !Number.isFinite(Date.parse(parsed.retryAt))))
         || (parsed.retryCount !== undefined && (typeof parsed.retryCount !== 'number'
           || !Number.isInteger(parsed.retryCount) || parsed.retryCount < 1 || parsed.retryCount > MAX_NETWORK_RETRIES))) {
         return;
       }
       state = {
-        ...(typeof parsed.lastAttemptAt === 'string' ? { lastAttemptAt: parsed.lastAttemptAt } : {}),
+        ...(typeof parsed.lastAttemptAt === 'string' && typeof parsed.lastScheduledAt === 'string'
+          ? { lastAttemptAt: parsed.lastAttemptAt }
+          : {}),
+        ...(typeof parsed.lastCompletedAt === 'string' ? { lastCompletedAt: parsed.lastCompletedAt } : {}),
+        ...(typeof parsed.lastScheduledAt === 'string'
+          ? { lastScheduledAt: parsed.lastScheduledAt }
+          // Older state files used lastAttemptAt for the scheduled point.
+          : typeof parsed.lastAttemptAt === 'string' ? { lastScheduledAt: parsed.lastAttemptAt } : {}),
+        ...(typeof parsed.lastSkippedAt === 'string' ? { lastSkippedAt: parsed.lastSkippedAt } : {}),
         ...(typeof parsed.retryAt === 'string' ? { retryAt: parsed.retryAt } : {}),
         ...(typeof parsed.retryCount === 'number' ? { retryCount: parsed.retryCount } : {}),
       };
@@ -238,7 +258,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   }
 
   function latestKnownRunAt(): string | undefined {
-    return laterTimestamp(state.lastAttemptAt, lastBackupAt);
+    return laterTimestamp(state.lastScheduledAt, state.lastSkippedAt, lastBackupAt);
   }
 
   function clearScheduleTimer(): void {
@@ -275,8 +295,11 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     clearScheduleTimer();
     if (stopped || schedule.mode === 'off') return;
     const next = nextRunAtForStatus();
-    if (!next) return;
-    const delay = Math.min(Math.max(next.getTime() - now().getTime(), 0), 24 * HOUR_MS);
+    const nowMs = now().getTime();
+    const scheduleDelay = next ? Math.min(Math.max(next.getTime() - nowMs, 0), 24 * HOUR_MS) : Number.POSITIVE_INFINITY;
+    const busyDelay = busyRecheckAt ? Math.max(busyRecheckAt.getTime() - nowMs, 0) : Number.POSITIVE_INFINITY;
+    const delay = Math.min(scheduleDelay, busyDelay);
+    if (!Number.isFinite(delay)) return;
     scheduleTimer = timers.setTimeout(() => {
       scheduleTimer = undefined;
       void handleScheduledTime().catch(() => scheduleNextTimer());
@@ -293,23 +316,84 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     }
   }
 
+  async function deferBusyAttempt(scheduledAt: Date, retryCount: number): Promise<void> {
+    const recheckAt = new Date(now().getTime() + BUSY_RECHECK_MS);
+    if (retryCount > 0) {
+      state = { ...state, retryAt: recheckAt.toISOString(), retryCount };
+      await persistState();
+      armRetryTimer(recheckAt, scheduledAt, retryCount);
+    } else {
+      // Do not consume the schedule point. A later check uses the latest due
+      // point, so long busy periods coalesce instead of replaying every point.
+      busyRecheckAt = recheckAt;
+    }
+    scheduleNextTimer();
+    await publishStatus();
+  }
+
   async function executeAttempt(scheduledAt: Date, retryCount: number): Promise<void> {
     if (stopped) return;
-    if ((schedule.mode === 'hourly' && deps.isOnBatteryPower()) || deps.isBusy()) {
+    if (deps.isBusy()) {
+      await deferBusyAttempt(scheduledAt, retryCount);
+      return;
+    }
+    if (schedule.mode === 'hourly' && deps.isOnBatteryPower()) {
+      state = { ...state, lastSkippedAt: scheduledAt.toISOString(), retryAt: undefined, retryCount: undefined };
+      busyRecheckAt = undefined;
+      await persistState();
       scheduleNextTimer();
       await publishStatus();
       return;
     }
+
+    let started = false;
+    const previousState = state;
     try {
       await checkPrerequisites();
-      await deps.runScheduledBackup();
-      state = { ...state, retryAt: undefined, retryCount: undefined };
+      if (deps.isBusy()) {
+        await deferBusyAttempt(scheduledAt, retryCount);
+        return;
+      }
+      const markStarted = async (): Promise<void> => {
+        const attemptAt = now().toISOString();
+        state = {
+          ...state,
+          lastAttemptAt: attemptAt,
+          lastScheduledAt: scheduledAt.toISOString(),
+          lastCompletedAt: undefined,
+          retryAt: undefined,
+          retryCount: undefined,
+        };
+        busyRecheckAt = undefined;
+        try {
+          await persistState();
+          started = true;
+        } catch (error) {
+          state = previousState;
+          throw error;
+        }
+      };
+
+      await deps.runScheduledBackup(markStarted);
+      if (!started) throw new Error('Scheduled backup did not report its start.');
+      state = { ...state, lastCompletedAt: now().toISOString(), retryAt: undefined, retryCount: undefined };
       await persistState();
       await publishStatus();
     } catch (error) {
-      if (error instanceof VaultServiceError && error.code === 'busy') return;
+      if (error instanceof VaultServiceError && error.code === 'busy' && !started) {
+        state = previousState;
+        await deferBusyAttempt(scheduledAt, retryCount);
+        return;
+      }
       const failure = safeFailure(error);
       deps.emit({ type: 'backup-failed', message: failure.message, code: failure.code, trigger: 'schedule' });
+      if (started) {
+        state = { ...state, lastCompletedAt: now().toISOString() };
+      } else {
+        // Preflight failures do not count as attempts, but are recorded as a
+        // handled schedule point to avoid replaying the same failure on launch.
+        state = { ...state, lastSkippedAt: scheduledAt.toISOString() };
+      }
       const nextRetryNumber = retryCount + 1;
       const retryAt = failure.code === 'network' ? networkRetryAt(now(), nextRetryNumber) : null;
       if (retryAt) {
@@ -342,8 +426,14 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   async function consumeScheduledTime(scheduledAt: Date): Promise<void> {
     if (stopped || scheduledAt.getTime() <= (parseTimestamp(latestKnownRunAt()) ?? Number.NEGATIVE_INFINITY)) return;
     clearRetryTimer();
-    state = { ...state, lastAttemptAt: scheduledAt.toISOString(), retryAt: undefined, retryCount: undefined };
-    await persistState();
+    if (state.retryAt !== undefined || state.retryCount !== undefined) {
+      state = { ...state, retryAt: undefined, retryCount: undefined };
+      await persistState();
+    }
+    if (deps.isBusy()) {
+      await deferBusyAttempt(scheduledAt, 0);
+      return;
+    }
     await executeAttempt(scheduledAt, 0);
   }
 
@@ -372,7 +462,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
 
       if (state.retryAt && state.retryCount && schedule.mode !== 'off') {
         const retryAt = new Date(state.retryAt);
-        const lastAttempt = state.lastAttemptAt ? new Date(state.lastAttemptAt) : now();
+        const retryScheduledAt = state.lastScheduledAt ?? state.lastSkippedAt;
+        const lastAttempt = retryScheduledAt ? new Date(retryScheduledAt) : now();
         armRetryTimer(retryAt, lastAttempt, state.retryCount);
       } else {
         await catchUp();
@@ -384,12 +475,14 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       stopped = true;
       clearScheduleTimer();
       clearRetryTimer();
+      busyRecheckAt = undefined;
     },
     async onResume() {
       if (stopped) return;
       await catchUp();
       if (state.retryAt && state.retryCount && Date.parse(state.retryAt) <= now().getTime()) {
-        const scheduledAt = state.lastAttemptAt ? new Date(state.lastAttemptAt) : now();
+        const retryScheduledAt = state.lastScheduledAt ?? state.lastSkippedAt;
+        const scheduledAt = retryScheduledAt ? new Date(retryScheduledAt) : now();
         armRetryTimer(now(), scheduledAt, state.retryCount);
       }
       scheduleNextTimer();
@@ -399,6 +492,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       const changed = JSON.stringify(schedule) !== JSON.stringify(nextSchedule);
       schedule = nextSchedule;
       if (changed) {
+        busyRecheckAt = undefined;
         clearRetryTimer();
         state = { ...state, retryAt: undefined, retryCount: undefined };
         await persistState();

@@ -46,6 +46,10 @@ describe('desktop packaging configuration', () => {
     const files = builderConfig.files as unknown[];
     expect(files).toContain('dist/**');
     expect(files).toContain('renderer/**');
+    expect(files).toContain('!renderer/dev-mock.js');
+    expect(files.filter((rule): rule is string => typeof rule === 'string')
+      .filter((rule) => rule === 'renderer/**' || rule === '!renderer/dev-mock.js')
+      .at(-1)).toBe('!renderer/dev-mock.js');
     expect(files).toContain('assets/**');
     expect(files).toContain('package.json');
     expect(files).not.toContain('node_modules/**');
@@ -85,6 +89,32 @@ describe('desktop packaging configuration', () => {
     expect(readFileSync(resolve(desktopDir, 'build', 'icon.icns')).toString('ascii', 0, 4)).toBe('icns');
   });
 
+  it('pins every action to the approved full commit SHA and release comment', () => {
+    const expectedPins = [
+      'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1',
+      'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0',
+      'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2',
+      'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2',
+    ];
+    const jobs = record(workflow.jobs);
+    const uses: string[] = [];
+    const collect = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) collect(item);
+        return;
+      }
+      if (typeof value !== 'object' || value === null) return;
+      const object = value as Record<string, unknown>;
+      if (typeof object.uses === 'string') uses.push(object.uses);
+      for (const nested of Object.values(object)) collect(nested);
+    };
+    collect(jobs);
+    expect(uses).toHaveLength(expectedPins.length);
+    for (const use of uses) expect(use).toMatch(/^[^@]+@[0-9a-f]{40}$/);
+    for (const pin of expectedPins) expect(workflowSource).toContain(`uses: ${pin}`);
+    expect(workflowSource.match(/^\s*uses:/gm)).toHaveLength(expectedPins.length);
+  });
+
   it('runs only by manual dispatch or r2vault release tags and maps secrets through expressions', () => {
     const triggers = record(workflow.on);
     expect(Object.keys(triggers).sort()).toEqual(['push', 'workflow_dispatch']);
@@ -120,12 +150,59 @@ describe('desktop packaging configuration', () => {
     const jobs = record(workflow.jobs);
     const build = record(jobs.build);
     expect(build['runs-on']).toBe('${{ matrix.os }}');
-    expect(record(workflow.permissions).contents).toBe('write');
+    expect(record(workflow.permissions).contents).toBe('read');
+    expect(record(build.permissions).contents).toBe('read');
     const strategy = record(build.strategy);
     const matrix = record(strategy.matrix);
     expect(matrix.os).toEqual(['windows-latest', 'macos-latest']);
     const steps = build.steps as Array<Record<string, unknown>>;
-    expect(steps.some((step) => step.if === "github.event_name == 'workflow_dispatch'" && step.uses === 'actions/upload-artifact@v4')).toBe(true);
-    expect(workflowSource).toContain("github.event_name == 'push' && 'always' || 'never'");
+    const checkout = steps.find((step) => typeof step.uses === 'string' && step.uses.startsWith('actions/checkout@'));
+    expect(record(checkout?.with)['persist-credentials']).toBe(false);
+    const packageSteps = steps.filter((step) => typeof step.run === 'string' && step.run.includes('dist:'));
+    expect(packageSteps).toHaveLength(2);
+    for (const step of packageSteps) expect(step.run).toContain('--publish never');
+    const upload = steps.find((step) => typeof step.uses === 'string' && step.uses.startsWith('actions/upload-artifact@'));
+    expect(upload).toBeDefined();
+    expect(upload?.if).toBeUndefined();
+    expect(record(upload?.with).path).toBe('packages/r2-vault/desktop/release/*');
+
+    const release = record(jobs.release);
+    expect(release['runs-on']).toBe('ubuntu-latest');
+    expect(release.needs).toBe('build');
+    expect(release.if).toContain("github.event_name == 'push'");
+    expect(release.if).toContain("refs/tags/r2vault-v");
+    expect(record(release.permissions).contents).toBe('write');
+    const writeJobs = Object.entries(jobs).filter(([, job]) => record(record(job).permissions).contents === 'write');
+    expect(writeJobs.map(([name]) => name)).toEqual(['release']);
+    const releaseSteps = release.steps as Array<Record<string, unknown>>;
+    const download = releaseSteps.find((step) => typeof step.uses === 'string' && step.uses.startsWith('actions/download-artifact@'));
+    expect(download).toBeDefined();
+    expect(record(download?.with)['merge-multiple']).toBe(true);
+    expect(record(download?.with).pattern).toBe('r2-vault-*');
+    const createRelease = releaseSteps.find((step) => typeof step.run === 'string');
+    expect(createRelease).toBeDefined();
+    expect(createRelease?.run).toContain('gh release create "$TAG" --draft --verify-tag');
+    expect(record(createRelease?.env).TAG).toBe('${{ github.ref_name }}');
+    expect(record(createRelease?.env).GH_TOKEN).toBe('${{ secrets.GITHUB_TOKEN }}');
+    expect(releaseSteps.some((step) => typeof step.uses === 'string' && step.uses.startsWith('actions/checkout@'))).toBe(false);
+    expect(releaseSteps.every((step) => typeof step.run !== 'string' || !/\bnpm\b/.test(step.run))).toBe(true);
+    expect(releaseSteps.every((step) => {
+      const env = typeof step.env === 'object' && step.env !== null ? step.env as Record<string, unknown> : {};
+      return !Object.keys(env).some((name) => name !== 'GH_TOKEN' && securityEnvNames.test(name));
+    })).toBe(true);
+
+    const runs: string[] = [];
+    const collectRuns = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) collectRuns(item);
+        return;
+      }
+      if (typeof value !== 'object' || value === null) return;
+      const object = value as Record<string, unknown>;
+      if (typeof object.run === 'string') runs.push(object.run);
+      for (const nested of Object.values(object)) collectRuns(nested);
+    };
+    collectRuns(jobs);
+    expect(runs.every((run) => !run.includes('${{'))).toBe(true);
   });
 });

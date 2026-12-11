@@ -19,6 +19,7 @@ import type { BackupResult, DesktopEvent, VaultConfig, VaultService } from 'r2-v
 import { registerIpc } from './ipc.js';
 import { createSafeStorageSecretStore } from './safe-storage-store.js';
 import { createScheduler } from './scheduler.js';
+import { quitWhenIdle } from './shutdown.js';
 import { setupAutoUpdate } from './updater.js';
 import type { UpdaterController } from './updater.js';
 
@@ -35,6 +36,10 @@ if (!hasSingleInstanceLock) {
   let updater: UpdaterController | null = null;
   let registeredIpc: ReturnType<typeof registerIpc> | null = null;
   let isQuitting = false;
+  let allowQuit = false;
+  let quitInProgress = false;
+  let osShutdown = false;
+  let quitWaitController: AbortController | undefined;
   let pendingFocus = false;
   let lastBackupAt: string | undefined;
   let runningOperation: 'plan' | 'backup' | 'restore' | null = null;
@@ -217,9 +222,9 @@ if (!hasSingleInstanceLock) {
       dataDir,
       isBusy: () => registeredIpc?.isBusy() ?? false,
       isOnBatteryPower: () => powerMonitor.isOnBatteryPower(),
-      runScheduledBackup: () => {
+      runScheduledBackup: (onStart) => {
         if (!registeredIpc) throw new Error('IPC is not ready.');
-        return registeredIpc.runScheduledBackup();
+        return registeredIpc.runScheduledBackup(onStart);
       },
       emit: (event) => registeredIpc?.emit(event),
     });
@@ -245,15 +250,54 @@ if (!hasSingleInstanceLock) {
     powerMonitor.on('on-ac', () => { void scheduler?.onResume().catch(() => undefined); });
   }
 
+  function cleanupBeforeExit(): void {
+    scheduler?.stop();
+    updater?.dispose();
+    registeredIpc?.dispose();
+  }
+
+  function waitForIdleThenQuit(): void {
+    quitInProgress = true;
+    const controller = new AbortController();
+    quitWaitController = controller;
+    scheduler?.stop();
+    void quitWhenIdle({
+      isBusy: () => registeredIpc?.isBusy() ?? false,
+      abort: () => registeredIpc?.cancelActive(),
+      signal: controller.signal,
+      quit: () => {
+        autoUpdater.autoInstallOnAppQuit = !osShutdown;
+        allowQuit = true;
+        app.quit();
+      },
+    }).finally(() => {
+      quitInProgress = false;
+      quitWaitController = undefined;
+    });
+  }
+
   app.on('second-instance', () => {
     if (mainWindow) showWindow();
     else pendingFocus = true;
   });
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
     isQuitting = true;
-    scheduler?.stop();
-    updater?.dispose();
-    registeredIpc?.dispose();
+    if (allowQuit || osShutdown) {
+      cleanupBeforeExit();
+      return;
+    }
+    event.preventDefault();
+    // electron-updater observes before-quit even when another listener prevents
+    // it, so defer its auto-install flag until the grace period has ended.
+    autoUpdater.autoInstallOnAppQuit = false;
+    if (quitInProgress) return;
+    waitForIdleThenQuit();
+  });
+  powerMonitor.on('shutdown', () => {
+    osShutdown = true;
+    autoUpdater.autoInstallOnAppQuit = false;
+    registeredIpc?.cancelActive();
+    quitWaitController?.abort();
   });
   app.on('activate', () => {
     if (mainWindow) showWindow();

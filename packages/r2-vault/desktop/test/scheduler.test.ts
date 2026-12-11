@@ -1,9 +1,9 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { VaultServiceError } from 'r2-vault-client';
-import type { VaultService } from 'r2-vault-client';
+import type { ScheduleConfig, VaultService } from 'r2-vault-client';
 import { createScheduler, latestRunAt, MAX_NETWORK_RETRIES, missedRunAt, networkRetryAt, nextRunAt } from '../src/main/scheduler.js';
 
 const originalTimezone = process.env.TZ;
@@ -14,6 +14,34 @@ afterAll(() => {
   else process.env.TZ = originalTimezone;
 });
 afterEach(() => { vi.useRealTimers(); });
+
+function scheduledService(schedule: ScheduleConfig, lastBackupAt: string): VaultService {
+  const result = {
+    startedAt: lastBackupAt,
+    finishedAt: lastBackupAt,
+    uploaded: 0,
+    failed: [],
+    retainedVersionBytes: 0,
+    warnings: [],
+  };
+  return {
+    getConfig: vi.fn(async () => ({
+      apiUrl: 'https://example.invalid', retentionDays: 0 as const, roots: 'all' as const,
+      exclude: [], include: [], schedule,
+    })),
+    getStatus: vi.fn(async () => ({ running: null, lastBackup: result })),
+    getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
+    hasKey: vi.fn(async () => true),
+    getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
+  } as unknown as VaultService;
+}
+
+function successfulScheduledBackup<T>(result: T) {
+  return vi.fn(async (onStart: () => Promise<void>) => {
+    await onStart();
+    return result;
+  });
+}
 
 describe('nextRunAt', () => {
   it('turns off scheduling and rounds hourly runs to the next local hour', () => {
@@ -97,7 +125,7 @@ describe('scheduler timer', () => {
       hasKey: vi.fn(async () => true),
       getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
     } as unknown as VaultService;
-    const runScheduledBackup = vi.fn(async () => result);
+    const runScheduledBackup = successfulScheduledBackup(result);
     const scheduler = createScheduler({
       service,
       dataDir,
@@ -135,7 +163,7 @@ describe('scheduler timer', () => {
       hasKey: vi.fn(async () => true),
       getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
     } as unknown as VaultService;
-    const runScheduledBackup = vi.fn(async () => result);
+    const runScheduledBackup = successfulScheduledBackup(result);
     const statuses: Array<() => void> = [];
     const scheduler = createScheduler({
       service,
@@ -183,7 +211,7 @@ describe('scheduler timer', () => {
       hasKey: vi.fn(async () => true),
       getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
     } as unknown as VaultService;
-    const runScheduledBackup = vi.fn(async () => result);
+    const runScheduledBackup = successfulScheduledBackup(result);
     const statuses: Array<() => void> = [];
     const scheduler = createScheduler({
       service,
@@ -226,7 +254,10 @@ describe('scheduler timer', () => {
       hasKey: vi.fn(async () => true),
       getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
     } as unknown as VaultService;
-    const runScheduledBackup = vi.fn(async () => { throw new VaultServiceError('network', 'Network unavailable.'); });
+    const runScheduledBackup = vi.fn(async (onStart: () => Promise<void>) => {
+      await onStart();
+      throw new VaultServiceError('network', 'Network unavailable.');
+    });
     const events: unknown[] = [];
     const statusWaiters: Array<() => void> = [];
     const waitForStatus = () => new Promise<void>((resolve) => { statusWaiters.push(resolve); });
@@ -262,6 +293,157 @@ describe('scheduler timer', () => {
       expect(runScheduledBackup).toHaveBeenCalledTimes(5);
     } finally {
       scheduler.stop();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a due point pending while busy, then starts it once and records start separately from completion', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-04-12T10:59:00-04:00'));
+    const dataDir = await mkdtemp(join(tmpdir(), 'r2-vault-busy-'));
+    const result = {
+      startedAt: '2026-04-12T15:05:00.000Z', finishedAt: '2026-04-12T15:05:01.000Z',
+      uploaded: 1, failed: [], retainedVersionBytes: 0, warnings: [],
+    };
+    const service = scheduledService({ mode: 'daily', time: '11:00' }, '2026-04-11T16:00:00.000Z');
+    let busy = true;
+    let runReturned = false;
+    let signalCompletionStatus!: () => void;
+    const runScheduledBackup = vi.fn(async (onStart: () => Promise<void>) => {
+      await onStart();
+      runReturned = true;
+      return result;
+    });
+    const scheduler = createScheduler({
+      service,
+      dataDir,
+      isBusy: () => busy,
+      isOnBatteryPower: () => false,
+      runScheduledBackup,
+      emit: (event) => {
+        if (runReturned && event.type === 'status') signalCompletionStatus();
+      },
+    });
+    try {
+      await scheduler.start();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(runScheduledBackup).not.toHaveBeenCalled();
+      const pendingState = await readFile(join(dataDir, 'scheduler-state.json'), 'utf8').catch(() => '{}');
+      expect(JSON.parse(pendingState)).not.toHaveProperty('lastAttemptAt');
+
+      busy = false;
+      const completionStatus = new Promise<void>((resolve) => { signalCompletionStatus = resolve; });
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await completionStatus;
+      await scheduler.onResume();
+      expect(runScheduledBackup).toHaveBeenCalledTimes(1);
+      const state = JSON.parse(await readFile(join(dataDir, 'scheduler-state.json'), 'utf8')) as Record<string, unknown>;
+      expect(state.lastAttemptAt).toBe('2026-04-12T15:05:00.000Z');
+      expect(state.lastScheduledAt).toBe('2026-04-12T15:00:00.000Z');
+      expect(state.lastCompletedAt).toBe('2026-04-12T15:05:00.000Z');
+    } finally {
+      scheduler.stop();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('coalesces busy hourly points and runs the latest one after the next point passes', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-04-12T10:59:00-04:00'));
+    const dataDir = await mkdtemp(join(tmpdir(), 'r2-vault-busy-hourly-'));
+    const result = {
+      startedAt: '2026-04-12T16:05:00.000Z', finishedAt: '2026-04-12T16:05:01.000Z',
+      uploaded: 1, failed: [], retainedVersionBytes: 0, warnings: [],
+    };
+    const service = scheduledService({ mode: 'hourly' }, '2026-04-12T14:30:00.000Z');
+    let busy = true;
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    let scheduledPointAtStart: unknown;
+    let runReturned = false;
+    let signalCompletion!: () => void;
+    const completion = new Promise<void>((resolve) => { signalCompletion = resolve; });
+    const runScheduledBackup = vi.fn(async (onStart: () => Promise<void>) => {
+      await onStart();
+      const persisted = JSON.parse(await readFile(join(dataDir, 'scheduler-state.json'), 'utf8')) as Record<string, unknown>;
+      scheduledPointAtStart = persisted.lastScheduledAt;
+      signalStarted();
+      runReturned = true;
+      return result;
+    });
+    const scheduler = createScheduler({
+      service,
+      dataDir,
+      isBusy: () => busy,
+      isOnBatteryPower: () => false,
+      runScheduledBackup,
+      emit: (event) => {
+        if (runReturned && event.type === 'status') signalCompletion();
+      },
+    });
+    try {
+      await scheduler.start();
+      await vi.advanceTimersByTimeAsync(62 * 60_000);
+      expect(runScheduledBackup).not.toHaveBeenCalled();
+      busy = false;
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      await started;
+      await completion;
+      expect(runScheduledBackup).toHaveBeenCalledTimes(1);
+      expect(scheduledPointAtStart).toBe('2026-04-12T16:00:00.000Z');
+    } finally {
+      scheduler.stop();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not replay a start that was persisted immediately before a process restart', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-04-12T10:59:00-04:00'));
+    const dataDir = await mkdtemp(join(tmpdir(), 'r2-vault-restart-started-'));
+    const result = {
+      startedAt: '2026-04-12T15:00:00.000Z', finishedAt: '2026-04-12T15:00:01.000Z',
+      uploaded: 1, failed: [], retainedVersionBytes: 0, warnings: [],
+    };
+    const service = scheduledService({ mode: 'daily', time: '11:00' }, '2026-04-11T16:00:00.000Z');
+    let signalStarted!: () => void;
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    const runScheduledBackup = vi.fn(async (onStart: () => Promise<void>) => {
+      await onStart();
+      signalStarted();
+      return new Promise<typeof result>(() => undefined);
+    });
+    const first = createScheduler({
+      service,
+      dataDir,
+      isBusy: () => false,
+      isOnBatteryPower: () => false,
+      runScheduledBackup,
+      emit: () => undefined,
+    });
+    const restarted = createScheduler({
+      service,
+      dataDir,
+      isBusy: () => false,
+      isOnBatteryPower: () => false,
+      runScheduledBackup,
+      emit: () => undefined,
+    });
+    try {
+      await first.start();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await started;
+      expect(runScheduledBackup).toHaveBeenCalledTimes(1);
+      const persisted = JSON.parse(await readFile(join(dataDir, 'scheduler-state.json'), 'utf8')) as Record<string, unknown>;
+      expect(persisted.lastAttemptAt).toBe('2026-04-12T15:00:00.000Z');
+      expect(persisted).not.toHaveProperty('lastCompletedAt');
+
+      first.stop();
+      await restarted.start();
+      expect(runScheduledBackup).toHaveBeenCalledTimes(1);
+    } finally {
+      first.stop();
+      restarted.stop();
       await rm(dataDir, { recursive: true, force: true });
     }
   });
