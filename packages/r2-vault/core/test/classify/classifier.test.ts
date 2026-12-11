@@ -398,7 +398,7 @@ describe('classifier', () => {
       'Users/~/Library',
       'home/~/.config',
       'Games/IndieGame/saves',
-      'Users/~/docs',
+      '~/docs',
       'Users/~/Documents/AliceData',
     ]);
     for (const value of ['Bob', 'Carol', 'dave', 'erin', 'Frank', 'NAS', 'share', ...filenames]) {
@@ -421,35 +421,42 @@ describe('classifier', () => {
   });
 
   it.each([
-    ['macOS Notes', '/Users/alice', '/Users/alice/Notes/report\\final\\v2.txt', '~/Notes', '.txt', ['report', 'final', 'v2']],
-    ['Linux home folder', '/home/bob', '/home/bob/a\\b/file.txt', '~/a_b', '.txt', ['file']],
-    ['POSIX final dot', '/home/bob', '/home/bob/a\\b/name\\with.dot\\file.txt', '~/a_b', '.txt', ['name', 'with', 'dot', 'file']],
-    ['relative filename', '/home/bob', '\\report\\final.txt', '.', '.txt', ['report', 'final']],
-    ['triple-leading backslashes with a valid extension', '/home/bob', '\\'.repeat(3) + 'report\\part\\final\\v2.txt', '.', '.txt', ['report', 'part', 'final', 'v2']],
-    ['triple-leading backslashes with a trailing backslash', '/home/bob', '\\'.repeat(3) + 'report\\part\\final\\v2.private\\', '.', '', ['report', 'part', 'final', 'v2', 'private']],
-    ['UNC-like server without a share', '/home/bob', '\\\\server', '.', '', ['server']],
-    ['UNC-like dotted server without a share', '/home/bob', '\\\\server.zzz', '.', '.zzz', ['server']],
-    ['UNC-like dot-dot share', '/home/bob', '\\\\server\\..\\private\\stem.txt', '.', '.txt', ['private', 'stem']],
-    ['UNC-like share containing a colon', '/home/bob', '\\\\server\\bad:share\\private\\stem.txt', '.', '.txt', ['private', 'stem']],
-    ['UNC-like server containing whitespace', '/home/bob', '\\\\bad server\\share\\private\\stem.txt', '.', '.txt', ['private', 'stem']],
-    ['UNC-like server containing an asterisk', '/home/bob', '\\\\bad*host\\share\\private\\stem.zzz', '.', '.zzz', ['bad*host', 'share', 'private', 'stem']],
-    ['home-relative path', '/home/bob', '~/a\\b/report\\final.TXT', '~/a_b', '.txt', ['report', 'final']],
-    ['POSIX outside home', '/home/bob', '/home/alice/arc\\hive/report\\final.txt', 'home/~/arc_hive', '.txt', ['alice', 'report', 'final']],
-    ['POSIX extension containing a backslash', '/home/bob', '/arc/report.dot\\final', 'arc', '', ['report', 'dot', 'final']],
-    ['POSIX extension with lookalike Unicode', '/home/bob', '/arc/report\\final.\u212a', 'arc', '', ['report', 'final']],
-    ['Windows drive', 'C:\\Users\\Alice', 'C:\\Users\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['Alice']],
-    ['Windows extended drive', 'C:\\Users\\Alice', '\\\\?\\C:\\Users\\Alice\\x.txt', '~', '.txt', ['Alice']],
-    ['Windows extended device drive with mixed slashes', 'C:\\Users\\Alice', '\\\\./C:\\Users\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['Alice']],
-    ['Windows UNC', '\\\\NAS\\share\\Alice', '\\\\NAS\\share\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['NAS', 'share', 'Alice']],
-    ['Windows UNC with mixed slashes', '\\\\NAS\\share\\Alice', '\\\\NAS/share\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['NAS', 'share', 'Alice']],
-    ['Windows UNC with a dotted server and Unicode share', '/home/bob', '\\\\server.local\\資料-1.0 Backup_$\\Notes\\stem.txt', 'Notes', '.txt', ['server.local', 'Backup', 'stem']],
-    ['Windows extended UNC', '\\\\NAS\\share\\Alice', '\\\\?\\UNC\\NAS\\share\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['NAS', 'share', 'Alice']],
-    ['Windows outside home', 'C:\\Users\\Alice', 'D:/Users/Bob/Notes/x.txt', 'Users/~/Notes', '.txt', ['Bob']],
-  ] as const)('projects true basename metadata for %s', async (_label, homeDir, path, parentDir, ext, privateParts) => {
+    ['macOS Notes', 'darwin', '/Users/alice', '/Users/alice/Notes/report\\final\\v2.txt', '~/Notes', '.txt', ['report', 'final', 'v2']],
+    ['macOS Notes with a double slash', 'darwin', '/Users/alice', '//Users/alice/Notes/file.txt', '~/Notes', '.txt', ['alice', 'file']],
+    ['macOS double-slash path outside home', 'darwin', '/Users/alice', '//server/share/Notes/file.txt', 'server/share/Notes', '.txt', ['file']],
+    ['macOS literal UNC-shaped basename', 'darwin', '/Users/alice', '\\\\server\\share\\foo.zzz', '.', '.zzz', ['server', 'share', 'foo']],
+    ['Linux home folder', 'darwin', '/home/bob', '/home/bob/a\\b/file.txt', '~/a_b', '.txt', ['file']],
+    ['POSIX final dot', 'darwin', '/home/bob', '/home/bob/a\\b/name\\with.dot\\file.txt', '~/a_b', '.txt', ['name', 'with', 'dot', 'file']],
+    ['relative filename', 'darwin', '/home/bob', '\\report\\final.txt', '.', '.txt', ['report', 'final']],
+    ['triple-leading backslashes with a valid extension', 'darwin', '/home/bob', '\\'.repeat(3) + 'report\\part\\final\\v2.txt', '.', '.txt', ['report', 'part', 'final', 'v2']],
+    ['triple-leading backslashes with a trailing backslash', 'darwin', '/home/bob', '\\'.repeat(3) + 'report\\part\\final\\v2.private\\', '.', '', ['report', 'part', 'final', 'v2', 'private']],
+    ['UNC-like server without a share', 'darwin', '/home/bob', '\\\\server', '.', '', ['server']],
+    ['UNC-like dotted server without a share', 'darwin', '/home/bob', '\\\\server.zzz', '.', '.zzz', ['server']],
+    ['UNC-like dot-dot share', 'darwin', '/home/bob', '\\\\server\\..\\private\\stem.txt', '.', '.txt', ['private', 'stem']],
+    ['UNC-like share containing a colon', 'darwin', '/home/bob', '\\\\server\\bad:share\\private\\stem.txt', '.', '.txt', ['private', 'stem']],
+    ['UNC-like server containing whitespace', 'darwin', '/home/bob', '\\\\bad server\\share\\private\\stem.txt', '.', '.txt', ['private', 'stem']],
+    ['UNC-like server containing an asterisk', 'darwin', '/home/bob', '\\\\bad*host\\share\\private\\stem.zzz', '.', '.zzz', ['bad*host', 'share', 'private', 'stem']],
+    ['home-relative path', 'darwin', '/home/bob', '~/a\\b/report\\final.TXT', '~/a_b', '.txt', ['report', 'final']],
+    ['POSIX outside home', 'darwin', '/home/bob', '/home/alice/arc\\hive/report\\final.txt', 'home/~/arc_hive', '.txt', ['alice', 'report', 'final']],
+    ['POSIX extension containing a backslash', 'darwin', '/home/bob', '/arc/report.dot\\final', 'arc', '', ['report', 'dot', 'final']],
+    ['POSIX extension with lookalike Unicode', 'darwin', '/home/bob', '/arc/report\\final.\u212a', 'arc', '', ['report', 'final']],
+    ['Windows drive', 'win32', 'C:\\Users\\Alice', 'C:\\Users\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['Alice']],
+    ['Windows extended drive', 'win32', 'C:\\Users\\Alice', '\\\\?\\C:\\Users\\Alice\\x.txt', '~', '.txt', ['Alice']],
+    ['Windows extended device drive with mixed slashes', 'win32', 'C:\\Users\\Alice', '\\\\./C:\\Users\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['Alice']],
+    ['Windows UNC', 'win32', '\\\\NAS\\share\\Alice', '\\\\NAS\\share\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['NAS', 'share', 'Alice']],
+    ['Windows UNC with mixed slashes', 'win32', '\\\\NAS\\share\\Alice', '\\\\NAS/share\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['NAS', 'share', 'Alice']],
+    ['UNC with repeated server separator', 'win32', '/home/bob', '\\\\nas\\\\CustomerShare\\Alice\\Project\\x.txt', '~/Project', '.txt', ['nas', 'CustomerShare', 'Alice']],
+    ['UNC with slash-backslash prefix', 'win32', '/home/bob', '/\\nas\\CustomerShare\\Alice\\Project\\x.txt', '~/Project', '.txt', ['nas', 'CustomerShare', 'Alice']],
+    ['UNC with backslash-slash prefix', 'win32', '/home/bob', '\\/nas/CustomerShare/Alice/Project/x.txt', '~/Project', '.txt', ['nas', 'CustomerShare', 'Alice']],
+    ['malformed UNC with a mixed prefix', 'win32', '/home/bob', '/\\nas\\..\\Alice\\Project\\x.txt', '.', '.txt', ['nas', 'Alice', 'Project']],
+    ['Windows UNC with a dotted server and Unicode share', 'win32', '/home/bob', '\\\\server.local\\資料-1.0 Backup_$\\user-folder\\Notes\\stem.txt', '~/Notes', '.txt', ['server.local', 'Backup', 'stem', 'user-folder']],
+    ['Windows extended UNC', 'win32', '\\\\NAS\\share\\Alice', '\\\\?\\UNC\\NAS\\share\\Alice\\Notes\\x.txt', '~/Notes', '.txt', ['NAS', 'share', 'Alice']],
+    ['Windows outside home', 'win32', 'C:\\Users\\Alice', 'D:/Users/Bob/Notes/x.txt', 'Users/~/Notes', '.txt', ['Bob']],
+  ] as const)('projects true basename metadata for %s', async (_label, platform, homeDir, path, parentDir, ext, privateParts) => {
     const classify = vi.fn(async (_request: LlmClassifyRequest): Promise<LlmClassifyResponse> => ({
       results: [{ index: 0, verdict: 'keep', confidence: 0.9 }],
     }));
-    const results = await createClassifier({ platform: 'darwin', homeDir, llm: { classify } })
+    const results = await createClassifier({ platform, homeDir, llm: { classify } })
       .classify([entry(path)]);
 
     expect(results[0]).toMatchObject({ reason: 'llm', verdict: 'keep' });
@@ -458,11 +465,11 @@ describe('classifier', () => {
     for (const privatePart of privateParts) expect(serialized).not.toContain(privatePart);
   });
 
-  it.each([false, true])('keeps UNC and POSIX double-slash metadata distinct (reversed = %s)', async (reverse) => {
-    const paths = ['\\\\nas\\share\\notes\\x.zzz', '//nas/share/notes/y.zzz'];
+  it.each([false, true])('masks both UNC separator styles and preserves result order (reversed = %s)', async (reverse) => {
+    const paths = ['\\\\nas\\share\\user-one\\notes\\x.zzz', '//nas/share/user-two/project/y.zzz'];
     const items = [
-      { parentDir: 'notes', ext: '.zzz', size: 7 },
-      { parentDir: 'nas/share/notes', ext: '.zzz', size: 7 },
+      { parentDir: '~/notes', ext: '.zzz', size: 7 },
+      { parentDir: '~/project', ext: '.zzz', size: 7 },
     ];
     if (reverse) {
       paths.reverse();
@@ -475,7 +482,7 @@ describe('classifier', () => {
       ],
     }));
 
-    const results = await createClassifier({ platform: 'darwin', homeDir: '/Users/alice', llm: { classify } })
+    const results = await createClassifier({ platform: 'win32', homeDir: '/Users/alice', llm: { classify } })
       .classify(paths.map((path) => entry(path)));
 
     expect(classify).toHaveBeenCalledExactlyOnceWith({ items });

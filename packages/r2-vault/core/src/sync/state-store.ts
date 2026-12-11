@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { TextDecoder } from 'node:util';
 
@@ -7,18 +7,23 @@ import { TextDecoder } from 'node:util';
 // この端末が過去にアップロード/確認したことのあるパス(knownPaths)を覚えておく。
 // 署名は司令塔が固定済み（J4=同期エンジンがこの署名に依存している）。署名を変えず、中身だけ実装すること。
 
+export type StateRecoveryReason = 'invalid-json' | 'invalid-schema';
+
 export interface SyncState {
   version: 1;
   /** この端末が過去にアップロードまたは確認したパス（マニフェストのキーと同じ表記）。重複なし、辞書順。 */
   knownPaths: string[];
   updatedAt: string; // ISO8601
+  recovered?: true;
+  recoveryReason?: StateRecoveryReason;
 }
 
 export interface SyncStateStore {
-  /** 保存済みの状態。無い/壊れている場合は**空の状態**を返す（フェイルセーフ: knownPathsが空なら何も「消えた」扱いにならない）。 */
+  /** Returns empty state for ENOENT or after quarantining corrupt data. Other I/O errors abort. */
   load(): Promise<SyncState>;
   /** 原子的に保存する（途中で落ちても旧状態か新状態のどちらかが読める）。 */
   save(state: SyncState): Promise<void>;
+  acquireLock?(): Promise<() => Promise<void>>;
 }
 
 export function emptySyncState(now?: Date): SyncState {
@@ -94,19 +99,151 @@ export function createMemoryStateStore(initial?: SyncState): SyncStateStore {
   };
 }
 
-/** JSONファイル実装。親ディレクトリが無ければ作る。一時ファイルに書いてから rename で原子的に置き換える。壊れたJSON・形式違いは空状態として扱う（例外にしない）。 */
-export function createFileStateStore(filePath: string): SyncStateStore {
-  const targetPath = resolve(filePath);
+const LOCK_STALE_MS = 10 * 60_000;
+
+async function lockStat(path: string) {
+  try {
+    return await stat(path);
+  } catch (error) {
+    if (ioCode(error) !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+async function openReclaimLock(path: string) {
+  try {
+    return await open(path, 'wx', 0o600);
+  } catch (error) {
+    if (ioCode(error) !== 'EEXIST') throw error;
+    const observed = await lockStat(path);
+    if (observed && Date.now() - observed.mtimeMs < LOCK_STALE_MS) throw new Error('Sync state is locked');
+    if (observed) await rm(path, { force: true });
+    return open(path, 'wx', 0o600);
+  }
+}
+
+function ioCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+async function syncDirectory(directory: string): Promise<void> {
+  // Windows does not support opening a directory handle for fsync via Node.
+  if (process.platform === 'win32') return;
+  try {
+    const handle = await open(directory, 'r');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if (!['EINVAL', 'ENOTSUP', 'ENOSYS', 'EBADF'].includes(ioCode(error) ?? '')) throw error;
+  }
+}
+
+/**
+ * Pass createFileStateStore(dir, scope) as createSyncEngine({ ..., stateStore }).
+ * Use a stable scope per account and local sync configuration. The one-argument
+ * overload accepts a complete file path for existing callers.
+ */
+export function createFileStateStore(filePath: string, scope?: string): SyncStateStore {
+  const targetPath = scope === undefined ? resolve(filePath)
+    : resolve(filePath, `sync-${createHash('sha256').update(scope).digest('hex')}.json`);
   const targetDirectory = dirname(targetPath);
+  const lockPath = `${targetPath}.lock`;
+  const reclaimPath = `${lockPath}.reclaim`;
   const decoder = new TextDecoder('utf-8', { fatal: true });
 
+  async function withReclaimLock<T>(operation: () => Promise<T>): Promise<T> {
+    const reclaim = await openReclaimLock(reclaimPath);
+    try {
+      return await operation();
+    } finally {
+      await reclaim.close();
+      await rm(reclaimPath, { force: true });
+    }
+  }
+
+  async function quarantine(reason: StateRecoveryReason): Promise<SyncState> {
+    try {
+      await rename(targetPath, `${targetPath}.corrupt-${Date.now()}-${randomUUID()}`);
+    } catch (error) {
+      if (ioCode(error) !== 'ENOENT') throw error;
+    }
+    return { ...emptySyncState(), recovered: true, recoveryReason: reason };
+  }
+
   return {
-    async load() {
+    async acquireLock() {
+      await mkdir(targetDirectory, { recursive: true });
+      const contents = JSON.stringify({ pid: process.pid, timestamp: Date.now(), token: randomUUID() });
+      const claim = async () => open(lockPath, 'wx', 0o600);
+      let file;
       try {
-        const contents = decoder.decode(await readFile(targetPath));
-        return normalizeSyncState(JSON.parse(contents));
+        file = await claim();
+      } catch (error) {
+        if (ioCode(error) !== 'EEXIST') throw error;
+        // Serialize stale reclamation among contenders. A live owner renews
+        // the lock mtime and the second check runs under the reclamation lock.
+        const observed = await lockStat(lockPath);
+        if (observed && Date.now() - observed.mtimeMs < LOCK_STALE_MS) throw new Error('Sync state is locked');
+        file = await withReclaimLock(async () => {
+          const current = await lockStat(lockPath);
+          if (current && Date.now() - current.mtimeMs < LOCK_STALE_MS) throw new Error('Sync state is locked');
+          if (current) await rm(lockPath, { force: true });
+          return claim();
+        });
+      }
+
+      try {
+        await file.writeFile(contents, 'utf8');
+      } catch (error) {
+        await file.close();
+        await rm(lockPath, { force: true });
+        throw error;
+      }
+      // This lease has no fencing. An event loop paused past the stale interval
+      // can resume running operations after another owner has claimed the lock.
+      const heartbeat = setInterval(() => {
+        const time = new Date();
+        void file.utimes(time, time).catch(() => undefined);
+      }, LOCK_STALE_MS / 4);
+      heartbeat.unref();
+      return async () => {
+        clearInterval(heartbeat);
+        try {
+          await file.close();
+          await withReclaimLock(async () => {
+            const current = await readFile(lockPath, 'utf8').catch((error: unknown) => {
+              if (ioCode(error) !== 'ENOENT') throw error;
+              return undefined;
+            });
+            if (current === contents) await rm(lockPath, { force: true });
+          });
+        } catch {
+          // Release is best-effort. With the heartbeat stopped, a lock left
+          // behind by a competing reclaim or I/O error can expire normally.
+        }
+      };
+    },
+    async load() {
+      let contents: Buffer;
+      try {
+        contents = await readFile(targetPath);
+      } catch (error) {
+        if (ioCode(error) === 'ENOENT') return emptySyncState();
+        throw error;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(decoder.decode(contents));
       } catch {
-        return emptySyncState();
+        return quarantine('invalid-json');
+      }
+      try {
+        return normalizeSyncState(parsed);
+      } catch {
+        return quarantine('invalid-schema');
       }
     },
     async save(state) {
@@ -118,10 +255,12 @@ export function createFileStateStore(filePath: string): SyncStateStore {
         try {
           try {
             await file.writeFile(contents, 'utf8');
+            await file.sync();
           } finally {
             await file.close();
           }
           await rename(temporaryPath, targetPath);
+          await syncDirectory(targetDirectory);
         } catch (error) {
           await rm(temporaryPath, { force: true });
           throw error;

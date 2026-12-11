@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,7 +11,7 @@ import {
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...actual, mkdir: vi.fn(actual.mkdir), rename: vi.fn(actual.rename) };
+  return { ...actual, mkdir: vi.fn(actual.mkdir), open: vi.fn(actual.open), readFile: vi.fn(actual.readFile), rename: vi.fn(actual.rename) };
 });
 
 const tempDirs: string[] = [];
@@ -35,6 +35,8 @@ function expectEmptyState(state: SyncState): void {
 afterEach(async () => {
   vi.mocked(mkdir).mockClear();
   vi.mocked(rename).mockReset();
+  vi.mocked(open).mockReset();
+  vi.mocked(readFile).mockReset();
   await Promise.all(tempDirs.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
@@ -90,10 +92,10 @@ describe('createFileStateStore', () => {
     expect(await createFileStateStore(filePath).load()).toEqual(makeState('a', 'z'));
   });
 
-  it('returns empty state when the state path cannot be read as a file', async () => {
+  it('aborts when the state path cannot be read as a file', async () => {
     const filePath = join(await makeTempDir(), 'sync.json');
     await mkdir(filePath);
-    expectEmptyState(await createFileStateStore(filePath).load());
+    await expect(createFileStateStore(filePath).load()).rejects.toMatchObject({ code: 'EISDIR' });
   });
 
   it.each([
@@ -112,7 +114,15 @@ describe('createFileStateStore', () => {
   ])('returns empty state for %s', async (_label, contents) => {
     const filePath = join(await makeTempDir(), 'sync.json');
     await writeFile(filePath, contents);
-    expectEmptyState(await createFileStateStore(filePath).load());
+    const store = createFileStateStore(filePath);
+    const { recovered, recoveryReason, ...state } = await store.load();
+    expectEmptyState(state);
+    expect(recovered).toBe(true);
+    expect(recoveryReason).toBe(['broken JSON', 'empty file'].includes(_label) ? 'invalid-json' : 'invalid-schema');
+    const quarantined = await readdir(dirname(filePath));
+    expect(quarantined).toEqual([expect.stringMatching(/^sync\.json\.corrupt-\d+-/)]);
+    expect(await readFile(join(dirname(filePath), quarantined[0]!), 'utf8')).toBe(contents);
+    expectEmptyState(await store.load());
   });
 
   it('returns empty state for invalid UTF-8 that would otherwise parse after replacement', async () => {
@@ -123,7 +133,7 @@ describe('createFileStateStore', () => {
       Buffer.from(`path"],"updatedAt":"${updatedAt}"}`),
     ]);
     await writeFile(filePath, contents);
-    expectEmptyState(await createFileStateStore(filePath).load());
+    expect(await createFileStateStore(filePath).load()).toMatchObject({ knownPaths: [], recovered: true, recoveryReason: 'invalid-json' });
   });
 
   it('accepts an ISO timestamp with an offset', async () => {
@@ -175,6 +185,136 @@ describe('createFileStateStore', () => {
     await store.save(makeState('keep'));
     await expect(store.save(invalidState as unknown as SyncState)).rejects.toThrow(TypeError);
     expect(await store.load()).toEqual(makeState('keep'));
+  });
+
+  it('syncs and closes the temporary file before renaming it', async () => {
+    const filePath = join(await makeTempDir(), 'sync.json');
+    const events: string[] = [];
+    const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    vi.mocked(open).mockImplementation(async (...args) => {
+      const handle = await actual.open(...args);
+      const directory = args[1] === 'r';
+      const write = handle.writeFile.bind(handle);
+      vi.spyOn(handle, 'writeFile').mockImplementation((...params) => {
+        events.push('write');
+        return write(...params);
+      });
+      const sync = handle.sync.bind(handle);
+      vi.spyOn(handle, 'sync').mockImplementation(async () => {
+        events.push(directory ? 'sync-dir' : 'sync-file');
+        await sync();
+      });
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, 'close').mockImplementation(async () => {
+        events.push(directory ? 'close-dir' : 'close-file');
+        await close();
+      });
+      return handle;
+    });
+    vi.mocked(rename).mockImplementationOnce(async (...args) => {
+      events.push('rename');
+      await actual.rename(...args);
+    });
+    await createFileStateStore(filePath).save(makeState('keep'));
+    expect(events).toEqual([
+      'write', 'sync-file', 'close-file', 'rename',
+      ...(process.platform === 'win32' ? [] : ['sync-dir', 'close-dir']),
+    ]);
+  });
+
+  it('propagates a transient read error without quarantining the file', async () => {
+    const filePath = join(await makeTempDir(), 'sync.json');
+    const failure = Object.assign(new Error('busy'), { code: 'EBUSY' });
+    await writeFile(filePath, JSON.stringify(makeState('keep')));
+    vi.mocked(readFile).mockRejectedValueOnce(failure);
+    const store = createFileStateStore(filePath);
+    await expect(store.load()).rejects.toBe(failure);
+    expect(vi.mocked(rename)).not.toHaveBeenCalled();
+    expect(await store.load()).toEqual(makeState('keep'));
+  });
+
+  it('allows one lock owner, recovers stale locks and releases the acquired lock', async () => {
+    const directory = await makeTempDir();
+    const filePath = join(directory, 'sync.json');
+    const lockPath = `${filePath}.lock`;
+    const first = createFileStateStore(filePath);
+    const second = createFileStateStore(filePath);
+    const release = (await first.acquireLock!());
+    expect(JSON.parse(await readFile(lockPath, 'utf8'))).toMatchObject({
+      pid: process.pid, timestamp: expect.any(Number),
+    });
+    await expect(second.acquireLock!()).rejects.toThrow('locked');
+    await release();
+
+    const stale = new Date(Date.now() - 11 * 60_000);
+    await writeFile(lockPath, JSON.stringify({ pid: 1, timestamp: stale.getTime() }));
+    await utimes(lockPath, stale, stale);
+    const contenders = await Promise.allSettled([first.acquireLock!(), second.acquireLock!()]);
+    const owners = contenders.filter((result) => result.status === 'fulfilled');
+    expect(owners).toHaveLength(1);
+    await owners[0]!.value();
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('serializes the ownership read and removal against stale reclamation', async () => {
+    const directory = await makeTempDir();
+    const filePath = join(directory, 'sync.json');
+    const lockPath = `${filePath}.lock`;
+    const first = createFileStateStore(filePath);
+    const second = createFileStateStore(filePath);
+    const release = await first.acquireLock!();
+    const stale = new Date(Date.now() - 11 * 60_000);
+    await utimes(lockPath, stale, stale);
+    const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    vi.mocked(readFile).mockImplementationOnce(async () => {
+      const contents = await fs.readFile(lockPath, 'utf8');
+      await expect(second.acquireLock!()).rejects.toThrow('locked');
+      return contents;
+    });
+
+    await release();
+    const releaseNext = await second.acquireLock!();
+    await releaseNext();
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('releases without error during reclaim contention and lets the idle lease expire', async () => {
+    const directory = await makeTempDir();
+    const filePath = join(directory, 'sync.json');
+    const lockPath = filePath + '.lock';
+    const reclaimPath = lockPath + '.reclaim';
+    const store = createFileStateStore(filePath);
+    const release = await store.acquireLock!();
+    const owner = await readFile(lockPath, 'utf8');
+    await writeFile(reclaimPath, 'competing reclaimer');
+
+    await expect(release()).resolves.toBeUndefined();
+    expect(await readFile(lockPath, 'utf8')).toBe(owner);
+    expect(await readFile(reclaimPath, 'utf8')).toBe('competing reclaimer');
+    const stale = new Date(Date.now() - 11 * 60_000);
+    await utimes(lockPath, stale, stale);
+    await utimes(reclaimPath, stale, stale);
+    const releaseNext = await store.acquireLock!();
+    await releaseNext();
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('keeps the new owner’s lock when a reclaimed owner releases its lease', async () => {
+    const directory = await makeTempDir();
+    const filePath = join(directory, 'sync.json');
+    const lockPath = `${filePath}.lock`;
+    const release = await createFileStateStore(filePath).acquireLock!();
+    const stale = new Date(Date.now() - 11 * 60_000);
+    await utimes(lockPath, stale, stale);
+    const releaseNext = await createFileStateStore(filePath).acquireLock!();
+    const nextOwner = await readFile(lockPath, 'utf8');
+    try {
+      await release();
+      expect(await readFile(lockPath, 'utf8')).toBe(nextOwner);
+    } finally {
+      await releaseNext();
+    }
+    expect(await readdir(directory)).toEqual([]);
   });
 
   it('keeps the previous state and removes the staged file if rename fails', async () => {

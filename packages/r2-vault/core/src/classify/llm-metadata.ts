@@ -1,7 +1,29 @@
+import { posix, win32 } from 'node:path';
 import type { LlmClassifyItem, LlmClassifyRequest } from 'r2-vault-contracts';
-import { isWindowsPath } from './paths.js';
+import { isWindowsPath, parentPath } from './paths.js';
 
 export const MAX_LLM_PARENT_DIR_LENGTH = 1024;
+
+const MAX_LLM_BATCH_CHARACTERS = 60_000;
+const MAX_LLM_BATCH_ITEMS = 100;
+
+export function* batchLlmItems<T>(items: readonly T[], metadata: (item: T) => LlmClassifyItem): Iterable<T[]> {
+  let batch: T[] = [];
+  let characters = 0;
+  for (const item of items) {
+    const { parentDir, ext } = metadata(item);
+    const length = parentDir.length + ext.length;
+    if (length > MAX_LLM_BATCH_CHARACTERS) throw new RangeError('LLM metadata item exceeds the batch character limit');
+    if (batch.length > 0 && (batch.length === MAX_LLM_BATCH_ITEMS || characters + length > MAX_LLM_BATCH_CHARACTERS)) {
+      yield batch;
+      batch = [];
+      characters = 0;
+    }
+    batch.push(item);
+    characters += length;
+  }
+  if (batch.length > 0) yield batch;
+}
 
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/gu;
 const USER_DIRECTORY_MARKERS = new Set(['users', 'home', 'documents and settings']);
@@ -10,22 +32,23 @@ interface ParsedFolderPath {
   absolute: boolean;
   root: string;
   segments: string[];
-  uncUserShare: boolean;
+  unc: boolean;
 }
 
 /** Produce the only metadata projection permitted at the LLM boundary. */
 export function projectLlmClassifyRequest(
   items: readonly LlmClassifyItem[],
   homeDir: string,
+  platform: NodeJS.Platform,
 ): LlmClassifyRequest {
-  return { items: items.map((item) => projectLlmClassifyItem(item, homeDir)) };
+  return { items: items.map((item) => projectLlmClassifyItem(item, homeDir, platform)) };
 }
 
-export function projectLlmClassifyItem(item: LlmClassifyItem, homeDir: string): LlmClassifyItem {
+export function projectLlmClassifyItem(item: LlmClassifyItem, homeDir: string, platform: NodeJS.Platform): LlmClassifyItem {
   return {
     ext: sanitizeLlmExtension(item.ext),
     size: item.size,
-    parentDir: sanitizeLlmParentDir(item.parentDir, homeDir),
+    parentDir: sanitizeLlmParentDir(item.parentDir, homeDir, platform),
   };
 }
 
@@ -34,18 +57,21 @@ export function sanitizeLlmExtension(value: string): string {
   return normalized === '' || /^\.[a-z0-9]{1,16}$/.test(normalized) ? normalized : '';
 }
 
-export function sanitizeLlmParentDir(value: string, homeDir: string): string {
-  const folder = parseFolderPath(value);
-  const home = parseFolderPath(homeDir);
+export function sanitizeLlmParentDir(value: string, homeDir: string, platform: NodeJS.Platform): string {
+  const folder = parseFolderPath(value, platform);
+  const home = parseFolderPath(homeDir, platform);
   const homeUserName = home.segments.at(-1)?.replaceAll('\\', '_').toLowerCase();
+  const segments = redactUserSegments(folder.segments, homeUserName);
   let sanitized: string;
 
-  if (isWithinHome(folder, home)) {
-    const suffix = redactUserSegments(folder.segments.slice(home.segments.length), homeUserName);
+  if (isWithinHome(folder, home) && (!folder.unc || home.segments.length > 0)) {
+    const suffix = segments.slice(home.segments.length);
     sanitized = suffix.length === 0 ? '~' : `~/${suffix.join('/')}`;
   } else {
-    const segments = redactUserSegments(folder.segments, homeUserName);
-    if (folder.uncUserShare && segments.length > 0) segments[0] = '~';
+    if (folder.unc) {
+      segments[0] = '~';
+      if (segments[1] === '~' && USER_DIRECTORY_MARKERS.has(folder.segments[0]?.toLowerCase() ?? '')) segments.shift();
+    }
     sanitized = segments.join('/') || '.';
   }
 
@@ -70,8 +96,9 @@ function redactUserSegments(segments: readonly string[], homeUserName?: string):
 }
 
 /** Final boundary check for a projected request; it never includes input values in diagnostics. */
-export function isSafeLlmClassifyRequest(value: unknown): value is LlmClassifyRequest {
-  if (!isRecord(value) || !hasOnlyKeys(value, ['items']) || !Array.isArray(value.items) || value.items.length > 100) return false;
+export function isSafeLlmClassifyRequest(value: unknown, platform: NodeJS.Platform = process.platform): value is LlmClassifyRequest {
+  if (!isRecord(value) || !hasOnlyKeys(value, ['items']) || !Array.isArray(value.items) || value.items.length > MAX_LLM_BATCH_ITEMS) return false;
+  let characters = 0;
   return value.items.every((item) => {
     if (!isRecord(item) || !hasOnlyKeys(item, ['ext', 'size', 'parentDir'])) return false;
     if (typeof item.ext !== 'string' || sanitizeLlmExtension(item.ext) !== item.ext) return false;
@@ -82,14 +109,28 @@ export function isSafeLlmClassifyRequest(value: unknown): value is LlmClassifyRe
       || hasControlCharacters(item.parentDir)
       || item.parentDir.startsWith('/')
       || isWindowsPath(item.parentDir)
-      || sanitizeLlmParentDir(item.parentDir, '') !== item.parentDir) return false;
-    return true;
+      || sanitizeLlmParentDir(item.parentDir, '', platform) !== item.parentDir) return false;
+    characters += item.parentDir.length + item.ext.length;
+    return characters <= MAX_LLM_BATCH_CHARACTERS;
   });
 }
 
-function parseFolderPath(value: string): ParsedFolderPath {
-  const windows = isWindowsPath(value);
-  let normalized = value.replace(CONTROL_CHARACTERS, '');
+function normalizeUncCandidate(value: string, platform: NodeJS.Platform): string | undefined {
+  if (platform !== 'win32' || !/^[\\/]{2}/.test(value)) return undefined;
+  return value.replace(/[\\/]+/g, (separators, offset) => offset === 0 ? '//' : '/');
+}
+
+export function llmParentPath(value: string, platform: NodeJS.Platform): string {
+  if (platform !== 'win32') return posix.dirname(value);
+  const unc = normalizeUncCandidate(value.replace(CONTROL_CHARACTERS, ''), platform);
+  return unc === undefined ? parentPath(value) : win32.dirname(unc);
+}
+
+function parseFolderPath(value: string, platform: NodeJS.Platform): ParsedFolderPath {
+  const clean = value.replace(CONTROL_CHARACTERS, '');
+  const network = normalizeUncCandidate(clean, platform);
+  const windows = platform === 'win32' && (network !== undefined || isWindowsPath(clean));
+  let normalized = network ?? clean;
   if (windows) normalized = normalized.replace(/\\/g, '/');
   const extendedPrefix = windows ? /^\/+[.?]\/+(.+)$/.exec(normalized) : null;
   if (extendedPrefix !== null) {
@@ -97,20 +138,23 @@ function parseFolderPath(value: string): ParsedFolderPath {
     if (/^unc\//i.test(body)) normalized = `//${body.slice(4)}`;
     else if (/^[A-Za-z]:(?:\/|$)/.test(body)) normalized = body;
   }
-  const isUnc = windows && /^\/{2,}[^/]/.test(normalized);
+  const isUnc = windows && normalized.startsWith('//');
   const drive = windows ? /^([A-Za-z]:)\/?/.exec(normalized) : null;
   let root = 'relative';
   let absolute = false;
   let remainder = normalized;
-  let uncUserShare = false;
+  let unc = false;
 
   if (isUnc) {
     const parts = normalized.replace(/^\/+/, '').split('/').filter(Boolean);
     const server = parts.shift() ?? '';
     const share = parts.shift() ?? '';
+    if (server === '.' || server === '?' || !isWindowsPath(`\\\\${server}\\${share}`)) {
+      return { absolute: true, root: 'invalid-unc', segments: [], unc: false };
+    }
     root = `unc:${server.toLowerCase()}/${share.toLowerCase()}`;
     absolute = true;
-    uncUserShare = USER_DIRECTORY_MARKERS.has(share.toLowerCase());
+    unc = true;
     remainder = parts.join('/');
   } else if (drive !== null) {
     root = `drive:${(drive[1] ?? '').toLowerCase()}`;
@@ -133,7 +177,7 @@ function parseFolderPath(value: string): ParsedFolderPath {
     segments.push(segment);
   }
 
-  return { absolute, root, segments, uncUserShare };
+  return { absolute, root, segments, unc };
 }
 
 function isWithinHome(folder: ParsedFolderPath, home: ParsedFolderPath): boolean {
