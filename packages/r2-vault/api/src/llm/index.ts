@@ -9,6 +9,7 @@ import {
   type SubscriptionStore,
 } from 'r2-vault-contracts';
 import { authenticate, createSubscriptionStore } from '../auth/index.js';
+import { isAccountUnavailable } from '../auth/account-state.js';
 import type { Env } from '../env.js';
 
 const LLM_PATH = '/v1/llm/classify';
@@ -68,6 +69,8 @@ export interface LlmHandlerDeps {
   cacheStore: LlmCacheStore;
   hash?: HashFunction;
   minuteLimit?: number;
+  /** Rejects accounts whose deletion has started (no upstream spend during deletion). Production always wires this. */
+  isAccountUnavailable?: (env: Env, userId: string) => Promise<boolean>;
 }
 
 interface ValidatedModelResult {
@@ -112,6 +115,18 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
     }
     if (!user || typeof user.userId !== 'string' || user.userId.length === 0) {
       return errorResponse('unauthorized', 'Authentication required', 401);
+    }
+
+    if (deps.isAccountUnavailable) {
+      let unavailable: boolean;
+      try {
+        unavailable = await deps.isAccountUnavailable(env, user.userId);
+      } catch {
+        return errorResponse('internal', 'Internal error', 500);
+      }
+      if (unavailable) {
+        return errorResponse('not_found', 'account is unavailable', 410);
+      }
     }
 
     let subscription: SubscriptionRecord | null;
@@ -264,6 +279,7 @@ export async function handleLlm(
     clock: () => Date.now(),
     usageStore: new D1LlmUsageStore(env.DB),
     cacheStore: new D1LlmCacheStore(env.DB),
+    isAccountUnavailable,
   });
   return handler(req, env, ctx);
 }

@@ -197,6 +197,7 @@ function makeHandler(options: {
   minuteLimit?: number;
   plan?: SubscriptionRecord['plan'];
   hash?: LlmHandlerDeps['hash'];
+  isAccountUnavailable?: LlmHandlerDeps['isAccountUnavailable'];
   userId?: string;
   now?: number;
 } = {}) {
@@ -217,6 +218,7 @@ function makeHandler(options: {
     cacheStore: cache,
     hash: options.hash,
     minuteLimit: options.minuteLimit,
+    isAccountUnavailable: options.isAccountUnavailable,
   });
   return { handler, usage, cache };
 }
@@ -305,6 +307,26 @@ describe('LLM proxy contract and validation', () => {
       });
     },
   );
+
+  it('returns 410 without calling upstream or reserving usage when account deletion has started', async () => {
+    const calls: unknown[] = [];
+    const { handler, usage } = makeHandler({
+      isAccountUnavailable: async () => true,
+      fetch: (async (...args: unknown[]) => { calls.push(args); return openaiResponse([]); }) as unknown as typeof fetch,
+    });
+    const response = await invoke(handler, { items: [{ ext: '.txt', size: 1, parentDir: '~/x' }] });
+    expect(response.status).toBe(410);
+    expect(calls).toHaveLength(0);
+    expect(usage.reserveCalls).toBe(0);
+  });
+
+  it('fails closed with 500 when the account state lookup throws', async () => {
+    const { handler, usage } = makeHandler({
+      isAccountUnavailable: async () => { throw new Error('d1 down'); },
+    });
+    expect((await invoke(handler, { items: [] })).status).toBe(500);
+    expect(usage.reserveCalls).toBe(0);
+  });
 
   it('accepts a usable trialing subscription', async () => {
     const { handler } = makeHandler({ status: 'trialing' });
