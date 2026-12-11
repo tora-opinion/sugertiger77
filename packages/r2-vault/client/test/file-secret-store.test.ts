@@ -19,10 +19,22 @@ afterEach(async () => {
 
 describe('createFileSecretStore', () => {
   it('rejects names outside the restricted alphabet before touching the OS store', async () => {
-    const store = createFileSecretStore(join(tmpdir(), 'unused-r2-vault-secret-store'));
+    let adapterCalls = 0;
+    const store = createFileSecretStoreWithAdapter(join(tmpdir(), 'unused-r2-vault-secret-store'), {
+      async get() { adapterCalls += 1; return null; },
+      async set() { adapterCalls += 1; },
+      async delete() { adapterCalls += 1; },
+    });
     await expect(store.get('../session-token')).rejects.toThrow('Invalid secret name');
+    await expect(store.get('..\\session-token')).rejects.toThrow('Invalid secret name');
     await expect(store.set('master/key', new Uint8Array())).rejects.toThrow('Invalid secret name');
+    await expect(store.get('Uppercase')).rejects.toThrow('Invalid secret name');
+    await expect(store.delete('x'.repeat(65))).rejects.toThrow('Invalid secret name');
     await expect(store.delete('')).rejects.toThrow('Invalid secret name');
+    expect(adapterCalls).toBe(0);
+
+    const productionFactory = createFileSecretStore(join(tmpdir(), 'unused-r2-vault-secret-store'));
+    await expect(productionFactory.get('../session-token')).rejects.toThrow('Invalid secret name');
   });
 
   it('uses a fake native adapter for binary round trips', async () => {
@@ -40,8 +52,11 @@ describe('createFileSecretStore', () => {
       },
     });
     const value = randomBytes(32);
+    const maximumLengthName = 'a'.repeat(64);
+    expect(await store.get(maximumLengthName)).toBe(null);
     await store.set('master-key', value);
     expect(Buffer.from((await store.get('master-key')) ?? []).equals(value)).toBe(true);
+    await store.delete('master-key');
     await store.delete('master-key');
     expect(await store.get('master-key')).toBe(null);
   });
