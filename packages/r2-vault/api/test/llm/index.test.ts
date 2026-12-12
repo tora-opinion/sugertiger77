@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('r2-vault-contracts', () => ({
-  PLAN_QUOTA_BYTES: { basic: 1, plus: 1, pro: 1 },
+  PLAN_QUOTA_BYTES: { free: 1, plus: 1, pro: 1, ultra: 1 },
   isSubscriptionUsable: (status: string) => status === 'active' || status === 'trialing',
 }));
 
@@ -122,7 +122,7 @@ class MemoryUsageStore implements LlmUsageStore {
 
 function makeSubscriptionStore(
   status: SubscriptionStatus = 'active',
-  plan: SubscriptionRecord['plan'] = 'basic',
+  plan: SubscriptionRecord['plan'] = 'plus',
   userId = 'user-1',
 ): SubscriptionStore {
   const record: SubscriptionRecord = {
@@ -155,9 +155,9 @@ function makeEnv(monthlyLimit = '10'): Env {
     APP_URL: 'https://example.invalid',
     LLM_MODEL: 'test-model',
     LLM_MONTHLY_CALL_LIMIT: monthlyLimit,
-    STRIPE_PRICE_BASIC: 'test-placeholder',
     STRIPE_PRICE_PLUS: 'test-placeholder',
     STRIPE_PRICE_PRO: 'test-placeholder',
+    STRIPE_PRICE_ULTRA: 'test-placeholder',
   };
 }
 
@@ -209,7 +209,7 @@ function makeHandler(options: {
     authenticate: options.authenticate ?? (async () => ({ userId })),
     subscriptionStore: makeSubscriptionStore(
       options.status ?? 'active',
-      options.plan === undefined ? 'basic' : options.plan,
+      options.plan === undefined ? 'plus' : options.plan,
       userId,
     ),
     fetch,

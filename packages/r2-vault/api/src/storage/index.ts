@@ -3,6 +3,7 @@ import {
   MULTIPART_MAX_OBJECT_BYTES,
   MANIFEST_OBJECT_KEY,
   MANIFEST_QUOTA_ALLOWANCE_BYTES,
+  PLAN_MONTHLY_SYNC_LIMIT,
   PLAN_QUOTA_BYTES,
   MULTIPART_THRESHOLD_BYTES,
   isSubscriptionUsable,
@@ -96,7 +97,7 @@ const COMPLETED_GENERATIONS_EXIST = `NOT EXISTS (
 )`;
 const encoder = new TextEncoder();
 
-type StorageErrorCode = 'invalid_request' | 'unauthorized' | 'subscription_inactive' | 'quota_exceeded' | 'rate_limited' | 'not_found' | 'internal';
+type StorageErrorCode = 'invalid_request' | 'unauthorized' | 'subscription_inactive' | 'quota_exceeded' | 'sync_limit_exceeded' | 'rate_limited' | 'not_found' | 'internal';
 
 class StorageError extends Error {
   constructor(
@@ -239,6 +240,23 @@ function quotaFor(plan: PlanId | null): number {
   return plan && Object.prototype.hasOwnProperty.call(PLAN_QUOTA_BYTES, plan) ? PLAN_QUOTA_BYTES[plan] : 0;
 }
 
+async function syncsUsedThisMonth(env: Env, userId: string): Promise<number> {
+  const row = await env.DB.prepare(
+    `SELECT sync_count FROM sync_usage
+     WHERE user_id = ? AND month_key = strftime('%Y-%m', 'now')`,
+  ).bind(userId).first<{ sync_count: number }>();
+  return row?.sync_count ?? 0;
+}
+
+async function assertSyncLimitAvailable(env: Env, userId: string, plan: PlanId | null): Promise<void> {
+  if (plan === null) return;
+  const limit = PLAN_MONTHLY_SYNC_LIMIT[plan];
+  if (limit === null) return;
+  if (await syncsUsedThisMonth(env, userId) >= limit) {
+    throw new StorageError(403, 'sync_limit_exceeded', 'monthly sync limit exceeded');
+  }
+}
+
 async function requireUser(req: Request, env: Env): Promise<{ userId: string }> {
   const user = await authenticate(req, env);
   if (!user) throw new StorageError(401, 'unauthorized', 'unauthorized');
@@ -361,6 +379,7 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
     throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
   }
   if (canonical.length === 0) return Response.json({ urls: [] });
+  await assertSyncLimitAvailable(env, userId, user.plan);
   const expiredReservations = await env.DB.prepare(
     `SELECT user_id, object_key, reserved_size, created_at, expires_at
      FROM upload_reservations
@@ -655,6 +674,9 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
       ).bind(userId, manifest.stagingKey, nowIso).first<Omit<UploadReservationRow, 'put_started_at'>>(),
       getManifestState(env, userId),
     ]);
+    if ((state?.version ?? 0) === manifest.baseVersion) {
+      await assertSyncLimitAvailable(env, userId, user.plan);
+    }
     const stagedObject = await env.BUCKET.head(`u/${userId}/${manifest.stagingKey}`);
     if (
       !stagedObject ||
@@ -993,6 +1015,7 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
     throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
   }
   if (!hasValidPlan(user.plan)) throw new StorageError(402, 'subscription_inactive', 'storage plan is unavailable');
+  await assertSyncLimitAvailable(env, userId, user.plan);
 
   const cutoff = pendingCutoff();
   const reservationNow = new Date().toISOString();
@@ -1201,7 +1224,7 @@ async function handleObjectPut(req: Request, env: Env): Promise<Response> {
        AND NOT EXISTS (SELECT 1 FROM multipart_uploads WHERE user_id = ?2 AND object_key = ?3 AND status = 'pending')
        AND EXISTS (
          SELECT 1 FROM users WHERE id = ?2 AND deletion_started_at IS NULL
-           AND subscription_status IN ('active', 'trialing') AND plan IN ('basic', 'plus', 'pro')
+           AND subscription_status IN ('active', 'trialing') AND plan IN ('free', 'plus', 'pro', 'ultra')
        )`,
   ).bind(startedAt, userId, objectKey, reservationId, size).run();
   if (claimed.meta.changes !== 1) throw conflict;

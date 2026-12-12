@@ -17,7 +17,7 @@ export interface Env {
   APP_URL: string;
   LLM_MODEL: string;
   LLM_MONTHLY_CALL_LIMIT: string;
-  STRIPE_PRICE_BASIC: string;
   STRIPE_PRICE_PLUS: string;
   STRIPE_PRICE_PRO: string;
+  STRIPE_PRICE_ULTRA: string;
 }

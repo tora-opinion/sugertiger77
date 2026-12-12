@@ -19,10 +19,13 @@ vi.mock('r2-vault-contracts', () => ({
   multipartPartSize: (size: number) => Math.max(4, Math.ceil(size / 100) * 4),
   multipartPartCount: (size: number) => Math.ceil(size / Math.max(4, Math.ceil(size / 100) * 4)),
   PLAN_QUOTA_BYTES: {
-    basic: 100 * 1024 ** 3,
-    plus: 500 * 1024 ** 3,
-    pro: 2 * 1024 ** 4,
+    free: 5 * 1024 ** 3,
+    plus: 100 * 1024 ** 3,
+    pro: 500 * 1024 ** 3,
+    ultra: 2 * 1024 ** 4,
   },
+  PLAN_MONTHLY_SYNC_LIMIT: { free: 1, plus: null, pro: null, ultra: null },
+  PLAN_LLM_MONTHLY_BUDGET_MICROUSD: { free: 0, plus: 0, pro: 10_000_000, ultra: 50_000_000 },
   isSubscriptionUsable: (status: string) => status === 'active' || status === 'trialing',
 }));
 
@@ -90,6 +93,160 @@ async function errorJson(response: Response | null): Promise<unknown> {
 }
 
 describe('storage endpoints', () => {
+  it('blocks a Free upload URL request before creating reservations after the monthly sync is used', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser({ plan: 'free' });
+    setup.db.recordSync(user.id);
+
+    const response = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: 'blocked.enc', size: 4 }],
+    });
+
+    expect(response?.status).toBe(403);
+    expect(await response!.json()).toMatchObject({ error: { code: 'sync_limit_exceeded' } });
+    expect(setup.reservations.size).toBe(0);
+  });
+
+  it('keeps Free downloads, manifest reads, and deletion available after the monthly sync is used', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser({ plan: 'free', bytes_used: 4 });
+    const dataKey = 'saved-data.enc';
+    const manifestKey = 'manifest-abcdefghijklmnop.enc';
+    setup.db.recordSync(user.id);
+    setup.db.objectUsage.set(`${user.id}\0${dataKey}`, {
+      user_id: user.id, object_key: dataKey, size: 4, updated_at: new Date().toISOString(),
+    });
+    setup.manifestStates.set(user.id, {
+      user_id: user.id, version: 1, object_key: manifestKey, object_size: 4,
+    });
+    setup.bucket.objects.set(`u/${user.id}/${dataKey}`, { size: 4 });
+    setup.bucket.objects.set(`u/${user.id}/${manifestKey}`, { size: 4 });
+
+    const download = await requestFor(setup, user.id, '/v1/storage/download-urls', {
+      objectKeys: [dataKey, 'manifest.enc'],
+    });
+    expect(download?.status).toBe(200);
+    expect(await download!.json()).toMatchObject({
+      urls: [{ objectKey: dataKey }, { objectKey: 'manifest.enc' }],
+      manifestVersion: 1,
+    });
+
+    const deletion = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [dataKey],
+    });
+    expect(deletion?.status).toBe(200);
+    expect(await deletion!.json()).toMatchObject({ usage: { bytesUsed: 0, quotaBytes: 5 * 1024 ** 3 } });
+  });
+
+  it.each([
+    ['free', 5 * 1024 ** 3],
+    ['plus', 100 * 1024 ** 3],
+    ['pro', 500 * 1024 ** 3],
+    ['ultra', 2 * 1024 ** 4],
+  ] as const)('reports the hard quota for the %s plan', async (plan, quotaBytes) => {
+    const setup = makeEnv();
+    const user = setup.db.addUser({ plan });
+    await uploadObject(setup, user.id, 'quota-check.enc', 4);
+
+    const response = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: ['quota-check.enc'], deleted: [],
+    });
+
+    expect(response?.status).toBe(200);
+    const body = await response!.json() as { usage: { bytesUsed: number; quotaBytes: number } };
+    expect(body.usage).toEqual({ bytesUsed: 4, quotaBytes });
+  });
+
+  it('allows a Free user one manifest update per UTC month and resets at the month boundary', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-31T23:59:00.000Z'));
+      const setup = makeEnv();
+      const user = setup.db.addUser({ plan: 'free' });
+      const firstKey = 'manifest-abcdefghijklmnop.enc';
+      const secondKey = 'manifest-qrstuvwxyzABCDEF.enc';
+      await uploadObject(setup, user.id, firstKey, 4);
+      await uploadObject(setup, user.id, secondKey, 5);
+
+      const first = await requestFor(setup, user.id, '/v1/storage/commit', {
+        uploaded: [], deleted: [], manifest: { stagingKey: firstKey, baseVersion: 0 },
+      });
+      expect(first?.status).toBe(200);
+      expect(await first!.json()).toMatchObject({ manifest: { status: 'applied', version: 1 } });
+      expect(setup.db.syncsUsed(user.id, '2026-12')).toBe(1);
+
+      const exhaustedUpload = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+        objects: [{ objectKey: 'blocked.enc', size: 4 }],
+      });
+      expect(exhaustedUpload?.status).toBe(403);
+      expect(await exhaustedUpload!.json()).toMatchObject({ error: { code: 'sync_limit_exceeded' } });
+
+      const second = await requestFor(setup, user.id, '/v1/storage/commit', {
+        uploaded: [], deleted: [], manifest: { stagingKey: secondKey, baseVersion: 1 },
+      });
+      expect(second?.status).toBe(403);
+      expect(await second!.json()).toMatchObject({ error: { code: 'sync_limit_exceeded' } });
+
+      vi.setSystemTime(new Date('2027-01-01T00:00:00.000Z'));
+      const nextMonth = await requestFor(setup, user.id, '/v1/storage/commit', {
+        uploaded: [], deleted: [], manifest: { stagingKey: secondKey, baseVersion: 1 },
+      });
+      expect(nextMonth?.status).toBe(200);
+      expect(await nextMonth!.json()).toMatchObject({ manifest: { status: 'applied', version: 2 } });
+      expect(setup.db.syncsUsed(user.id, '2026-12')).toBe(1);
+      expect(setup.db.syncsUsed(user.id, '2027-01')).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('lets only one concurrent Free manifest update apply', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser({ plan: 'free' });
+    const stageA = 'manifest-abcdefghijklmnop.enc';
+    const stageB = 'manifest-qrstuvwxyzABCDEF.enc';
+    await uploadObject(setup, user.id, stageA, 4);
+    await uploadObject(setup, user.id, stageB, 5);
+
+    const [responseA, responseB] = await Promise.all([
+      requestFor(setup, user.id, '/v1/storage/commit', {
+        uploaded: [], deleted: [], manifest: { stagingKey: stageA, baseVersion: 0 },
+      }),
+      requestFor(setup, user.id, '/v1/storage/commit', {
+        uploaded: [], deleted: [], manifest: { stagingKey: stageB, baseVersion: 0 },
+      }),
+    ]);
+    const bodyA = await responseA!.json() as { manifest: { status: string } };
+    const bodyB = await responseB!.json() as { manifest: { status: string } };
+
+    expect(responseA?.status).toBe(200);
+    expect(responseB?.status).toBe(200);
+    expect([bodyA.manifest.status, bodyB.manifest.status].sort()).toEqual(['applied', 'conflict']);
+    expect(setup.db.syncsUsed(user.id)).toBe(1);
+  });
+
+  it.each(['plus', 'pro', 'ultra'] as const)('allows repeated manifest updates on the %s plan', async (plan) => {
+    const setup = makeEnv();
+    const user = setup.db.addUser({ plan });
+    const firstKey = 'manifest-abcdefghijklmnop.enc';
+    const secondKey = 'manifest-qrstuvwxyzABCDEF.enc';
+    await uploadObject(setup, user.id, firstKey, 4);
+    await uploadObject(setup, user.id, secondKey, 5);
+
+    const first = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [], manifest: { stagingKey: firstKey, baseVersion: 0 },
+    });
+    const second = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [], manifest: { stagingKey: secondKey, baseVersion: 1 },
+    });
+
+    expect(first?.status).toBe(200);
+    expect(second?.status).toBe(200);
+    expect(await first!.json()).toMatchObject({ manifest: { status: 'applied', version: 1 } });
+    expect(await second!.json()).toMatchObject({ manifest: { status: 'applied', version: 2 } });
+    expect(setup.db.syncsUsed(user.id)).toBe(2);
+  });
+
   it('rejects invalid Content-Length before reading any of the PUT body', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser();
@@ -163,7 +320,7 @@ describe('storage endpoints', () => {
     user.subscription_status = 'trialing';
     user.plan = null;
     expect((await put(setup, putRequest(staging.url, 4)))?.status).toBe(402);
-    user.plan = 'basic';
+    user.plan = 'plus';
     setup.manifestStates.set(user.id, { user_id: user.id, object_key: stagingKey, version: 1 });
     expect((await put(setup, putRequest(staging.url, 4)))?.status).toBe(400);
 
@@ -371,7 +528,7 @@ describe('storage endpoints', () => {
 
   it('rejects single PUT overwrites without touching the finalized object', async () => {
     const setup = makeEnv();
-    const quota = TEST_PLAN_QUOTA_BYTES.basic;
+    const quota = TEST_PLAN_QUOTA_BYTES.plus;
     const user = setup.db.addUser({ bytes_used: quota - 1 });
     const objectKey = 'delta.enc';
     const r2Key = `u/${user.id}/${objectKey}`;
@@ -393,7 +550,7 @@ describe('storage endpoints', () => {
 
   it('makes capacity available only after a finalized key is deleted', async () => {
     const setup = makeEnv();
-    const quota = TEST_PLAN_QUOTA_BYTES.basic;
+    const quota = TEST_PLAN_QUOTA_BYTES.plus;
     const user = setup.db.addUser({ bytes_used: quota });
     const objectKey = 'old.enc';
     setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
@@ -415,11 +572,11 @@ describe('storage endpoints', () => {
     { freeMiB: 0, sizeMiB: 50, extraBytes: 0, status: 400 },
     { freeMiB: 10, sizeMiB: 60, extraBytes: 0, status: 400 },
     { freeMiB: 10, sizeMiB: 60, extraBytes: 1, status: 400 },
-  ])('rejects a $sizeMiB MiB finalized single-PUT key with $freeMiB MiB free plus $extraBytes bytes with status $status',
+  ])('rejects a $sizeMiB MiB finalized single-PUT key with $freeMiB MiB free pro $extraBytes bytes with status $status',
     async ({ freeMiB, sizeMiB, extraBytes, status }) => {
       const setup = makeEnv();
       const mib = 1024 ** 2;
-      const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic - freeMiB * mib + extraBytes });
+      const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.plus - freeMiB * mib + extraBytes });
       const objectKey = 'old.enc';
       setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
         user_id: user.id, object_key: objectKey, size: 50 * mib, updated_at: new Date().toISOString(),
@@ -440,7 +597,7 @@ describe('storage endpoints', () => {
       expect(response?.status).toBe(200);
       expect(await response!.json()).toEqual({
         missingObjectKeys: ['missing.enc'],
-        usage: { bytesUsed: 4, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+        usage: { bytesUsed: 4, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
       });
     }
     expect(setup.db.objectUsage.has(`${user.id}\0present.enc`)).toBe(true);
@@ -461,7 +618,7 @@ describe('storage endpoints', () => {
 
   it('creates properly scoped Worker PUT URLs after subscription and quota checks', async () => {
     const setup = makeEnv();
-    const user = setup.db.addUser({ plan: 'basic', subscription_status: 'active', bytes_used: 100 });
+    const user = setup.db.addUser({ plan: 'plus', subscription_status: 'active', bytes_used: 100 });
     const before = Date.now();
     const response = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
       objects: [{ objectKey: 'abc_DEF-9.enc', size: 123 }],
@@ -565,14 +722,14 @@ describe('storage endpoints', () => {
     expect(inactiveResponse?.status).toBe(402);
     expect(await errorJson(inactiveResponse)).toMatchObject({ error: { code: 'subscription_inactive' } });
 
-    const overQuota = setup.db.addUser({ plan: 'basic', subscription_status: 'active', bytes_used: TEST_PLAN_QUOTA_BYTES.basic });
+    const overQuota = setup.db.addUser({ plan: 'plus', subscription_status: 'active', bytes_used: TEST_PLAN_QUOTA_BYTES.plus });
     const quotaResponse = await requestFor(setup, overQuota.id, '/v1/storage/upload-urls', {
       objects: [{ objectKey: 'one', size: 1 }],
     });
     expect(quotaResponse?.status).toBe(413);
     expect(await errorJson(quotaResponse)).toMatchObject({ error: { code: 'quota_exceeded' } });
 
-    const underQuota = setup.db.addUser({ plan: 'pro', subscription_status: 'active' });
+    const underQuota = setup.db.addUser({ plan: 'ultra', subscription_status: 'active' });
     const tooBig = await requestFor(setup, underQuota.id, '/v1/storage/upload-urls', {
       objects: [{ objectKey: 'huge', size: MULTIPART_THRESHOLD_BYTES + 1 }],
     });
@@ -650,7 +807,7 @@ describe('storage endpoints', () => {
       created_at: new Date(Date.now() - 3_600_000).toISOString(),
       expires_at: new Date(Date.now() - 1).toISOString(),
     });
-    user.bytes_used = TEST_PLAN_QUOTA_BYTES.basic - 1;
+    user.bytes_used = TEST_PLAN_QUOTA_BYTES.plus - 1;
     const afterExpiry = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
       objects: [{ objectKey: 'new.enc', size: 1 }],
     });
@@ -1038,7 +1195,7 @@ describe('storage endpoints', () => {
 
   it('caps staging across batches and upload modes without granting capacity to data keys', async () => {
     const setup = makeEnv();
-    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic });
+    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.plus });
     const max = MANIFEST_QUOTA_ALLOWANCE_BYTES;
     const key = (index: number) => `manifest-${String(index).padStart(16, '0')}.enc`;
     const reserve = (objects: Array<{ objectKey: string; size: number }>) =>
@@ -1068,7 +1225,7 @@ describe('storage endpoints', () => {
   it('charges oversized manifest reservations to the plan across both upload modes', async () => {
     const setup = makeEnv();
     const max = MANIFEST_QUOTA_ALLOWANCE_BYTES;
-    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic - (max + 1) });
+    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.plus - (max + 1) });
     const large = 'manifest-abcdefghijklmnop.enc';
     const small = 'manifest-qrstuvwxyzABCDEF.enc';
     const multipart = (objectKey: string, size: number) =>
@@ -1098,7 +1255,7 @@ describe('storage endpoints', () => {
 
   it('allows a full-quota manifest swap and then reclaims a finalized data key', async () => {
     const setup = makeEnv();
-    const quota = TEST_PLAN_QUOTA_BYTES.basic;
+    const quota = TEST_PLAN_QUOTA_BYTES.plus;
     const user = setup.db.addUser({ bytes_used: quota });
     const oldManifest = 'manifest-abcdefghijklmnop.enc';
     const staged = 'manifest-qrstuvwxyzABCDEF.enc';
@@ -1155,7 +1312,7 @@ describe('storage endpoints', () => {
 
     expect(response?.status).toBe(200);
     expect(await response!.json()).toEqual({
-      usage: { bytesUsed: 12, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+      usage: { bytesUsed: 12, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
       missingObjectKeys: [],
       manifest: { status: 'applied', version: 1 },
     });
@@ -1190,7 +1347,7 @@ describe('storage endpoints', () => {
 
     expect(response?.status).toBe(200);
     expect(await response!.json()).toEqual({
-      usage: { bytesUsed: 21, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+      usage: { bytesUsed: 21, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
       missingObjectKeys: [],
       manifest: { status: 'applied', version: 5 },
     });
@@ -1354,7 +1511,7 @@ describe('storage endpoints', () => {
 
   it('rejects manifest aliases or staging keys in uploaded and preserves manifest fields on 413', async () => {
     const setup = makeEnv();
-    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic - 1 });
+    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.plus - 1 });
     const stagingKey = 'manifest-abcdefghijklmnop.enc';
     for (const key of ['manifest.enc', stagingKey]) {
       const invalid = await requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [key], deleted: [] });
@@ -1381,7 +1538,7 @@ describe('storage endpoints', () => {
     expect(await response!.json()).toMatchObject({
       error: { code: 'quota_exceeded' },
       rejectedObjectKeys: [rejectedKey],
-      usage: { bytesUsed: TEST_PLAN_QUOTA_BYTES.basic + 4, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+      usage: { bytesUsed: TEST_PLAN_QUOTA_BYTES.plus + 4, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
       manifest: { status: 'applied', version: 1 },
     });
     expect(setup.bucket.objects.has(`u/${user.id}/${rejectedKey}`)).toBe(false);
@@ -1512,7 +1669,7 @@ describe('storage endpoints', () => {
       deleted: [],
     });
     expect(first?.status).toBe(200);
-    expect(await first!.json()).toEqual({ usage: { bytesUsed: 120, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic }, missingObjectKeys: [] });
+    expect(await first!.json()).toEqual({ usage: { bytesUsed: 120, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus }, missingObjectKeys: [] });
     expect(setup.bucket.heads).toEqual([ownKey]);
     expect(setup.db.objectUsage.get(`${user.id}\0file.enc`)?.size).toBe(120);
     expect(setup.reservations.has(`${user.id}\0expired-unrelated.enc`)).toBe(true);
@@ -1563,11 +1720,11 @@ describe('storage endpoints', () => {
     await uploadObject(setup, user.id, key, 4);
     const commit = () => requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [key], deleted: [] });
     expect((await commit())?.status).toBe(200);
-    user.bytes_used = TEST_PLAN_QUOTA_BYTES.basic + 4;
+    user.bytes_used = TEST_PLAN_QUOTA_BYTES.plus + 4;
     const response = await commit();
     expect(response?.status).toBe(200);
     expect(await response!.json()).toEqual({
-      usage: { bytesUsed: TEST_PLAN_QUOTA_BYTES.basic + 4, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+      usage: { bytesUsed: TEST_PLAN_QUOTA_BYTES.plus + 4, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
       missingObjectKeys: [],
     });
     expect(setup.bucket.deletes).toEqual([]);
@@ -1576,7 +1733,7 @@ describe('storage endpoints', () => {
 
   it('keeps a finalized recommit and logs a fixed category when its HEAD size differs', async () => {
     const setup = makeEnv();
-    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic + 1 });
+    const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.plus + 1 });
     const objectKey = 'finalized-overflow.enc';
     setup.db.objectUsage.set(`${user.id}\0${objectKey}`, {
       user_id: user.id,
@@ -1594,7 +1751,7 @@ describe('storage endpoints', () => {
     warn.mockRestore();
     expect(setup.bucket.objects.get(`u/${user.id}/${objectKey}`)?.size).toBe(5);
     expect(setup.db.objectUsage.get(`${user.id}\0${objectKey}`)?.size).toBe(2);
-    expect(user.bytes_used).toBe(TEST_PLAN_QUOTA_BYTES.basic + 1);
+    expect(user.bytes_used).toBe(TEST_PLAN_QUOTA_BYTES.plus + 1);
   });
 
   it('allows finalized recommit cleanup after subscription expiry but blocks a new commit', async () => {
@@ -1655,7 +1812,7 @@ describe('storage endpoints', () => {
     expect(await oversized!.json()).toMatchObject({
       error: { code: 'quota_exceeded' },
       rejectedObjectKeys: ['oversized.enc'],
-      usage: { bytesUsed: 0, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+      usage: { bytesUsed: 0, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
     });
     expect(setup.bucket.objects.has(oversizedKey)).toBe(false);
     expect(setup.db.objectUsage.has(`${user.id}\0oversized.enc`)).toBe(false);
@@ -1676,7 +1833,7 @@ describe('storage endpoints', () => {
     const user = setup.db.addUser();
     await uploadObject(setup, user.id, 'overflow-a.enc', 1);
     await uploadObject(setup, user.id, 'overflow-b.enc', 1);
-    user.bytes_used = TEST_PLAN_QUOTA_BYTES.basic - 1;
+    user.bytes_used = TEST_PLAN_QUOTA_BYTES.plus - 1;
 
     const response = await requestFor(setup, user.id, '/v1/storage/commit', {
       uploaded: ['overflow-a.enc', 'overflow-b.enc', 'missing.enc'], deleted: [],
@@ -1686,9 +1843,9 @@ describe('storage endpoints', () => {
     expect(await response!.json()).toMatchObject({
       rejectedObjectKeys: ['overflow-a.enc'],
       missingObjectKeys: ['missing.enc'],
-      usage: { bytesUsed: TEST_PLAN_QUOTA_BYTES.basic, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+      usage: { bytesUsed: TEST_PLAN_QUOTA_BYTES.plus, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
     });
-    expect(user.bytes_used).toBe(TEST_PLAN_QUOTA_BYTES.basic);
+    expect(user.bytes_used).toBe(TEST_PLAN_QUOTA_BYTES.plus);
     expect(setup.bucket.objects.has(`u/${user.id}/overflow-a.enc`)).toBe(false);
     expect(setup.bucket.objects.has(`u/${user.id}/overflow-b.enc`)).toBe(true);
     expect(setup.db.objectUsage.get(`${user.id}\0overflow-b.enc`)?.size).toBe(1);
@@ -1712,7 +1869,7 @@ describe('storage endpoints', () => {
       deleted: ['old', 'old'],
     });
     expect(response?.status).toBe(200);
-    expect(await response!.json()).toEqual({ usage: { bytesUsed: 100, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic }, missingObjectKeys: [] });
+    expect(await response!.json()).toEqual({ usage: { bytesUsed: 100, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus }, missingObjectKeys: [] });
     expect(setup.bucket.deletes).toEqual([`u/${user.id}/old`]);
     expect(setup.bucket.objects.has(`u/${other.id}/old`)).toBe(true);
     expect(setup.db.objectUsage.has(`${user.id}\0old`)).toBe(false);
@@ -1764,7 +1921,7 @@ describe('storage endpoints', () => {
 
   it.each([1, 10])('rejects the entire growth batch when a deletion is recreated with size %s', async (replacementSize) => {
     const setup = makeEnv();
-    const quota = TEST_PLAN_QUOTA_BYTES.basic;
+    const quota = TEST_PLAN_QUOTA_BYTES.plus;
     const user = setup.db.addUser({ bytes_used: quota - 10 });
     const oldKey = 'delete-and-recreate.enc';
     const newKey = 'waiting-to-commit.enc';
@@ -1800,14 +1957,14 @@ describe('storage endpoints', () => {
 
   it('does not commit positive growth if quota accounting changes after the initial read', async () => {
     const setup = makeEnv();
-    const basicQuota = TEST_PLAN_QUOTA_BYTES.basic;
-    const user = setup.db.addUser({ plan: 'plus', bytes_used: basicQuota });
+    const basicQuota = TEST_PLAN_QUOTA_BYTES.plus;
+    const user = setup.db.addUser({ plan: 'pro', bytes_used: basicQuota });
     const objectKey = 'downgraded.enc';
     const r2Key = `u/${user.id}/${objectKey}`;
     await uploadObject(setup, user.id, objectKey, 4);
     const head = setup.bucket.head.bind(setup.bucket);
     vi.spyOn(setup.bucket, 'head').mockImplementationOnce(async (key) => {
-      user.plan = 'basic';
+      user.plan = 'plus';
       return head(key);
     });
     const commit = () => requestFor(setup, user.id, '/v1/storage/commit', { uploaded: [objectKey], deleted: [] });

@@ -1,8 +1,9 @@
 // 担当E: Stripe課金。このファイルと billing/ 配下だけ編集してよい。
 import Stripe from 'stripe';
+import { PAID_PLAN_IDS } from 'r2-vault-contracts';
 import type {
   AuthedUser,
-  PlanId,
+  PaidPlanId,
   SubscriptionRecord,
   SubscriptionStatus,
   SubscriptionStore,
@@ -11,7 +12,6 @@ import { authenticate, createSubscriptionStore } from '../auth/index.js';
 import { isAccountUnavailable } from '../auth/account-state.js';
 import type { Env } from '../env.js';
 
-const PLAN_IDS: readonly PlanId[] = ['basic', 'plus', 'pro'];
 const STATE_EVENT_TYPES = new Set([
   'customer.subscription.created',
   'customer.subscription.updated',
@@ -124,8 +124,8 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function isPlanId(value: unknown): value is PlanId {
-  return typeof value === 'string' && PLAN_IDS.includes(value as PlanId);
+function isPaidPlanId(value: unknown): value is PaidPlanId {
+  return typeof value === 'string' && PAID_PLAN_IDS.includes(value as PaidPlanId);
 }
 
 function orderingCustomerId(event: StripeEventRecord): string | null {
@@ -152,14 +152,14 @@ function ok(): Response {
   return Response.json({ received: true }, { status: 200 });
 }
 
-function priceIds(env: Env): Record<PlanId, string> {
-  const prices: Record<PlanId, string> = {
-    basic: env.STRIPE_PRICE_BASIC,
+function priceIds(env: Env): Record<PaidPlanId, string> {
+  const prices: Record<PaidPlanId, string> = {
     plus: env.STRIPE_PRICE_PLUS,
     pro: env.STRIPE_PRICE_PRO,
+    ultra: env.STRIPE_PRICE_ULTRA,
   };
 
-  for (const plan of PLAN_IDS) {
+  for (const plan of PAID_PLAN_IDS) {
     if (!isNonEmptyString(prices[plan])) {
       throw new BillingConfigurationError('stripe price is not configured');
     }
@@ -252,8 +252,8 @@ function priceIdFromItem(value: unknown): string {
   throw new BillingInputError('invalid webhook payload');
 }
 
-function planForPrice(priceId: string, prices: Record<PlanId, string>): PlanId | null {
-  for (const plan of PLAN_IDS) {
+function planForPrice(priceId: string, prices: Record<PaidPlanId, string>): PaidPlanId | null {
+  for (const plan of PAID_PLAN_IDS) {
     if (prices[plan] === priceId) return plan;
   }
   return null;
@@ -413,7 +413,7 @@ async function checkout(
   } catch {
     return apiError(400, 'invalid_request', 'invalid request');
   }
-  if (!isRecord(body) || !isPlanId(body.plan)) {
+  if (!isRecord(body) || !isPaidPlanId(body.plan)) {
     return apiError(400, 'invalid_request', 'invalid request');
   }
 
@@ -541,7 +541,7 @@ function parseRetrievedSubscription(value: unknown, env: Env): RetrievedSubscrip
   }
   const firstItem = items.data[0];
   const prices = priceIds(env);
-  let plan: PlanId | null = null;
+  let plan: PaidPlanId | null = null;
   if (firstItem !== undefined) {
     try {
       plan = planForPrice(priceIdFromItem(firstItem), prices);

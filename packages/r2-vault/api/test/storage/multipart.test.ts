@@ -15,10 +15,13 @@ vi.mock('r2-vault-contracts', () => {
     multipartPartSize: partSize,
     multipartPartCount: (size: number) => Math.ceil(size / partSize(size)),
     PLAN_QUOTA_BYTES: {
-      basic: 100 * 1024 ** 3,
-      plus: 500 * 1024 ** 3,
-      pro: 2 * 1024 ** 4,
+      free: 5 * 1024 ** 3,
+      plus: 100 * 1024 ** 3,
+      pro: 500 * 1024 ** 3,
+      ultra: 2 * 1024 ** 4,
     },
+    PLAN_MONTHLY_SYNC_LIMIT: { free: 1, plus: null, pro: null, ultra: null },
+    PLAN_LLM_MONTHLY_BUDGET_MICROUSD: { free: 0, plus: 0, pro: 10_000_000, ultra: 50_000_000 },
     isSubscriptionUsable: (status: string) => status === 'active' || status === 'trialing',
   };
 });
@@ -72,6 +75,23 @@ function partLength(size: number, partSize: number, partCount: number, partNumbe
 }
 
 describe('multipart storage endpoints', () => {
+  it('rejects an exhausted Free plan before creating an R2 multipart upload', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser({ plan: 'free' });
+    setup.db.recordSync(user.id);
+    const create = vi.spyOn(setup.bucket, 'createMultipartUpload');
+
+    const response = await postFor(setup, user.id, '/v1/storage/multipart/create', {
+      objectKey: 'blocked-large.enc', size: 10,
+    });
+
+    expect(response?.status).toBe(403);
+    expect(await response!.json()).toMatchObject({ error: { code: 'sync_limit_exceeded' } });
+    expect(create).not.toHaveBeenCalled();
+    expect(setup.db.multipartUploads.size).toBe(0);
+    expect(setup.bucket.multipartUploads.size).toBe(0);
+  });
+
   it('uploads one and multiple parts, completes, then commits HEAD sizes including a short final part', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser();
@@ -130,7 +150,7 @@ describe('multipart storage endpoints', () => {
       expect(commit?.status).toBe(200);
       committedBytes += scenario.size;
       expect(await commit!.json()).toEqual({
-        usage: { bytesUsed: committedBytes, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+        usage: { bytesUsed: committedBytes, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
         missingObjectKeys: [],
       });
     }
@@ -438,7 +458,7 @@ describe('multipart storage endpoints', () => {
 
   it('reserves recent pending capacity, caps pending uploads at ten, and ignores expired reservations', async () => {
     const setup = makeEnv();
-    const nearQuota = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic - 10 });
+    const nearQuota = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.plus - 10 });
     await createUpload(setup, nearQuota.id, 'reserve-a.enc', 6);
     const overReserved = await postFor(setup, nearQuota.id, '/v1/storage/multipart/create', { objectKey: 'reserve-b.enc', size: 5 });
     expect(overReserved?.status).toBe(413);
@@ -450,7 +470,7 @@ describe('multipart storage endpoints', () => {
     expect(eleventh?.status).toBe(429);
     expect(await eleventh!.json()).toMatchObject({ error: { code: 'rate_limited' } });
 
-    const expired = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic - 2 });
+    const expired = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.plus - 2 });
     const staleCreatedAt = new Date(Date.now() - 24 * 60 * 60 * 1000 - 1000).toISOString();
     for (let index = 0; index < 10; index += 1) {
       const oldId = `old-pending-upload-${index}`;

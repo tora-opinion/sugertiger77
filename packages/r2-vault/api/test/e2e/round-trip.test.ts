@@ -663,5 +663,5 @@ async function createSubscriptionStoreForTest(
   status: 'active' | 'canceled',
 ): Promise<void> {
   const { createSubscriptionStore } = await import('../../src/auth/index.js');
-  await createSubscriptionStore(harness.env).update(userId, { plan: 'basic', status });
+  await createSubscriptionStore(harness.env).update(userId, { plan: 'plus', status });
 }
