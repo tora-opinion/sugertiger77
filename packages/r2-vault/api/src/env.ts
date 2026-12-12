@@ -22,4 +22,6 @@ export interface Env {
   STRIPE_PRICE_ULTRA: string;
   STRIPE_PRICE_AI?: string;
   STRIPE_LEGACY_PRICE_MAP?: string;
+  /** 販売を切り替えた後も、既存契約の旧 AI Price を識別するためのカンマ区切り一覧（任意） */
+  STRIPE_LEGACY_PRICE_AI?: string;
 }

@@ -25,6 +25,7 @@ Plus・Pro・Ultra では税込月額 300 円で AI 分類を追加できます�
 オプションの予算は 1 ユーザーあたり UTC 暦月ごとに 1 ドルです。月内にプラン変更や再加入をしても使用額を引き継ぎます。
 
 - `STRIPE_PRICE_AI` には本体 3 種と `STRIPE_LEGACY_PRICE_MAP` のどの Price とも異なる月額 Price ID を指定します。
+- AI の販売用 Price を切り替えたら、旧 Price ID を `STRIPE_LEGACY_PRICE_AI`（カンマ区切り）に残してください。既存契約者の AI アイテムを識別して、解約時に請求が残らないようにするためです。
   空欄でも本体の決済・契約同期は動作します。空欄の間、Webhook は AI の契約状態を維持し、契約終了時に解除します。
 - 新規契約は `POST /v1/billing/checkout` で `aiAddon: true` を指定します。省略時は本体のみです。
   既存の有効な有料契約では `POST /v1/billing/ai-addon` に `{"enabled":true}` または `{"enabled":false}` を送ります。

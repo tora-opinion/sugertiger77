@@ -32,3 +32,4 @@ STRIPE_PRICE_ULTRA = ""
 STRIPE_PRICE_AI = ""
 # Optional reverse lookup for existing subscriptions, as a JSON object of Price IDs to paid plan IDs.
 STRIPE_LEGACY_PRICE_MAP = "{}"
+STRIPE_LEGACY_PRICE_AI = ""
