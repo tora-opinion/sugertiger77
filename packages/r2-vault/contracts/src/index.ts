@@ -179,12 +179,56 @@ export interface SyncPlanItem {
 
 export const API_PREFIX = '/v1';
 
-export type PlanId = 'basic' | 'plus' | 'pro';
-/** 価格・容量は仮置き（事業側で未決）。変更しやすいよう定数化 */
+export type PlanId = 'free' | 'plus' | 'pro' | 'ultra';
+export const PLAN_IDS: readonly PlanId[] = ['free', 'plus', 'pro', 'ultra'];
+/** Stripe 課金が必要な有料プラン（free は Stripe を通さない） */
+export type PaidPlanId = Exclude<PlanId, 'free'>;
+export const PAID_PLAN_IDS: readonly PaidPlanId[] = ['plus', 'pro', 'ultra'];
+
+const GIB = 1024 ** 3;
+const TIB = 1024 ** 4;
+
+/** 各プランの含まれる容量（暗号文バイト数）。これを超えるアップロードは quota_exceeded（現段階は全プランでハードキャップ） */
 export const PLAN_QUOTA_BYTES: Record<PlanId, number> = {
-  basic: 100 * 1024 ** 3,
-  plus: 500 * 1024 ** 3,
-  pro: 2 * 1024 ** 4,
+  free: 5 * GIB,
+  plus: 100 * GIB,
+  pro: 500 * GIB,
+  ultra: 2 * TIB,
+};
+
+/** 月額（税込・円）。free は 0。表示用の単一ソース。Stripe 側の Price と一致させること */
+export const PLAN_PRICE_JPY: Record<PlanId, number> = {
+  free: 0,
+  plus: 500,
+  pro: 2480,
+  ultra: 9800,
+};
+
+/** Free は同期（commit）を月に1回まで。有料プランは無制限。サーバー側で強制する（UTC の暦月） */
+export const PLAN_MONTHLY_SYNC_LIMIT: Record<PlanId, number | null> = {
+  free: 1,
+  plus: null,
+  pro: null,
+  ultra: null,
+};
+
+/** LLM（AI分類）の月間予算（USD マイクロドル = 1e-6 USD）。0 は AI 利用不可。Pro $10 / Ultra $50 */
+export const PLAN_LLM_MONTHLY_BUDGET_MICROUSD: Record<PlanId, number> = {
+  free: 0,
+  plus: 0,
+  pro: 10_000_000,
+  ultra: 50_000_000,
+};
+
+/**
+ * 超過従量課金（将来用・現段階では未使用）。Stripe のメーター課金が入るまでは全プランでハードキャップ。
+ * 単価は円/GB・月。上限（ceiling）は含まれる容量との合計の最大値。
+ */
+export const PLAN_OVERAGE: Record<PlanId, { jpyPerGb: number; maxTotalBytes: number } | null> = {
+  free: null,
+  plus: null,
+  pro: { jpyPerGb: 5, maxTotalBytes: 1 * TIB },
+  ultra: { jpyPerGb: 5, maxTotalBytes: 4 * TIB },
 };
 
 export type SubscriptionStatus =
@@ -204,6 +248,8 @@ export type ApiErrorCode =
   | 'invalid_request'
   | 'subscription_inactive'
   | 'quota_exceeded'
+  | 'sync_limit_exceeded' // Free の月間同期回数（1回）を超えた
+  | 'plan_not_allowed' // 現在のプランでは使えない機能（例: Free/Plus の AI 分類）
   | 'rate_limited'
   | 'llm_budget_exceeded'
   | 'not_found'
@@ -230,6 +276,14 @@ export interface MeResponse {
   plan: PlanId | null;
   subscriptionStatus: SubscriptionStatus;
   usage: { bytesUsed: number; quotaBytes: number };
+  /** 現在のプランの制限と今月の消費（UTC暦月）。UI の表示用 */
+  limits: {
+    /** 月間同期（commit）回数の上限。null は無制限 */
+    monthlySyncLimit: number | null;
+    syncsUsedThisMonth: number;
+    /** AI 分類が使えるプランか */
+    llmEnabled: boolean;
+  };
 }
 
 // --- storage（D） ---
@@ -374,7 +428,7 @@ export interface MultipartAbortRequest {
 
 // --- billing（E） ---
 export interface CheckoutRequest {
-  plan: PlanId;
+  plan: PaidPlanId;
 }
 export interface UrlResponse {
   url: string;
