@@ -55,6 +55,21 @@ it('uses the same account plan and status for profile, upload access, and AI acc
   expect(upstream).toHaveBeenCalledTimes(1);
 });
 
+it('disables classification without an OpenAI key even for active Ultra accounts', async () => {
+  const harness = makeRouterHarness();
+  harness.env.OPENAI_API_KEY = '';
+  const { userId, token } = await registerAndLogin(harness, 'local-ultra@e2e.invalid');
+  await activateSubscription(harness, userId, 'ultra');
+  const upstream = vi.fn();
+  vi.stubGlobal('fetch', upstream);
+
+  const profile = await harness.routerFetch('https://api.example.test/v1/me', { headers: bearer(token) });
+  expect(await profile.json()).toMatchObject({ plan: 'ultra', limits: { llmEnabled: false } });
+  const response = await apiJson(harness, token, '/v1/llm/classify', llmRequest);
+  expect(response.status).toBe(503);
+  expect(upstream).not.toHaveBeenCalled();
+});
+
 it.each([
   ['pro', 10_000_000],
   ['ultra', 50_000_000],

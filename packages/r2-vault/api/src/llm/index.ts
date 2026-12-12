@@ -168,6 +168,9 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
     if (!Number.isSafeInteger(monthlyBudgetMicroUsd) || monthlyBudgetMicroUsd <= 0) {
       return errorResponse('plan_not_allowed', 'Plan does not allow AI classification', 403);
     }
+    if (!env.OPENAI_API_KEY?.trim()) {
+      return errorResponse('internal', 'Classification unavailable', 503);
+    }
 
     const parsedBody = await readRequestBody(req);
     if (!parsedBody.ok) {
@@ -325,7 +328,6 @@ export async function handleLlm(
   if (req.method !== 'POST') {
     return errorResponse('invalid_request', 'Method not allowed', 405);
   }
-
   const handler = createLlmHandler({
     authenticate,
     subscriptionStore: createSubscriptionStore(env),
