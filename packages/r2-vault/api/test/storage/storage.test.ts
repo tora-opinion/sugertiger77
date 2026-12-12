@@ -11,22 +11,11 @@ import {
   TEST_PLAN_QUOTA_BYTES,
 } from './helpers.js';
 
-vi.mock('r2-vault-contracts', () => ({
-  MANIFEST_OBJECT_KEY: 'manifest.enc',
-  MANIFEST_QUOTA_ALLOWANCE_BYTES: 64 * 1024 ** 2,
-  MULTIPART_THRESHOLD_BYTES: 64 * 1024 ** 2,
+vi.mock(import('r2-vault-contracts'), async (importOriginal) => ({
+  ...await importOriginal(),
   MULTIPART_MAX_OBJECT_BYTES: 10_000 * 90 * 1024 ** 2,
   multipartPartSize: (size: number) => Math.max(4, Math.ceil(size / 100) * 4),
   multipartPartCount: (size: number) => Math.ceil(size / Math.max(4, Math.ceil(size / 100) * 4)),
-  PLAN_QUOTA_BYTES: {
-    free: 5 * 1024 ** 3,
-    plus: 100 * 1024 ** 3,
-    pro: 500 * 1024 ** 3,
-    ultra: 2 * 1024 ** 4,
-  },
-  PLAN_MONTHLY_SYNC_LIMIT: { free: 1, plus: null, pro: null, ultra: null },
-  PLAN_LLM_MONTHLY_BUDGET_MICROUSD: { free: 0, plus: 0, pro: 1_000_000, ultra: 3_000_000 },
-  isSubscriptionUsable: (status: string) => status === 'active' || status === 'trialing',
 }));
 
 function base64url(text: string): string {

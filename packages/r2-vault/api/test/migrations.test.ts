@@ -104,13 +104,14 @@ it('migrates populated 0013 data through 0014 and 0015 and defaults legacy regis
 
     applyMigrations(db, ['0014_plans_free_ultra.sql', '0015_llm_budget_microusd.sql']);
     expect(db.prepare('SELECT * FROM users ORDER BY id').all()).toEqual(users.map((row, index) => ({
-      ...row, plan: oldAccounts[index].nextPlan, subscription_status: oldAccounts[index].nextStatus, manifest_deletion_epoch: 0,
+      ...row, plan: oldAccounts[index].nextPlan, ai_addon: 0,
+      subscription_status: oldAccounts[index].nextStatus, manifest_deletion_epoch: 0,
     })));
     const newUserId = '00000000-0000-4000-8000-000000000099';
     db.prepare('INSERT INTO users (id, email, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(newUserId, 'new@example.test', 'fixture-hash', 'fixture-salt', '2026-12-01T00:00:00Z');
-    expect(db.prepare('SELECT plan, subscription_status FROM users WHERE id = ?').get(newUserId))
-      .toEqual({ plan: 'free', subscription_status: 'active' });
+    expect(db.prepare('SELECT plan, ai_addon, subscription_status FROM users WHERE id = ?').get(newUserId))
+      .toEqual({ plan: 'free', ai_addon: 0, subscription_status: 'active' });
     for (const [index, table] of migratedTables.entries()) {
       const rows = expectedChildren[index];
       expect(db.prepare(`SELECT * FROM ${table} ORDER BY user_id`).all())
@@ -127,6 +128,22 @@ it('migrates populated 0013 data through 0014 and 0015 and defaults legacy regis
     for (const [index, table] of childTables.entries()) {
       expect(db.prepare(`SELECT * FROM ${table} ORDER BY user_id`).all()).toEqual(expectedChildren[index].slice(1));
     }
+  } finally {
+    db.close();
+  }
+});
+
+it('restricts ai_addon to 0 or 1 and preserves opt-in through the LLM budget migration', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    seedLegacySchema(db);
+    applyMigrations(db, ['0014_plans_free_ultra.sql']);
+    const setAddon = db.prepare("UPDATE users SET ai_addon = ? WHERE plan = 'plus'");
+    setAddon.run(1);
+    expect(() => setAddon.run(null)).toThrow(/NOT NULL/);
+    expect(() => setAddon.run(2)).toThrow(/CHECK/);
+    applyMigrations(db, ['0015_llm_budget_microusd.sql']);
+    expect(db.prepare("SELECT ai_addon FROM users WHERE plan = 'plus'").get()).toEqual({ ai_addon: 1 });
   } finally {
     db.close();
   }

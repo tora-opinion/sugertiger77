@@ -1,7 +1,7 @@
 import {
   PLAN_IDS,
-  PLAN_LLM_MONTHLY_BUDGET_MICROUSD,
   isSubscriptionUsable,
+  llmMonthlyBudgetMicroUsd,
   type ApiErrorCode,
   type AuthedUser,
   type LlmClassifyItem,
@@ -66,6 +66,7 @@ export interface LlmUsageStore {
     monthKey: string;
     minuteKey: string;
     plan: PlanId;
+    aiAddon: boolean;
     reservationCostMicroUsd: number;
     minuteLimit: number;
     now: number;
@@ -164,7 +165,7 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
     if (!isPlanId(subscription.plan)) {
       return errorResponse('plan_not_allowed', 'Plan does not allow AI classification', 403);
     }
-    const monthlyBudgetMicroUsd = PLAN_LLM_MONTHLY_BUDGET_MICROUSD[subscription.plan];
+    const monthlyBudgetMicroUsd = llmMonthlyBudgetMicroUsd(subscription.plan, subscription.aiAddon);
     if (!Number.isSafeInteger(monthlyBudgetMicroUsd) || monthlyBudgetMicroUsd <= 0) {
       return errorResponse('plan_not_allowed', 'Plan does not allow AI classification', 403);
     }
@@ -244,6 +245,7 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
         monthKey,
         minuteKey: `${reservationIso.slice(0, 16)}Z`,
         plan: subscription.plan,
+        aiAddon: subscription.aiAddon,
         minuteLimit,
         reservationCostMicroUsd,
         now: reservedAt.getTime(),
@@ -403,16 +405,8 @@ export class D1LlmCacheStore implements LlmCacheStore {
 export class D1LlmUsageStore implements LlmUsageStore {
   public constructor(private readonly db: D1Database) {}
 
-  public async reserve(input: {
-    userId: string;
-    monthKey: string;
-    minuteKey: string;
-    plan: PlanId;
-    reservationCostMicroUsd: number;
-    minuteLimit: number;
-    now: number;
-  }): Promise<UsageReservation> {
-    const budget = PLAN_LLM_MONTHLY_BUDGET_MICROUSD[input.plan];
+  public async reserve(input: Parameters<LlmUsageStore['reserve']>[0]): Promise<UsageReservation> {
+    const budget = llmMonthlyBudgetMicroUsd(input.plan, input.aiAddon);
     if (
       !Number.isSafeInteger(input.reservationCostMicroUsd) ||
       input.reservationCostMicroUsd < 0
@@ -423,7 +417,7 @@ export class D1LlmUsageStore implements LlmUsageStore {
         `INSERT INTO llm_usage
            (user_id, month_key, month_count, monthly_input_chars, minute_key, minute_count, updated_at, monthly_cost_microusd)
          SELECT users.id, ?2, 0, 0, ?3, 1, ?4, ?5 FROM users
-         WHERE users.id = ?1 AND users.plan = ?8
+         WHERE users.id = ?1 AND users.plan = ?8 AND users.ai_addon = ?9
            AND users.subscription_status IN ('active', 'trialing') AND users.deletion_started_at IS NULL
            AND ?6 > 0 AND ?5 <= ?6
            AND NOT EXISTS (SELECT 1 FROM llm_usage WHERE user_id = ?1 AND month_key > ?2)
@@ -452,6 +446,7 @@ export class D1LlmUsageStore implements LlmUsageStore {
         budget,
         input.minuteLimit,
         input.plan,
+        input.aiAddon ? 1 : 0,
       )
       .first<{ monthly_cost_microusd: number; minute_count: number }>();
     if (row) return 'ok';
@@ -460,7 +455,7 @@ export class D1LlmUsageStore implements LlmUsageStore {
     // classifies the already-rejected request for the contract response.
     const current = await this.db
       .prepare(
-        `SELECT users.plan, users.subscription_status, users.deletion_started_at,
+        `SELECT users.plan, users.subscription_status, users.deletion_started_at, users.ai_addon,
                 COALESCE(llm_usage.monthly_cost_microusd, 0) AS monthly_cost_microusd
          FROM users
          LEFT JOIN llm_usage ON llm_usage.user_id = users.id AND llm_usage.month_key = ?2
@@ -471,13 +466,15 @@ export class D1LlmUsageStore implements LlmUsageStore {
         plan: string | null;
         subscription_status: SubscriptionRecord['status'];
         deletion_started_at: string | null;
+        ai_addon: number;
         monthly_cost_microusd: number;
       }>();
     if (!current || current.deletion_started_at !== null || !isSubscriptionUsable(current.subscription_status)) {
       return 'inactive';
     }
-    if (!isPlanId(current.plan) || PLAN_LLM_MONTHLY_BUDGET_MICROUSD[current.plan] <= 0) return 'plan';
-    if (current.plan !== input.plan) return 'plan_changed';
+    const aiAddon = current.ai_addon === 1;
+    if (!isPlanId(current.plan) || llmMonthlyBudgetMicroUsd(current.plan, aiAddon) <= 0) return 'plan';
+    if (current.plan !== input.plan || aiAddon !== input.aiAddon) return 'plan_changed';
     if (current.monthly_cost_microusd + input.reservationCostMicroUsd > budget) return 'budget';
     return 'minute';
   }

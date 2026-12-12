@@ -5,24 +5,13 @@ import { bearer, executionContext, makeStorageEnv as makeEnv, TEST_PLAN_QUOTA_BY
 
 const TEST_PART_SIZE = 4;
 
-vi.mock('r2-vault-contracts', () => {
+vi.mock(import('r2-vault-contracts'), async (importOriginal) => {
   const partSize = (size: number) => Math.max(4, Math.ceil(size / 100) * 4);
   return {
-    MANIFEST_OBJECT_KEY: 'manifest.enc',
-    MANIFEST_QUOTA_ALLOWANCE_BYTES: 64 * 1024 ** 2,
-    MULTIPART_THRESHOLD_BYTES: 64 * 1024 ** 2,
+    ...await importOriginal(),
     MULTIPART_MAX_OBJECT_BYTES: 10_000 * 90 * 1024 ** 2,
     multipartPartSize: partSize,
     multipartPartCount: (size: number) => Math.ceil(size / partSize(size)),
-    PLAN_QUOTA_BYTES: {
-      free: 5 * 1024 ** 3,
-      plus: 100 * 1024 ** 3,
-      pro: 500 * 1024 ** 3,
-      ultra: 2 * 1024 ** 4,
-    },
-    PLAN_MONTHLY_SYNC_LIMIT: { free: 1, plus: null, pro: null, ultra: null },
-    PLAN_LLM_MONTHLY_BUDGET_MICROUSD: { free: 0, plus: 0, pro: 1_000_000, ultra: 3_000_000 },
-    isSubscriptionUsable: (status: string) => status === 'active' || status === 'trialing',
   };
 });
 

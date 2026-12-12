@@ -11,6 +11,7 @@ CREATE TABLE users_new (
   password_salt TEXT NOT NULL,
   created_at TEXT NOT NULL,
   plan TEXT DEFAULT 'free' CHECK (plan IS NULL OR plan IN ('free', 'plus', 'pro', 'ultra')),
+  ai_addon INTEGER NOT NULL DEFAULT 0 CHECK (ai_addon IN (0,1)),
   subscription_status TEXT NOT NULL DEFAULT 'active'
     CHECK (subscription_status IN ('none', 'trialing', 'active', 'past_due', 'canceled')),
   stripe_customer_id TEXT UNIQUE,
@@ -24,7 +25,7 @@ CREATE TABLE users_new (
 );
 
 INSERT INTO users_new (
-  id, email, password_hash, password_salt, created_at, plan, subscription_status,
+  id, email, password_hash, password_salt, created_at, plan, ai_addon, subscription_status,
   stripe_customer_id, current_period_end, bytes_used, stripe_subscription_id,
   deletion_started_at, tokens_valid_after, storage_commit_id
 )
@@ -37,6 +38,7 @@ SELECT
     WHEN plan = 'pro' THEN 'ultra'
     ELSE plan
   END,
+  0, -- The 0013 schema has no separate AI subscription.
   CASE WHEN plan IS NULL AND subscription_status = 'none' THEN 'active' ELSE subscription_status END,
   stripe_customer_id, current_period_end, bytes_used, stripe_subscription_id,
   deletion_started_at, tokens_valid_after, storage_commit_id

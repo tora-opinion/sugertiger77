@@ -1,8 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { AI_ADDON_MONTHLY_BUDGET_MICROUSD } from 'r2-vault-contracts';
 import { createSubscriptionStore } from '../../src/auth/index.js';
 import { estimateMaximumRequestCostMicroUsd } from '../../src/llm/index.js';
 import { bearer } from '../storage/helpers.js';
-import { activateSubscription, apiJson, makeRouterHarness, registerAndLogin } from './helpers.js';
+import { apiJson, makeRouterHarness, registerAndLogin } from './helpers.js';
 
 const llmRequest = { items: [{ ext: '.zxq', size: 24, parentDir: '~/Projects' }] };
 
@@ -11,11 +12,35 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('uses the same account plan and status for profile, upload access, and AI access', async () => {
+it('routes authenticated AI requests and returns the stored state without Stripe on a retry', async () => {
+  const harness = makeRouterHarness();
+  const { userId, token } = await registerAndLogin(harness, 'addon-retry@e2e.invalid');
+  const route = '/v1/billing/ai-addon';
+  const retry = () => apiJson(harness, token, route, { enabled: true });
+  const outbound = vi.fn(async () => { throw new Error('unexpected external request'); });
+  vi.stubGlobal('fetch', outbound);
+  expect((await harness.routerFetch(`https://api.example.test${route}`, { method: 'POST' })).status).toBe(401);
+  expect((await retry()).status).toBe(403);
+  harness.env.STRIPE_PRICE_AI = 'price-ai';
+  await createSubscriptionStore(harness.env).applyStripeSubscription(userId, 'sub_paid', {
+    plan: 'plus', status: 'active', stripeCustomerId: 'cus_paid', aiAddon: true, currentPeriodEnd: null,
+  }, null);
+  const response = await retry();
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ aiAddon: true });
+  expect(outbound).not.toHaveBeenCalled();
+});
+
+it('keeps profile and AI access in sync while upload access only requires a usable subscription', async () => {
   const harness = makeRouterHarness();
   const { userId, token } = await registerAndLogin(harness, 'plan-state@e2e.invalid');
   const store = createSubscriptionStore(harness.env);
-  const upstream = vi.fn(async () => Response.json({ status: 'completed', output: [] }));
+  const upstream = vi.fn(async () => Response.json({
+    status: 'completed',
+    output: [{ type: 'message', content: [{
+      type: 'output_text', text: JSON.stringify({ results: [{ index: 0, verdict: 'keep', confidence: 0.8 }] }),
+    }] }],
+  }));
   vi.stubGlobal('fetch', upstream);
 
   const profile = () => harness.routerFetch('https://api.example.test/v1/me', { headers: bearer(token) });
@@ -28,7 +53,7 @@ it('uses the same account plan and status for profile, upload access, and AI acc
   expect(freeProfile.status).toBe(200);
   expect(await freeProfile.json()).toMatchObject({
     plan: 'free', subscriptionStatus: 'active',
-    limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 0, llmEnabled: false },
+    limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 0, aiAddon: false, llmEnabled: false },
   });
   expect((await reserveUpload('free-data.enc')).status).toBe(200);
   const free = await classify();
@@ -39,9 +64,21 @@ it('uses the same account plan and status for profile, upload access, and AI acc
 
   await store.update(userId, { plan: 'pro', status: 'active' });
   expect(await (await profile()).json()).toMatchObject({
-    plan: 'pro', subscriptionStatus: 'active', limits: { monthlySyncLimit: null, llmEnabled: true },
+    plan: 'pro', subscriptionStatus: 'active', limits: { monthlySyncLimit: null, aiAddon: false, llmEnabled: false },
   });
+  expect((await reserveUpload('paid-data.enc')).status).toBe(200);
+  expect((await classify()).status).toBe(403);
+  expect(upstream).not.toHaveBeenCalled();
+  expect(harness.db.llmUsage.size).toBe(0);
+
+  await store.update(userId, { aiAddon: true });
+  expect(await (await profile()).json()).toMatchObject({ limits: { aiAddon: true, llmEnabled: true } });
   expect((await classify()).status).toBe(200);
+  expect(upstream).toHaveBeenCalledTimes(1);
+
+  await store.update(userId, { aiAddon: false });
+  expect(await (await profile()).json()).toMatchObject({ limits: { aiAddon: false, llmEnabled: false } });
+  expect((await classify()).status).toBe(403);
   expect(upstream).toHaveBeenCalledTimes(1);
 
   await store.update(userId, { status: 'canceled' });
@@ -55,37 +92,37 @@ it('uses the same account plan and status for profile, upload access, and AI acc
   expect(upstream).toHaveBeenCalledTimes(1);
 });
 
-it('disables classification without an OpenAI key even for active Ultra accounts', async () => {
+it('disables classification without an OpenAI key even for active Ultra accounts with the add-on', async () => {
   const harness = makeRouterHarness();
   harness.env.OPENAI_API_KEY = '';
   const { userId, token } = await registerAndLogin(harness, 'local-ultra@e2e.invalid');
-  await activateSubscription(harness, userId, 'ultra');
+  await createSubscriptionStore(harness.env).update(userId, { plan: 'ultra', status: 'active', aiAddon: true });
   const upstream = vi.fn();
   vi.stubGlobal('fetch', upstream);
 
   const profile = await harness.routerFetch('https://api.example.test/v1/me', { headers: bearer(token) });
-  expect(await profile.json()).toMatchObject({ plan: 'ultra', limits: { llmEnabled: false } });
+  expect(await profile.json()).toMatchObject({ plan: 'ultra', limits: { aiAddon: true, llmEnabled: false } });
   const response = await apiJson(harness, token, '/v1/llm/classify', llmRequest);
   expect(response.status).toBe(503);
   expect(upstream).not.toHaveBeenCalled();
 });
 
-it.each([
-  ['pro', 1_000_000],
-  ['ultra', 3_000_000],
-] as const)('admits one of two concurrent %s requests when only one estimate fits the budget', async (plan, budget) => {
+it.each(['plus', 'pro', 'ultra'] as const)('admits one of two concurrent %s requests when only one estimate fits the AI add-on budget', async (plan) => {
+  const budget = AI_ADDON_MONTHLY_BUDGET_MICROUSD;
   const month = '2026-12';
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date(`${month}-15T01:02:03Z`));
   const harness = makeRouterHarness();
   const { userId, token } = await registerAndLogin(harness, 'llm-budget@e2e.invalid');
-  await activateSubscription(harness, userId, plan);
+  await createSubscriptionStore(harness.env).update(userId, { plan, status: 'active', aiAddon: true });
   const classify = () => apiJson(harness, token, '/v1/llm/classify', llmRequest);
   let upstreamBody = '';
   const upstream = vi.fn<typeof fetch>(async (input, init) => {
     upstreamBody = await new Request(input, init).text();
     return Response.json({
-      status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+      status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: '{"results":[]}' }] }],
+      usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
     });
   });
   vi.stubGlobal('fetch', upstream);
