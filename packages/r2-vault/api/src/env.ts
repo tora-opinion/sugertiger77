@@ -20,5 +20,6 @@ export interface Env {
   STRIPE_PRICE_PLUS: string;
   STRIPE_PRICE_PRO: string;
   STRIPE_PRICE_ULTRA: string;
+  STRIPE_PRICE_AI?: string;
   STRIPE_LEGACY_PRICE_MAP?: string;
 }

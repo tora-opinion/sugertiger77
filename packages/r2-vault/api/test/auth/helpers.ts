@@ -7,6 +7,7 @@ export interface FakeUser {
   password_salt: string;
   created_at: string;
   plan: 'free' | 'plus' | 'pro' | 'ultra' | null;
+  ai_addon: number;
   subscription_status: 'none' | 'trialing' | 'active' | 'past_due' | 'canceled';
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
@@ -112,6 +113,7 @@ export class FakeD1 {
   readonly attempts = new Map<string, FakeAttempt>();
   readonly cronLeases = new Map<string, { holder: string; expiresAt: number }>();
   readonly checkoutLeases = new Map<string, { user_id: string; expires_at: number }>();
+  readonly stripeCustomerLocks = new Map<string, { event_id: string; locked_at: number }>();
   readonly objectUsage = new Map<string, FakeObjectUsage>();
   readonly multipartUploads = new Map<string, FakeMultipartUploadRow>();
   readonly llmUsage = new Map<string, FakeLlmUsage>();
@@ -135,6 +137,7 @@ export class FakeD1 {
     const users = copy(this.users);
     const attempts = copy(this.attempts);
     const checkoutLeases = copy(this.checkoutLeases);
+    const stripeCustomerLocks = copy(this.stripeCustomerLocks);
     const objectUsage = copy(this.objectUsage);
     const multipartUploads = copy(this.multipartUploads);
     const llmUsage = copy(this.llmUsage);
@@ -145,6 +148,7 @@ export class FakeD1 {
       this.replaceMap(this.users, users);
       this.replaceMap(this.attempts, attempts);
       this.replaceMap(this.checkoutLeases, checkoutLeases);
+      this.replaceMap(this.stripeCustomerLocks, stripeCustomerLocks);
       this.replaceMap(this.objectUsage, objectUsage);
       this.replaceMap(this.multipartUploads, multipartUploads);
       this.replaceMap(this.llmUsage, llmUsage);
@@ -161,6 +165,7 @@ export class FakeD1 {
       password_salt: '11'.repeat(16),
       created_at: new Date().toISOString(),
       plan: 'plus',
+      ai_addon: 0,
       subscription_status: 'active',
       stripe_customer_id: null,
       stripe_subscription_id: null,
@@ -235,25 +240,27 @@ export class FakeD1 {
         tokens_valid_after: user.tokens_valid_after,
       }] : []);
     }
-    if (normalized.startsWith('select id, plan, subscription_status, stripe_customer_id, current_period_end, stripe_subscription_id from users')) {
+    if (normalized.startsWith('select id, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end, stripe_subscription_id from users')) {
       const user = normalized.includes('where stripe_customer_id')
         ? [...this.users.values()].find((item) => item.stripe_customer_id === values[0])
         : this.users.get(String(values[0]));
       return result(user ? [{
         id: user.id,
         plan: user.plan,
+        ai_addon: user.ai_addon,
         subscription_status: user.subscription_status,
         stripe_customer_id: user.stripe_customer_id,
         current_period_end: user.current_period_end,
         stripe_subscription_id: user.stripe_subscription_id,
       }] : []);
     }
-    if (normalized.startsWith('select id, email, plan, subscription_status, bytes_used from users')) {
+    if (normalized.startsWith('select id, email, plan, ai_addon, subscription_status, bytes_used from users')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{
         id: user.id,
         email: user.email,
         plan: user.plan,
+        ai_addon: user.ai_addon,
         subscription_status: user.subscription_status,
         bytes_used: user.bytes_used,
       }] : []);
@@ -307,7 +314,8 @@ export class FakeD1 {
       const [leaseId, expiresAt, userId, now] = values;
       const user = this.users.get(String(userId));
       if (!user || user.deletion_started_at !== null) return result();
-      if (user.stripe_subscription_id && ['active', 'trialing', 'past_due'].includes(user.subscription_status)) {
+      if (normalized.includes('coalesce(stripe_subscription_id') && user.stripe_subscription_id &&
+          ['active', 'trialing', 'past_due'].includes(user.subscription_status)) {
         return result();
       }
       if ([...this.checkoutLeases.values()].some((lease) =>
@@ -340,6 +348,32 @@ export class FakeD1 {
         if (lease.user_id === userId && matches && this.checkoutLeases.delete(id)) changes++;
       }
       return result([], changes);
+    }
+    if (normalized.startsWith('insert into stripe_customer_locks')) {
+      const [customerId, eventId, now, cutoff] = values;
+      const lock = this.stripeCustomerLocks.get(String(customerId));
+      if (lock && lock.event_id !== eventId && lock.locked_at >= Number(cutoff)) return result();
+      this.stripeCustomerLocks.set(String(customerId), { event_id: String(eventId), locked_at: Number(now) });
+      return result([], 1);
+    }
+    if (normalized.startsWith('delete from stripe_customer_locks where event_id')) {
+      let changes = 0;
+      for (const [id, lock] of this.stripeCustomerLocks) {
+        if (lock.event_id === values[0] && this.stripeCustomerLocks.delete(id)) changes++;
+      }
+      return result([], changes);
+    }
+    if (normalized.startsWith('select 1 as ready from users where') ||
+        normalized.startsWith('update users set ai_addon = ?7 where')) {
+      const [userId, subscriptionId, customerId, plan, leaseId, now, enabled] = values;
+      const user = this.users.get(String(userId));
+      const lease = this.checkoutLeases.get(String(leaseId));
+      if (!user || user.stripe_subscription_id !== subscriptionId || user.stripe_customer_id !== customerId ||
+          user.plan !== plan || user.deletion_started_at !== null || !['active', 'trialing'].includes(user.subscription_status) ||
+          !lease || lease.user_id !== userId || lease.expires_at <= Number(now)) return result();
+      if (normalized.startsWith('select')) return result([{ ready: 1 }]);
+      user.ai_addon = Number(enabled);
+      return result([], 1);
     }
     if (normalized.startsWith('select stripe_customer_id, stripe_subscription_id from users where id')) {
       const user = this.users.get(String(values[0]));
@@ -499,6 +533,7 @@ export class FakeD1 {
         password_salt: passwordSalt,
         created_at: createdAt,
         plan: 'free',
+        ai_addon: 0,
         subscription_status: 'active',
         stripe_customer_id: null,
         stripe_subscription_id: null,
@@ -666,6 +701,20 @@ export class FakeD1 {
       user.password_salt = passwordSalt;
       return result([], 1);
     }
+    if (normalized.startsWith('update users set plan = coalesce(?1, plan)')) {
+      const [plan, status, subscriptionId, customerId, periodEnd, aiAddon, userId, expectedId] = values;
+      const user = this.users.get(String(userId));
+      if (!user || user.deletion_started_at !== null || user.stripe_subscription_id !== expectedId) return result();
+      if (plan !== null) user.plan = plan as FakeUser['plan'];
+      user.subscription_status = status as FakeUser['subscription_status'];
+      user.stripe_subscription_id = subscriptionId as string | null;
+      if (customerId !== null && (subscriptionId !== null || user.stripe_customer_id === null)) {
+        user.stripe_customer_id = String(customerId);
+      }
+      user.current_period_end = periodEnd as string | null;
+      if (aiAddon !== null) user.ai_addon = Number(aiAddon);
+      return result([], 1);
+    }
     if (normalized.startsWith('update users set ')) {
       const match = normalized.match(/^update users set (.+) where id = \?$/);
       if (!match) throw new Error(`unsupported fake SQL: ${normalized}`);
@@ -675,6 +724,7 @@ export class FakeD1 {
       if (!user) return result();
       const columnMap: Record<string, keyof FakeUser> = {
         plan: 'plan',
+        ai_addon: 'ai_addon',
         subscription_status: 'subscription_status',
         stripe_customer_id: 'stripe_customer_id',
         stripe_subscription_id: 'stripe_subscription_id',

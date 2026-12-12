@@ -8,6 +8,7 @@ import { MANIFEST_OBJECT_KEY, type Classification, type FileEntry, type Platform
 import { createClassifier, scan } from '../../../core/src/classify/index.js';
 import { vaultCrypto } from '../../../core/src/crypto/index.js';
 import { createApiClient, createSyncEngine } from '../../../core/src/sync/index.js';
+import { createSubscriptionStore } from '../../src/auth/index.js';
 import {
   activateSubscription,
   apiJson,
@@ -336,7 +337,7 @@ describe('real router + core end-to-end round trips', () => {
   it('redacts LLM metadata and keeps/syncs unknown files when the upstream fails', async () => {
     const harness = makeRouterHarness();
     const account = await registerAndLogin(harness, 'llm@e2e.invalid');
-    await activateSubscription(harness, account.userId, 'pro');
+    await createSubscriptionStore(harness.env).update(account.userId, { plan: 'pro', status: 'active', aiAddon: true });
     const openAiRequests: Array<{ url: string; body: string }> = [];
     const fakeOpenAi: typeof fetch = async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
@@ -662,6 +663,5 @@ async function createSubscriptionStoreForTest(
   userId: string,
   status: 'active' | 'canceled',
 ): Promise<void> {
-  const { createSubscriptionStore } = await import('../../src/auth/index.js');
   await createSubscriptionStore(harness.env).update(userId, { plan: 'plus', status });
 }

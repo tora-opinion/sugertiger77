@@ -1,7 +1,9 @@
 // 担当E: Stripe課金。このファイルと billing/ 配下だけ編集してよい。
 import Stripe from 'stripe';
-import { PAID_PLAN_IDS } from 'r2-vault-contracts';
+import { AI_ADDON_ELIGIBLE_PLANS, PAID_PLAN_IDS, isSubscriptionUsable } from 'r2-vault-contracts';
 import type {
+  AiAddonResponse,
+  ApiErrorCode,
   AuthedUser,
   PaidPlanId,
   SubscriptionRecord,
@@ -20,6 +22,7 @@ const STATE_EVENT_TYPES = new Set([
 ]);
 const BILLING_PATHS = new Set([
   '/v1/billing/checkout',
+  '/v1/billing/ai-addon',
   '/v1/billing/portal',
   '/v1/billing/webhook',
 ]);
@@ -54,6 +57,11 @@ export interface StripeLikeClient {
   };
   subscriptions: {
     retrieve(subscriptionId: string): Promise<unknown>;
+    update(
+      subscriptionId: string,
+      params: Stripe.SubscriptionUpdateParams,
+      options?: Stripe.RequestOptions,
+    ): Promise<unknown>;
     cancel(subscriptionId: string): Promise<unknown>;
     list(params: {
       customer: string;
@@ -130,7 +138,7 @@ function orderingCustomerId(event: StripeEventRecord): string | null {
 
 function apiError(
   status: number,
-  code: 'unauthorized' | 'invalid_request' | 'not_found' | 'internal',
+  code: ApiErrorCode,
   message: string,
 ): Response {
   return Response.json({ error: { code, message } }, { status });
@@ -180,7 +188,18 @@ function priceConfiguration(env: Env) {
       addPrice(id, plan);
     }
   }
-  return { salePrices, plansByPrice };
+  const aiPrice = isNonEmptyString(env.STRIPE_PRICE_AI) ? env.STRIPE_PRICE_AI : undefined;
+  if (aiPrice && (aiPrice !== aiPrice.trim() || plansByPrice.has(aiPrice))) {
+    throw new BillingConfigurationError('stripe AI price is invalid or configured more than once');
+  }
+  return { salePrices, plansByPrice, aiPrice };
+}
+
+type PriceConfiguration = ReturnType<typeof priceConfiguration>;
+
+function requireAiPrice(prices: PriceConfiguration): string {
+  if (!prices.aiPrice) throw new BillingConfigurationError('stripe AI price is not configured');
+  return prices.aiPrice;
 }
 
 function appUrl(env: Env, path: string): string {
@@ -260,12 +279,11 @@ function subscriptionStatus(value: string): SubscriptionStatus {
   }
 }
 
-function priceIdFromItem(value: unknown): string {
-  if (!isRecord(value)) throw new BillingInputError('invalid webhook payload');
+function priceIdFromItem(value: Record<string, unknown>): string {
   const price = value.price;
   if (isNonEmptyString(price)) return price;
   if (isRecord(price) && isNonEmptyString(price.id)) return price.id;
-  throw new BillingInputError('invalid webhook payload');
+  throw new Error('invalid Stripe subscription item price');
 }
 
 interface ParsedCheckoutEvent {
@@ -396,7 +414,7 @@ function unavailableAccount(): Response {
   return apiError(410, 'not_found', 'account is unavailable');
 }
 
-const CHECKOUT_LEASE_MS = 5 * 60 * 1000;
+const BILLING_LEASE_MS = 5 * 60 * 1000;
 const CHECKOUT_ELIGIBLE_USER = `deletion_started_at IS NULL
   AND NOT (COALESCE(stripe_subscription_id, '') <> '' AND subscription_status IN ('active', 'trialing', 'past_due'))`;
 
@@ -406,6 +424,26 @@ function checkoutConflict(): Response {
 
 async function checkoutUnavailable(env: Env, userId: string): Promise<Response> {
   return await isAccountUnavailable(env, userId) ? unavailableAccount() : checkoutConflict();
+}
+
+async function acquireBillingLease(env: Env, userId: string, operation: 'checkout' | 'ai-addon'): Promise<string | null> {
+  const now = Date.now();
+  const leaseId = crypto.randomUUID();
+  const eligible = operation === 'checkout' ? CHECKOUT_ELIGIBLE_USER : 'deletion_started_at IS NULL';
+  await env.DB.prepare('DELETE FROM checkout_in_progress WHERE user_id = ? AND expires_at <= ?')
+    .bind(userId, now).run();
+  const lease = await env.DB.prepare(
+    `INSERT INTO checkout_in_progress (user_id, lease_id, expires_at)
+     SELECT id, ?1, ?2 FROM users
+     WHERE id = ?3 AND ${eligible}
+       AND NOT EXISTS (SELECT 1 FROM checkout_in_progress WHERE user_id = ?3 AND expires_at > ?4)`,
+  ).bind(leaseId, now + BILLING_LEASE_MS, userId, now).run();
+  return lease.meta.changes === 1 ? leaseId : null;
+}
+
+async function releaseBillingLease(env: Env, userId: string, leaseId: string): Promise<void> {
+  await env.DB.prepare('DELETE FROM checkout_in_progress WHERE user_id = ? AND lease_id = ?')
+    .bind(userId, leaseId).run();
 }
 
 async function checkout(
@@ -423,28 +461,25 @@ async function checkout(
   } catch {
     return apiError(400, 'invalid_request', 'invalid request');
   }
-  if (!isRecord(body) || !isPaidPlanId(body.plan)) {
+  if (!isRecord(body) || !isPaidPlanId(body.plan) ||
+    (body.aiAddon !== undefined && typeof body.aiAddon !== 'boolean')) {
     return apiError(400, 'invalid_request', 'invalid request');
   }
 
   const plan = body.plan;
-  const price = priceConfiguration(env).salePrices[plan];
+  if (body.aiAddon && !AI_ADDON_ELIGIBLE_PLANS.includes(plan)) {
+    return apiError(403, 'plan_not_allowed', 'AI classification is not available for this plan');
+  }
+  const prices = priceConfiguration(env);
+  const price = prices.salePrices[plan];
+  const aiPrice = body.aiAddon ? requireAiPrice(prices) : undefined;
   const successUrl = appUrl(env, '/billing/success');
   const cancelUrl = appUrl(env, '/billing/cancel');
   const record = await deps.store.get(user.userId);
   if (!record) return apiError(401, 'unauthorized', 'unauthorized');
 
-  const now = Date.now();
-  const leaseId = crypto.randomUUID();
-  await env.DB.prepare('DELETE FROM checkout_in_progress WHERE user_id = ? AND expires_at <= ?')
-    .bind(user.userId, now).run();
-  const lease = await env.DB.prepare(
-    `INSERT INTO checkout_in_progress (user_id, lease_id, expires_at)
-     SELECT id, ?1, ?2 FROM users
-     WHERE id = ?3 AND ${CHECKOUT_ELIGIBLE_USER}
-       AND NOT EXISTS (SELECT 1 FROM checkout_in_progress WHERE user_id = ?3 AND expires_at > ?4)`,
-  ).bind(leaseId, now + CHECKOUT_LEASE_MS, user.userId, now).run();
-  if (lease.meta.changes !== 1) return checkoutUnavailable(env, user.userId);
+  const leaseId = await acquireBillingLease(env, user.userId, 'checkout');
+  if (!leaseId) return checkoutUnavailable(env, user.userId);
 
   let creatingSession = false;
   try {
@@ -484,26 +519,33 @@ async function checkout(
       `UPDATE checkout_in_progress SET expires_at = ?1
        WHERE user_id = ?2 AND lease_id = ?3 AND expires_at > ?4
          AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND ${CHECKOUT_ELIGIBLE_USER})`,
-    ).bind(readyAt + CHECKOUT_LEASE_MS, user.userId, leaseId, readyAt).run();
+    ).bind(readyAt + BILLING_LEASE_MS, user.userId, leaseId, readyAt).run();
     if (renewed.meta.changes !== 1) return checkoutUnavailable(env, user.userId);
 
     if (openSession !== undefined) {
       if (!isRecord(openSession) || openSession.status !== 'open' || openSession.mode !== 'subscription' ||
         readCustomerId(openSession.customer, true) !== customerId ||
         openSession.client_reference_id !== user.userId || !isRecord(openSession.metadata) ||
-        openSession.metadata.priceId !== price || !isNonEmptyString(openSession.url)) {
+        openSession.metadata.priceId !== price || openSession.metadata.aiPriceId !== aiPrice ||
+        !isNonEmptyString(openSession.url)) {
         return checkoutConflict();
       }
       return Response.json({ url: openSession.url }, { status: 200 });
     }
+    const lineItems = [{ price, quantity: 1 }];
+    const metadata: Stripe.MetadataParam = { userId: user.userId, plan };
+    if (aiPrice) {
+      lineItems.push({ price: aiPrice, quantity: 1 });
+      metadata.aiPriceId = aiPrice;
+    }
     creatingSession = true;
     const session = await deps.stripe.checkout.sessions.create({
       mode: 'subscription',
-      line_items: [{ price, quantity: 1 }],
+      line_items: lineItems,
       customer: customerId,
       client_reference_id: user.userId,
-      metadata: { userId: user.userId, plan, priceId: price },
-      subscription_data: { metadata: { userId: user.userId, plan } },
+      metadata: { ...metadata, priceId: price },
+      subscription_data: { metadata },
       success_url: successUrl,
       cancel_url: cancelUrl,
     }, {
@@ -525,10 +567,107 @@ async function checkout(
     return Response.json({ url: session.url }, { status: 200 });
   } finally {
     // Retain the lease until expiry if Stripe may have created a session whose state is unknown.
-    if (!creatingSession) {
-      await env.DB.prepare('DELETE FROM checkout_in_progress WHERE user_id = ? AND lease_id = ?')
-        .bind(user.userId, leaseId).run();
+    if (!creatingSession) await releaseBillingLease(env, user.userId, leaseId);
+  }
+}
+
+function addonConflict(): Response {
+  return apiError(409, 'invalid_request', 'Subscription changed or billing operation in progress. Retry later.');
+}
+
+function inactiveSubscription(): Response {
+  return apiError(402, 'subscription_inactive', 'subscription is not active');
+}
+
+// Match the same contract both immediately before touching Stripe and when
+// persisting the result. A delayed response must not grant AI on a new contract.
+const ADDON_WRITE_CONDITION = `
+  id = ?1 AND stripe_subscription_id = ?2 AND stripe_customer_id IS ?3 AND plan = ?4
+  AND deletion_started_at IS NULL AND subscription_status IN ('active', 'trialing')
+  AND EXISTS (SELECT 1 FROM checkout_in_progress
+              WHERE user_id = ?1 AND lease_id = ?5 AND expires_at > ?6)`;
+
+async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promise<Response> {
+  const user = await authenticatedUser(req, env, deps);
+  if (user instanceof Response) return user;
+  const body: unknown = await req.json().catch(() => null);
+  if (!isRecord(body) || typeof body.enabled !== 'boolean') {
+    return apiError(400, 'invalid_request', 'invalid request');
+  }
+  const { enabled } = body;
+  const { userId } = user;
+  const leaseId = await acquireBillingLease(env, userId, 'ai-addon');
+  if (!leaseId) return await isAccountUnavailable(env, userId) ? unavailableAccount() : addonConflict();
+
+  const lockId = `ai-addon-${leaseId}`;
+  let customerLocked = false;
+  let updating = false;
+  try {
+    // Even a no-op must be serialized against a pending change in the opposite direction.
+    const record = await deps.store.get(userId);
+    if (!record) return unavailableAccount();
+    const { plan, stripeSubscriptionId: subscriptionId, stripeCustomerId: customerId } = record;
+    if (!plan || !AI_ADDON_ELIGIBLE_PLANS.includes(plan)) {
+      return apiError(403, 'plan_not_allowed', 'AI classification is not available for this plan');
     }
+    if (!isSubscriptionUsable(record.status) || !isNonEmptyString(subscriptionId)) return inactiveSubscription();
+    const prices = priceConfiguration(env);
+    const price = enabled ? requireAiPrice(prices) : undefined;
+    const response: AiAddonResponse = { aiAddon: enabled };
+    if (record.aiAddon === enabled) return Response.json(response);
+
+    // Serialize with webhook reads as well, so an older snapshot cannot land after our update.
+    if (customerId) {
+      customerLocked = await acquireStripeCustomerLock(env.DB, customerId, lockId, (deps.clock ?? systemClock).now());
+      if (!customerLocked) return addonConflict();
+    }
+    const current = await retrieveSubscriptionState(subscriptionId, deps, prices);
+    if (!current || !isSubscriptionUsable(current.status)) return inactiveSubscription();
+    if (customerId && current.customerId !== customerId) return internalError();
+    if (!current.aiPrice && current.unknownPrice) {
+      // No saved AI Price either. Do not delete an unrelated item or claim billing stopped.
+      return apiError(409, 'invalid_request', 'Unable to identify the AI subscription item');
+    }
+
+    const guard = [userId, subscriptionId, customerId, plan, leaseId];
+    if (enabled !== (current.aiItems.length > 0)) {
+      const items: Stripe.SubscriptionUpdateParams.Item[] = price
+        ? [{ price, quantity: 1 }]
+        : current.aiItems.map(({ id }) => {
+            if (!isNonEmptyString(id)) throw new Error('missing AI subscription item id');
+            return { id, deleted: true };
+          });
+      // Leave room for the 60s request and its retry even if the lookup was slow.
+      const ready = await env.DB.prepare(`SELECT 1 AS ready FROM users WHERE ${ADDON_WRITE_CONDITION}`)
+        .bind(...guard, Date.now() + BILLING_LEASE_MS / 2).first();
+      if (!ready) return addonConflict();
+      updating = true;
+      const updated = await deps.stripe.subscriptions.update(subscriptionId, {
+        items,
+        proration_behavior: 'create_prorations',
+        metadata: { aiPriceId: price ?? '' },
+      }, {
+        idempotencyKey: `r2-vault-${lockId}`,
+        timeout: 60_000,
+        maxNetworkRetries: 1,
+      });
+      updating = false;
+      // Removal also clears metadata. Verify against the Price identified before the change.
+      const confirmed = parseRetrievedSubscription(updated, { ...prices, aiPrice: current.aiPrice });
+      if (confirmed.id !== subscriptionId || confirmed.customerId !== current.customerId ||
+        (confirmed.aiItems.length > 0) !== enabled) return internalError();
+      if (!isSubscriptionUsable(confirmed.status)) return inactiveSubscription();
+    }
+    const saved = await env.DB.prepare(`UPDATE users SET ai_addon = ?7 WHERE ${ADDON_WRITE_CONDITION}`)
+      .bind(...guard, Date.now(), Number(enabled)).run();
+    if (saved.meta.changes !== 1) return addonConflict();
+    return Response.json(response);
+  } finally {
+    if (customerLocked) {
+      await env.DB.prepare('DELETE FROM stripe_customer_locks WHERE event_id = ?1').bind(lockId).run();
+    }
+    // Keep the user lease on an ambiguous Stripe failure, but allow webhook reconciliation.
+    if (!updating) await releaseBillingLease(env, userId, leaseId);
   }
 }
 
@@ -573,11 +712,14 @@ interface RetrievedSubscriptionState {
   id: string;
   customerId: string;
   plan?: PaidPlanId;
+  aiPrice?: string;
+  aiItems: Record<string, unknown>[];
+  unknownPrice: boolean;
   status: SubscriptionStatus;
   currentPeriodEnd: string | null;
 }
 
-function parseRetrievedSubscription(value: unknown, plansByPrice: Map<string, PaidPlanId>): RetrievedSubscriptionState {
+function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration): RetrievedSubscriptionState {
   if (!isRecord(value)) throw new Error('invalid Stripe subscription response');
   const id = value.id;
   const status = value.status;
@@ -594,22 +736,37 @@ function parseRetrievedSubscription(value: unknown, plansByPrice: Map<string, Pa
   }
 
   const items = value.items;
-  if (!isRecord(items) || !Array.isArray(items.data)) {
+  if (!isRecord(items) || !Array.isArray(items.data) || items.has_more === true) {
     throw new Error('invalid Stripe subscription response');
   }
-  const firstItem = items.data[0];
+  // Remember the Price on subscriptions we sell so a removal is still possible
+  // after new AI sales have been disabled. Never treat a base Price as an add-on.
+  const savedPrice = isRecord(value.metadata) ? value.metadata.aiPriceId : undefined;
+  const aiPrice = prices.aiPrice ??
+    (isNonEmptyString(savedPrice) && !prices.plansByPrice.has(savedPrice) ? savedPrice : undefined);
+  const aiItems: Record<string, unknown>[] = [];
   let plan: PaidPlanId | undefined;
-  if (firstItem !== undefined) {
-    try {
-      plan = plansByPrice.get(priceIdFromItem(firstItem));
-    } catch {
-      throw new Error('invalid Stripe subscription response');
+  let baseItem: Record<string, unknown> | undefined;
+  let unknownPrice = false;
+  for (const item of items.data) {
+    if (!isRecord(item)) throw new Error('invalid Stripe subscription item');
+    const price = priceIdFromItem(item);
+    if (price === aiPrice) {
+      aiItems.push(item);
+      continue;
+    }
+    const matchedPlan = prices.plansByPrice.get(price);
+    if (matchedPlan === undefined) {
+      unknownPrice = true;
+      baseItem ??= item;
+    } else if (plan === undefined) {
+      plan = matchedPlan;
+      baseItem = item;
     }
   }
-  if (plan === undefined) console.warn('stripe_unknown_price');
+  if (unknownPrice || items.data.length === 0) console.warn('stripe_unknown_price');
 
-  const rawPeriodEnd = value.current_period_end ??
-    (isRecord(firstItem) ? firstItem.current_period_end : null);
+  const rawPeriodEnd = value.current_period_end ?? baseItem?.current_period_end;
   let currentPeriodEnd: string | null;
   try {
     currentPeriodEnd = periodEnd(rawPeriodEnd);
@@ -621,6 +778,9 @@ function parseRetrievedSubscription(value: unknown, plansByPrice: Map<string, Pa
     id,
     customerId,
     ...(plan === undefined ? {} : { plan }),
+    aiPrice,
+    aiItems,
+    unknownPrice,
     status: subscriptionStatus(status),
     currentPeriodEnd,
   };
@@ -635,7 +795,7 @@ function isStripeResourceMissing(error: unknown): boolean {
 async function retrieveSubscriptionState(
   subscriptionId: string,
   deps: BillingDependencies,
-  plansByPrice: Map<string, PaidPlanId>,
+  prices: PriceConfiguration,
 ): Promise<RetrievedSubscriptionState | null> {
   let value: unknown;
   try {
@@ -644,7 +804,7 @@ async function retrieveSubscriptionState(
     if (isStripeResourceMissing(error)) return null;
     throw error;
   }
-  const state = parseRetrievedSubscription(value, plansByPrice);
+  const state = parseRetrievedSubscription(value, prices);
   if (state.id !== subscriptionId) throw new Error('Stripe returned a different subscription');
   return state;
 }
@@ -659,8 +819,8 @@ async function persistSubscriptionSignal(
   deps: BillingDependencies,
   env: Env,
 ): Promise<void> {
-  const { plansByPrice } = priceConfiguration(env);
-  const current = await retrieveSubscriptionState(input.subscriptionId, deps, plansByPrice);
+  const prices = priceConfiguration(env);
+  const current = await retrieveSubscriptionState(input.subscriptionId, deps, prices);
   const customerId = current?.customerId ?? input.customerId;
   const matchedByCustomer = customerId
     ? await deps.store.findByStripeCustomerId(customerId)
@@ -674,7 +834,7 @@ async function persistSubscriptionSignal(
   if (savedSubscriptionId !== null && savedSubscriptionId !== input.subscriptionId) {
     if (status === 'canceled') return;
 
-    const saved = await retrieveSubscriptionState(savedSubscriptionId, deps, plansByPrice);
+    const saved = await retrieveSubscriptionState(savedSubscriptionId, deps, prices);
     if (
       (user.stripeCustomerId !== null && user.stripeCustomerId !== customerId) ||
       (saved !== null && (saved.customerId !== customerId || saved.status !== 'canceled'))
@@ -685,6 +845,7 @@ async function persistSubscriptionSignal(
 
   const applied = await deps.store.applyStripeSubscription(user.userId, input.subscriptionId, {
     ...(current?.plan === undefined ? {} : { plan: current.plan }),
+    ...(prices.aiPrice && current ? { aiAddon: current.aiItems.length > 0 } : {}),
     status,
     currentPeriodEnd: current?.currentPeriodEnd ?? null,
     stripeCustomerId: customerId,
@@ -908,6 +1069,19 @@ interface D1StripeEventRow {
   processing_started_at: number | null;
 }
 
+async function acquireStripeCustomerLock(
+  db: D1Database, customerId: string, owner: string, startedAt: number,
+): Promise<boolean> {
+  const lock = await db.prepare(
+    `INSERT INTO stripe_customer_locks (customer_id, event_id, locked_at)
+     VALUES (?1, ?2, ?3)
+     ON CONFLICT(customer_id) DO UPDATE SET
+       event_id = excluded.event_id, locked_at = excluded.locked_at
+     WHERE stripe_customer_locks.event_id = ?2 OR stripe_customer_locks.locked_at < ?4`,
+  ).bind(customerId, owner, startedAt, startedAt - BILLING_LEASE_MS).run();
+  return lock.meta.changes === 1;
+}
+
 /** Production event-store implementation. It never reads or writes the users table. */
 export function createD1StripeEventStore(
   db: D1Database,
@@ -967,19 +1141,7 @@ export function createD1StripeEventStore(
       }
 
       if (customerId !== null) {
-        const lock = await db
-          .prepare(
-            `INSERT INTO stripe_customer_locks (customer_id, event_id, locked_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(customer_id) DO UPDATE SET
-               event_id = excluded.event_id,
-               locked_at = excluded.locked_at
-             WHERE stripe_customer_locks.event_id = ?2
-                OR stripe_customer_locks.locked_at < ?4`,
-          )
-          .bind(customerId, event.id, startedAt, startedAt - processingTimeoutMs)
-          .run();
-        if (lock.meta.changes === 0) {
+        if (!await acquireStripeCustomerLock(db, customerId, event.id, startedAt)) {
           if (inserted) {
             await db
               .prepare(
@@ -1056,6 +1218,7 @@ export function createBillingHandler(deps: BillingDependencies): BillingHandler 
 
     try {
       if (pathname === '/v1/billing/checkout') return await checkout(req, env, deps);
+      if (pathname === '/v1/billing/ai-addon') return await aiAddon(req, env, deps);
       if (pathname === '/v1/billing/portal') return await portal(req, env, deps);
       return await webhook(req, env, deps, eventStore, clock);
     } catch (error) {
@@ -1170,7 +1333,7 @@ export async function cancelStripeSubscriptionsForAccount(
   }
 }
 
-/** POST /v1/billing/checkout, /portal, /webhook を担当 */
+/** POST /v1/billing/checkout, /ai-addon, /portal, /webhook を担当 */
 export async function handleBilling(
   req: Request,
   env: Env,

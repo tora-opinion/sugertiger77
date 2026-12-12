@@ -85,6 +85,14 @@ $env:WRANGLER_SEND_METRICS = 'false'
 npx wrangler d1 execute r2-vault --local --command "UPDATE users SET plan='ultra', subscription_status='active' WHERE email='local@example.test'"
 ```
 
+AI 分類はどのプランでも別オプションです。上の手順で Ultra にした後、ローカルで AI 契約ありの状態を試す場合は次も実行します。Plus・Pro でも同じ手順を使えます。
+
+```powershell
+npx wrangler d1 execute r2-vault --local --command "UPDATE users SET ai_addon=1 WHERE email='local@example.test'"
+```
+
+この SQL はローカル D1 だけを変更し、Stripe の課金は発生しません。月間 AI 予算は 1 ドルです。この手順では `OPENAI_API_KEY` を空欄にするため、`/v1/me` で `limits.aiAddon` が `true` でも `limits.llmEnabled` は `false` になり、AI 分類は使われません。解除するには同じ SQL の `ai_addon=1` を `ai_addon=0` に変えます。
+
 ## 5. バックアップと復元
 
 デスクトップでプラン表示が Free のままなら、通知領域のメニューから終了して起動し直します。「内容を確認（保存はしません）」で対象を見てから「今すぐバックアップ」を押します。「復元」で空の復元先を選び、「復元する」を押します。

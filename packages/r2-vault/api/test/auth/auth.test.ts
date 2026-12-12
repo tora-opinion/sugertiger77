@@ -72,6 +72,7 @@ describe('auth endpoints', () => {
     const body = await response!.json() as { userId: string; token: string };
     const row = setup.db.users.get(body.userId)!;
     expect(row.plan).toBe('free');
+    expect(row.ai_addon).toBe(0);
     expect(row.subscription_status).toBe('active');
     expect(row.email).toBe('user@example.test');
     expect(row.password_salt).toMatch(/^[0-9a-f]{32}$/);
@@ -92,7 +93,7 @@ describe('auth endpoints', () => {
     expect(await profile!.json()).toMatchObject({
       plan: 'free',
       usage: { bytesUsed: 0, quotaBytes: 5 * 1024 ** 3 },
-      limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 0, llmEnabled: false },
+      limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 0, aiAddon: false, llmEnabled: false },
     });
 
     const duplicate = await postAuth(setup.env, '/v1/auth/register', { email: 'USER@example.test', password: PASSWORD });
@@ -251,29 +252,31 @@ describe('auth endpoints', () => {
       plan: 'plus',
       subscriptionStatus: 'trialing',
       usage: { bytesUsed: 1234, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
-      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, llmEnabled: false },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, aiAddon: false, llmEnabled: false },
     });
 
     user.plan = 'pro';
+    user.ai_addon = 1;
     const proProfile = await handleAuth(authRequest('/v1/me', { headers: bearer(registeredToken) }), setup.env, executionContext());
     expect(await proProfile!.json()).toMatchObject({
       usage: { quotaBytes: TEST_PLAN_QUOTA_BYTES.pro },
-      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, llmEnabled: true },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, aiAddon: true, llmEnabled: true },
     });
 
     user.subscription_status = 'past_due';
     const pastDue = await handleAuth(authRequest('/v1/me', { headers: bearer(registeredToken) }), setup.env, executionContext());
     expect(await pastDue!.json()).toMatchObject({
       subscriptionStatus: 'past_due',
-      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, llmEnabled: false },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, aiAddon: true, llmEnabled: false },
     });
 
     user.plan = null;
+    user.ai_addon = 0;
     const noPlan = await handleAuth(authRequest('/v1/me', { headers: bearer(registeredToken) }), setup.env, executionContext());
     expect(await noPlan!.json()).toMatchObject({
       plan: null,
       usage: { quotaBytes: 0 },
-      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, llmEnabled: false },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, aiAddon: false, llmEnabled: false },
     });
   });
 
@@ -285,15 +288,19 @@ describe('auth endpoints', () => {
       const bytes = 6 * 1024 ** 3;
       const objectKey = 'existing.enc';
       const bucketKey = `u/${userId}/${objectKey}`;
-      sqlite.prepare("UPDATE users SET plan = 'pro', stripe_subscription_id = 'sub_ended', bytes_used = ? WHERE id = ?")
+      sqlite.prepare("UPDATE users SET plan = 'pro', ai_addon = 1, stripe_subscription_id = 'sub_ended', bytes_used = ? WHERE id = ?")
         .run(bytes, userId);
       sqlite.prepare('INSERT INTO object_usage (user_id, object_key, size, updated_at) VALUES (?, ?, ?, ?)')
         .run(userId, objectKey, bytes, '2026-12-01');
       setup.bucket.objects.set(bucketKey, { size: bytes });
 
       await createSubscriptionStore(env).applyStripeSubscription(userId, 'sub_ended', {
-        status: 'canceled', currentPeriodEnd: null, stripeCustomerId: null,
+        status: 'canceled', aiAddon: true, currentPeriodEnd: null, stripeCustomerId: null,
       }, 'sub_ended');
+      const profile = await handleAuth(authRequest('/v1/me', { headers: bearer(token) }), env, executionContext());
+      expect(await profile!.json()).toMatchObject({
+        plan: 'free', subscriptionStatus: 'active', limits: { aiAddon: false, llmEnabled: false },
+      });
       const storage = (path: string, body: unknown) => handleStorage(authRequest(`/v1/storage/${path}`, {
         method: 'POST',
         headers: { ...bearer(token), 'content-type': 'application/json' },
@@ -596,6 +603,7 @@ describe('auth endpoints', () => {
     expect(await store.get(user.id)).toEqual({
       userId: user.id,
       plan: 'plus',
+      aiAddon: false,
       status: 'past_due',
       stripeCustomerId: 'cus_test',
       currentPeriodEnd: null,
@@ -607,6 +615,7 @@ describe('auth endpoints', () => {
 
     await store.update(user.id, {
       plan: 'pro',
+      aiAddon: true,
       status: 'active',
       stripeCustomerId: 'cus_updated',
       currentPeriodEnd: '2027-01-01T00:00:00.000Z',
@@ -615,6 +624,7 @@ describe('auth endpoints', () => {
     expect(await store.get(user.id)).toEqual({
       userId: user.id,
       plan: 'pro',
+      aiAddon: true,
       status: 'active',
       stripeCustomerId: 'cus_updated',
       currentPeriodEnd: '2027-01-01T00:00:00.000Z',
@@ -623,5 +633,36 @@ describe('auth endpoints', () => {
     expect(setup.db.executed.at(-1)?.sql).toContain('current_period_end');
     expect(setup.db.executed.at(-1)?.values.at(-1)).toBe(user.id);
     await expect(store.update('missing-user', { plan: 'plus' })).rejects.toThrow('user does not exist');
+  });
+
+  it.each(['SQLite', 'fake D1'])('guards the add-on with the same subscription ID as the plan and status in %s', async (db) => {
+    const local = db === 'SQLite' ? createSqliteD1() : null;
+    const env = { ...setup.env, DB: local?.binding ?? setup.env.DB };
+    try {
+      const { userId, token } = await registerUser(env, 'addon@example.test', PASSWORD);
+      const store = createSubscriptionStore(env);
+      const state = { status: 'active', stripeCustomerId: 'cus_current', currentPeriodEnd: null } as const;
+      expect(await store.applyStripeSubscription(userId, 'sub_current', {
+        ...state, plan: 'plus', aiAddon: true,
+      }, null)).toBe(true);
+      const profile = await handleAuth(authRequest('/v1/me', { headers: bearer(token) }), env, executionContext());
+      expect(await profile!.json()).toMatchObject({ plan: 'plus', limits: { aiAddon: true, llmEnabled: true } });
+
+      expect(await store.applyStripeSubscription(userId, 'sub_old', {
+        ...state, plan: 'pro', status: 'past_due', aiAddon: false,
+      }, 'sub_old')).toBe(false);
+      expect(await store.findByStripeCustomerId('cus_current')).toMatchObject({
+        plan: 'plus', status: 'active', stripeSubscriptionId: 'sub_current', aiAddon: true,
+      });
+
+      expect(await store.applyStripeSubscription(userId, 'sub_current', {
+        ...state, status: 'trialing',
+      }, 'sub_current')).toBe(true);
+      expect(await store.get(userId)).toMatchObject({ plan: 'plus', status: 'trialing', aiAddon: true });
+      await store.update(userId, { aiAddon: false });
+      expect(await store.get(userId)).toMatchObject({ plan: 'plus', status: 'trialing', aiAddon: false });
+    } finally {
+      local?.sqlite.close();
+    }
   });
 });

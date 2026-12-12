@@ -1,8 +1,9 @@
 import {
-  PLAN_LLM_MONTHLY_BUDGET_MICROUSD,
   PLAN_MONTHLY_SYNC_LIMIT,
   PLAN_QUOTA_BYTES,
   isSubscriptionUsable,
+  llmMonthlyBudgetMicroUsd,
+  type MeResponse,
 } from 'r2-vault-contracts';
 import type { AuthedUser, DeleteAccountRequest, PlanId, SubscriptionRecord, SubscriptionStore } from 'r2-vault-contracts';
 import type { Env } from '../env.js';
@@ -46,8 +47,10 @@ interface UserRow {
   password_salt: string;
   created_at: string;
   plan: PlanId | null;
+  ai_addon: number;
   subscription_status: 'none' | 'trialing' | 'active' | 'past_due' | 'canceled';
   stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
   current_period_end: string | null;
   bytes_used: number;
   tokens_valid_after: number | null;
@@ -498,14 +501,15 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
   const user = await authenticateRequest(req, env);
   if (!user) throw new AuthError(401, 'unauthorized', 'unauthorized');
   const row = await env.DB.prepare(
-    'SELECT id, email, plan, subscription_status, bytes_used FROM users WHERE id = ?',
+    'SELECT id, email, plan, ai_addon, subscription_status, bytes_used FROM users WHERE id = ?',
   )
     .bind(user.userId)
-    .first<Pick<UserRow, 'id' | 'email' | 'plan' | 'subscription_status' | 'bytes_used'>>();
+    .first<Pick<UserRow, 'id' | 'email' | 'plan' | 'ai_addon' | 'subscription_status' | 'bytes_used'>>();
   if (!row) throw new AuthError(401, 'unauthorized', 'unauthorized');
   const plan = row.plan && Object.prototype.hasOwnProperty.call(PLAN_MONTHLY_SYNC_LIMIT, row.plan)
     ? row.plan
     : null;
+  const aiAddon = row.ai_addon === 1;
   const usage = plan === null ? null : await env.DB.prepare(
     `SELECT sync_count FROM sync_usage
      WHERE user_id = ? AND month_key = strftime('%Y-%m', 'now')`,
@@ -519,10 +523,11 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
     limits: {
       monthlySyncLimit: plan === null ? null : PLAN_MONTHLY_SYNC_LIMIT[plan],
       syncsUsedThisMonth: usage?.sync_count ?? 0,
-      llmEnabled: Boolean(env.OPENAI_API_KEY?.trim()) && plan !== null && PLAN_LLM_MONTHLY_BUDGET_MICROUSD[plan] > 0 &&
+      aiAddon,
+      llmEnabled: Boolean(env.OPENAI_API_KEY?.trim()) && llmMonthlyBudgetMicroUsd(plan, aiAddon) > 0 &&
         isSubscriptionUsable(row.subscription_status),
     },
-  });
+  } satisfies MeResponse);
 }
 
 type CancelStripeSubscriptions = (userId: string, env: Env) => Promise<void>;
@@ -670,6 +675,7 @@ export interface InternalSubscriptionStore extends SubscriptionStore {
     subscriptionId: string,
     state: {
       plan?: PlanId;
+      aiAddon?: boolean;
       status: SubscriptionRecord['status'];
       stripeCustomerId: string | null;
       currentPeriodEnd: string | null;
@@ -681,22 +687,17 @@ export interface InternalSubscriptionStore extends SubscriptionStore {
 export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
   const find = async (where: 'id' | 'stripe_customer_id', value: string): Promise<InternalSubscriptionRecord | null> => {
     const row = await env.DB.prepare(
-      `SELECT id, plan, subscription_status, stripe_customer_id, current_period_end, stripe_subscription_id
+      `SELECT id, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end, stripe_subscription_id
        FROM users WHERE ${where} = ?`,
     )
       .bind(value)
-      .first<{
-        id: string;
-        plan: PlanId | null;
-        subscription_status: SubscriptionRecord['status'];
-        stripe_customer_id: string | null;
-        current_period_end: string | null;
-        stripe_subscription_id: string | null;
-      }>();
+      .first<Pick<UserRow, 'id' | 'plan' | 'ai_addon' | 'subscription_status' | 'stripe_customer_id' |
+        'current_period_end' | 'stripe_subscription_id'>>();
     if (!row) return null;
     return {
       userId: row.id,
       plan: row.plan,
+      aiAddon: row.ai_addon === 1,
       status: row.subscription_status,
       stripeCustomerId: row.stripe_customer_id,
       currentPeriodEnd: row.current_period_end,
@@ -714,6 +715,7 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
     async update(userId, patch) {
       const fields: Array<[keyof typeof patch, string]> = [
         ['plan', 'plan'],
+        ['aiAddon', 'ai_addon'],
         ['status', 'subscription_status'],
         ['stripeCustomerId', 'stripe_customer_id'],
         ['currentPeriodEnd', 'current_period_end'],
@@ -726,7 +728,7 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
       }
 
       const assignments = changed.map(([, column]) => `${column} = ?`).join(', ');
-      const values = changed.map(([key]) => patch[key]);
+      const values = changed.map(([key]) => key === 'aiAddon' ? Number(patch.aiAddon) : patch[key]);
       const result = await env.DB.prepare(`UPDATE users SET ${assignments} WHERE id = ?`)
         .bind(...values, userId)
         .run();
@@ -742,14 +744,15 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
         `UPDATE users
          SET plan = COALESCE(?1, plan), subscription_status = ?2, stripe_subscription_id = ?3,
              stripe_customer_id = COALESCE(CASE WHEN ?3 IS NULL THEN stripe_customer_id END, ?4, stripe_customer_id),
-             current_period_end = ?5
-         WHERE id = ?6 AND deletion_started_at IS NULL AND stripe_subscription_id IS ?7`,
+             current_period_end = ?5, ai_addon = COALESCE(?6, ai_addon)
+         WHERE id = ?7 AND deletion_started_at IS NULL AND stripe_subscription_id IS ?8`,
       ).bind(
         ended ? 'free' : state.plan ?? null,
         ended ? 'active' : state.status,
         ended ? null : subscriptionId,
         state.stripeCustomerId,
         ended ? null : state.currentPeriodEnd,
+        ended ? 0 : state.aiAddon === undefined ? null : Number(state.aiAddon),
         userId,
         expectedSubscriptionId,
       ).run();

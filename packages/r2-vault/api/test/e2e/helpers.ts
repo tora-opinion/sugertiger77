@@ -110,7 +110,7 @@ export function makeRouterHarness(): RouterHarness {
       setup.db.llmCache.add(String(cacheKey));
       return result([], 1);
     }
-    if (normalized.startsWith('select users.plan, users.subscription_status, users.deletion_started_at')) {
+    if (normalized.startsWith('select users.plan, users.subscription_status, users.deletion_started_at, users.ai_addon')) {
       // 本物: users LEFT JOIN llm_usage（予約が拒否された理由の分類用）
       const [userId, monthKey] = values;
       const user = setup.db.users.get(String(userId));
@@ -120,16 +120,18 @@ export function makeRouterHarness(): RouterHarness {
         plan: user.plan,
         subscription_status: user.subscription_status,
         deletion_started_at: user.deletion_started_at,
+        ai_addon: user.ai_addon,
         monthly_cost_microusd: row?.monthly_cost_microusd ?? 0,
       }]);
     }
     if (normalized.startsWith('insert into llm_usage')) {
-      const [userId, monthKey, minuteKeyValue, now, cost, budget, minuteLimit, plan] = values;
+      const [userId, monthKey, minuteKeyValue, now, cost, budget, minuteLimit, plan, aiAddon] = values;
       const key = `${String(userId)}\0${String(monthKey)}`;
-      // 本物の SQL と同じく、予約時点の users（プラン一致・購読有効・削除中でない）を確認する
+      // 予約時点のプラン・AI オプション・購読・削除状態と、翌月以降の予約の有無を照合する。
       const user = setup.db.users.get(String(userId));
-      if (!user || user.plan !== plan || !['active', 'trialing'].includes(user.subscription_status)
-        || user.deletion_started_at !== null) {
+      if (!user || user.plan !== plan || user.ai_addon !== aiAddon
+        || !['active', 'trialing'].includes(user.subscription_status) || user.deletion_started_at !== null
+        || [...llmUsage.keys()].some((id) => id.startsWith(`${String(userId)}\0`) && id > key)) {
         return result();
       }
       const prior = llmUsage.get(key);
@@ -148,7 +150,7 @@ export function makeRouterHarness(): RouterHarness {
         monthly_cost_microusd: monthlyCost,
         minute_key: minuteKey,
         minute_count: minuteCount,
-        updated_at: Number(now),
+        updated_at: Math.max(prior?.updated_at ?? Number(now), Number(now)),
       });
       return result([{ monthly_cost_microusd: monthlyCost, minute_count: minuteCount }], 1);
     }
@@ -159,13 +161,12 @@ export function makeRouterHarness(): RouterHarness {
       return result([{ monthly_cost_microusd, minute_key, minute_count }]);
     }
     if (normalized.startsWith('update llm_usage set monthly_cost_microusd')) {
-      const [userId, monthKey, reserved, actual, now, budget] = values;
+      const [userId, monthKey, reserved, actual, now] = values;
       const key = `${String(userId)}\0${String(monthKey)}`;
       const prior = llmUsage.get(key);
       if (!prior || prior.monthly_cost_microusd < Number(reserved)) return result();
       const monthlyCost = prior.monthly_cost_microusd - Number(reserved) + Number(actual);
-      if (monthlyCost > Number(budget)) return result();
-      llmUsage.set(key, { ...prior, monthly_cost_microusd: monthlyCost, updated_at: Number(now) });
+      llmUsage.set(key, { ...prior, monthly_cost_microusd: monthlyCost, updated_at: Math.max(prior.updated_at, Number(now)) });
       return result([], 1);
     }
     if (normalized.startsWith('delete from llm_cache where cache_key like')) {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { PLAN_LLM_MONTHLY_BUDGET_MICROUSD } from 'r2-vault-contracts';
+import { AI_ADDON_MONTHLY_BUDGET_MICROUSD, llmMonthlyBudgetMicroUsd } from 'r2-vault-contracts';
 
 import type {
   SubscriptionRecord,
@@ -26,7 +26,6 @@ import {
 
 const NOW = Date.UTC(2026, 11, 10, 12, 34, 56);
 const MONTH_KEY = '2026-12';
-const PRO_BUDGET_MICROUSD = PLAN_LLM_MONTHLY_BUDGET_MICROUSD.pro;
 const MINUTE_KEY = '2026-12-10T12:34Z';
 const CONTEXT = {} as ExecutionContext;
 const VALID_ITEM = { ext: '.txt', size: 1, parentDir: 'safe/folder' };
@@ -93,7 +92,8 @@ class MemoryUsageStore implements LlmUsageStore {
     const month = this.months.get(monthId) ?? { costMicroUsd: 0 };
     const minuteCount = this.minuteUsage(input.userId, input.monthKey, input.minuteKey);
 
-    const budget = PLAN_LLM_MONTHLY_BUDGET_MICROUSD[input.plan];
+    const budget = llmMonthlyBudgetMicroUsd(input.plan, input.aiAddon);
+    if (budget <= 0) return 'plan';
     if (month.costMicroUsd + input.reservationCostMicroUsd > budget) return 'budget';
     if (minuteCount >= input.minuteLimit || (month.minuteKey && month.minuteKey > input.minuteKey)) return 'minute';
     if ([...this.months.keys()].some((key) => key.startsWith(`${input.userId}\u0000`) && key > monthId)) return 'minute';
@@ -133,10 +133,12 @@ function makeSubscriptionStore(
   status: SubscriptionStatus = 'active',
   plan: SubscriptionRecord['plan'] = 'pro',
   userId = 'user-1',
+  aiAddon = true,
 ): SubscriptionStore {
   const record: SubscriptionRecord = {
     userId,
     plan,
+    aiAddon,
     status,
     stripeCustomerId: null,
     currentPeriodEnd: null,
@@ -208,6 +210,7 @@ function makeHandler(options: {
   authenticate?: LlmHandlerDeps['authenticate'];
   minuteLimit?: number;
   plan?: SubscriptionRecord['plan'];
+  aiAddon?: boolean;
   hash?: LlmHandlerDeps['hash'];
   isAccountUnavailable?: LlmHandlerDeps['isAccountUnavailable'];
   userId?: string;
@@ -223,6 +226,7 @@ function makeHandler(options: {
       options.status ?? 'active',
       options.plan === undefined ? 'pro' : options.plan,
       userId,
+      options.aiAddon,
     ),
     fetch,
     clock: () => options.now ?? NOW,
@@ -295,8 +299,8 @@ function sqliteLlm(options: Partial<Pick<LlmHandlerDeps, 'clock' | 'cacheStore' 
   const { sqlite, binding } = createSqliteD1();
   const env = { ...makeEnv(), DB: binding };
   sqlite.prepare(
-    `INSERT INTO users (id, email, password_hash, password_salt, created_at, plan, subscription_status)
-     VALUES (?, 'llm@example.test', 'hash-placeholder', 'salt-placeholder', '2026-12-01', 'pro', 'active')`,
+    `INSERT INTO users (id, email, password_hash, password_salt, created_at, plan, subscription_status, ai_addon)
+     VALUES (?, 'llm@example.test', 'hash-placeholder', 'salt-placeholder', '2026-12-01', 'pro', 'active', 1)`,
   ).run(DB_USER);
   const usageStore = new D1LlmUsageStore(binding);
   const seed = (cost: number) => sqlite.prepare(
@@ -402,23 +406,26 @@ describe('LLM proxy contract and validation', () => {
     expect(upstream.calls).toHaveLength(0);
   });
 
-  it.each(['free', 'plus'] as const)(
-    'denies %s with plan_not_allowed before calling OpenAI', async (plan) => {
+  it.each([
+    ['free', false], ['free', true], ['plus', false], ['pro', false], ['ultra', false],
+  ] as const)(
+    'denies %s with aiAddon=%s before cache lookups, reservations or OpenAI', async (plan, aiAddon) => {
       const upstream = makeFetch(() => openaiResponse([]));
-      const { handler, usage } = makeHandler({ plan, fetch: upstream.fetch });
+      const { handler, usage, cache } = makeHandler({ plan, aiAddon, fetch: upstream.fetch });
       const response = await invoke(handler, { items: [VALID_ITEM] });
       expect(response.status).toBe(403);
       expect(await responseJson(response)).toEqual({
         error: { code: 'plan_not_allowed', message: 'Plan does not allow AI classification' },
       });
+      expect(cache.getCalls).toBe(0);
       expect(usage.reserveCalls).toBe(0);
       expect(upstream.calls).toHaveLength(0);
     },
   );
 
-  it.each(['pro', 'ultra'] as const)('allows %s through the AI budget gate', async (plan) => {
+  it.each(['plus', 'pro', 'ultra'] as const)('allows %s with the AI add-on', async (plan) => {
     const upstream = makeFetch(() => openaiResponse([]));
-    const { handler, usage } = makeHandler({ plan, fetch: upstream.fetch });
+    const { handler, usage } = makeHandler({ plan, aiAddon: true, fetch: upstream.fetch });
     expect((await invoke(handler, { items: [VALID_ITEM] })).status).toBe(200);
     expect(usage.monthUsage().costMicroUsd).toBeGreaterThan(0);
     expect(upstream.calls).toHaveLength(1);
@@ -594,10 +601,8 @@ describe('LLM proxy contract and validation', () => {
 });
 
 describe('LLM usage budgets', () => {
-  it.each([
-    ['pro', 1_000_000],
-    ['ultra', 3_000_000],
-  ] as const)('allows a %s reservation that lands exactly on its monthly dollar budget', async (plan, budget) => {
+  it.each(['plus', 'pro', 'ultra'] as const)('allows a %s reservation that lands exactly on the AI add-on budget', async (plan) => {
+    const budget = AI_ADDON_MONTHLY_BUDGET_MICROUSD;
     const cost = await estimateCostForRequest();
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
@@ -613,7 +618,7 @@ describe('LLM usage budgets', () => {
     const cost = await estimateCostForRequest();
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
-    usage.seedMonth('user-1', MONTH_KEY, PRO_BUDGET_MICROUSD - cost + 1);
+    usage.seedMonth('user-1', MONTH_KEY, AI_ADDON_MONTHLY_BUDGET_MICROUSD - cost + 1);
     const { handler } = makeHandler({ fetch: upstream.fetch, usage });
     const response = await invoke(handler, { items: [VALID_ITEM] });
     expect(response.status).toBe(429);
@@ -624,18 +629,18 @@ describe('LLM usage budgets', () => {
     expect(upstream.calls).toHaveLength(0);
   });
 
-  it('does not let concurrent reservations exceed the plan budget', async () => {
+  it('does not let concurrent reservations exceed the AI add-on budget', async () => {
     const cost = await estimateCostForRequest();
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
-    usage.seedMonth('user-1', MONTH_KEY, PRO_BUDGET_MICROUSD - cost);
+    usage.seedMonth('user-1', MONTH_KEY, AI_ADDON_MONTHLY_BUDGET_MICROUSD - cost);
     const { handler } = makeHandler({ fetch: upstream.fetch, usage });
     const responses = await Promise.all([
       invoke(handler, { items: [VALID_ITEM] }),
       invoke(handler, { items: [VALID_ITEM] }),
     ]);
     expect(responses.map((response) => response.status).sort()).toEqual([200, 429]);
-    expect(usage.monthUsage()).toEqual({ costMicroUsd: PRO_BUDGET_MICROUSD });
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: AI_ADDON_MONTHLY_BUDGET_MICROUSD });
     expect(upstream.calls).toHaveLength(1);
   });
 
@@ -710,12 +715,12 @@ describe('LLM usage budgets', () => {
 });
 
 describe('D1 LLM reservation and settlement', () => {
-  it('admits a single concurrent reservation when only one fits the plan budget', async () => {
+  it('admits a single concurrent reservation when only one fits the AI add-on budget', async () => {
     const upstream = makeFetch(() => openaiResponse([], 200, { input_tokens: 123, output_tokens: 45 }));
     const { sqlite, seed, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
     try {
       const reserved = await estimateCostForRequest();
-      seed(PRO_BUDGET_MICROUSD - reserved);
+      seed(AI_ADDON_MONTHLY_BUDGET_MICROUSD - reserved);
       const responses = await Promise.all([classify(), classify()]);
       expect(responses.map(({ status }) => status).sort()).toEqual([200, 429]);
       expect(await responseJson(responses.find(({ status }) => status === 429)!)).toMatchObject({
@@ -723,7 +728,7 @@ describe('D1 LLM reservation and settlement', () => {
       });
       expect(upstream.calls).toHaveLength(1);
       expect(readUsage()).toEqual([{
-        month_key: MONTH_KEY, monthly_cost_microusd: PRO_BUDGET_MICROUSD - reserved + 35,
+        month_key: MONTH_KEY, monthly_cost_microusd: AI_ADDON_MONTHLY_BUDGET_MICROUSD - reserved + 35,
         minute_key: MINUTE_KEY, minute_count: 2,
       }]);
     } finally {
@@ -732,6 +737,9 @@ describe('D1 LLM reservation and settlement', () => {
   });
 
   it.each([
+    ['ai_addon = 0', false, 403, 'plan_not_allowed'],
+    ['ai_addon = 0', true, 403, 'plan_not_allowed'],
+    ["plan = 'free', ai_addon = 0", true, 403, 'plan_not_allowed'],
     ["plan = 'plus'", false, 403, 'plan_not_allowed'],
     ["subscription_status = 'canceled'", true, 402, 'subscription_inactive'],
     ["deletion_started_at = '2026-12-10T12:34:56Z'", true, 402, 'subscription_inactive'],
@@ -785,7 +793,7 @@ describe('D1 LLM reservation and settlement', () => {
     const upstream = makeFetch(() => openaiResponse([CLASSIFICATION], 200, usage));
     const { sqlite, seed, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const initialCost = PRO_BUDGET_MICROUSD - 4_500;
+    const initialCost = AI_ADDON_MONTHLY_BUDGET_MICROUSD - 4_500;
     try {
       seed(initialCost);
       const response = await classify();
@@ -802,25 +810,48 @@ describe('D1 LLM reservation and settlement', () => {
     }
   });
 
-  it('settles a Pro reservation after an Ultra reservation takes the balance above the former cap', async () => {
+  it('keeps one AI budget when a Pro reservation is settled after a switch to Ultra', async () => {
+    const reservations: UsageReservation[] = [];
     const { sqlite, usageStore, seed, classify, readUsage } = sqliteLlm({
       fetch: async () => {
         sqlite.exec("UPDATE users SET plan = 'ultra'");
-        expect(await usageStore.reserve({
+        const next = {
           userId: DB_USER, monthKey: MONTH_KEY, minuteKey: MINUTE_KEY,
-          plan: 'ultra', reservationCostMicroUsd: 10_000, minuteLimit: 10, now: NOW,
-        })).toBe('ok');
+          plan: 'ultra', aiAddon: true, minuteLimit: 10, now: NOW,
+        } as const;
+        reservations.push(await usageStore.reserve({ ...next, reservationCostMicroUsd: 10_000 }));
+        reservations.push(await usageStore.reserve({ ...next, reservationCostMicroUsd: 1 }));
         return openaiResponse([CLASSIFICATION], 200, { input_tokens: 123, output_tokens: 45 });
       },
     });
     try {
       const reserved = await estimateCostForRequest();
-      seed(PRO_BUDGET_MICROUSD - reserved);
+      seed(AI_ADDON_MONTHLY_BUDGET_MICROUSD - reserved - 10_000);
       expect((await classify()).status).toBe(200);
+      expect(reservations).toEqual(['ok', 'budget']);
       expect(readUsage()).toEqual([{
-        month_key: MONTH_KEY, monthly_cost_microusd: PRO_BUDGET_MICROUSD - reserved + 10_000 + 35,
+        month_key: MONTH_KEY, monthly_cost_microusd: AI_ADDON_MONTHLY_BUDGET_MICROUSD - reserved + 35,
         minute_key: MINUTE_KEY, minute_count: 3,
       }]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('does not reset the monthly AI budget when the add-on is removed and re-enabled', async () => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { sqlite, seed, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
+    try {
+      seed(AI_ADDON_MONTHLY_BUDGET_MICROUSD);
+      const initial = readUsage();
+      sqlite.exec('UPDATE users SET ai_addon = 0');
+      expect((await classify()).status).toBe(403);
+      sqlite.exec('UPDATE users SET ai_addon = 1');
+      const response = await classify();
+      expect(response.status).toBe(429);
+      expect(await responseJson(response)).toMatchObject({ error: { code: 'llm_budget_exceeded' } });
+      expect(readUsage()).toEqual(initial);
+      expect(upstream.calls).toHaveLength(0);
     } finally {
       sqlite.close();
     }
