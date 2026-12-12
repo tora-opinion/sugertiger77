@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { VaultServiceError } from 'r2-vault-client';
 import type { AccountInfo, DesktopEvent, ScheduleConfig, VaultService } from 'r2-vault-client';
-import { PLAN_LLM_MONTHLY_BUDGET_MICROUSD, PLAN_MONTHLY_SYNC_LIMIT, PLAN_QUOTA_BYTES } from 'r2-vault-contracts';
+import { PLAN_MONTHLY_SYNC_LIMIT, PLAN_QUOTA_BYTES } from 'r2-vault-contracts';
 import { createScheduler, latestRunAt, MAX_NETWORK_RETRIES, missedRunAt, networkRetryAt, nextRunAt } from '../src/main/scheduler.js';
 
 const originalTimezone = process.env.TZ;
@@ -26,7 +26,8 @@ const paidAccount: AccountInfo = {
   limits: {
     monthlySyncLimit: PLAN_MONTHLY_SYNC_LIMIT[paidPlan],
     syncsUsedThisMonth: 0,
-    llmEnabled: PLAN_LLM_MONTHLY_BUDGET_MICROUSD[paidPlan] > 0,
+    aiAddon: false,
+    llmEnabled: false,
   },
 };
 
@@ -320,7 +321,7 @@ describe('scheduler timer', () => {
     service.getAccount = vi.fn(async (): Promise<AccountInfo> => ({
       ...paidAccount,
       plan: 'free',
-      limits: { monthlySyncLimit: 1, syncsUsedThisMonth, llmEnabled: false },
+      limits: { monthlySyncLimit: 1, syncsUsedThisMonth, aiAddon: false, llmEnabled: false },
     }));
     const result = (await service.getStatus()).lastBackup!;
     const runScheduledBackup = successfulScheduledBackup(result);

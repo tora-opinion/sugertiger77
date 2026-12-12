@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { CommitRequest, Manifest } from 'r2-vault-contracts';
+import type { CommitRequest, Manifest, SubscriptionStatus } from 'r2-vault-contracts';
 import { vaultCrypto } from 'r2-vault-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SecretStore } from '../src/key-store.js';
@@ -71,7 +71,7 @@ interface FakeServer {
 }
 
 interface FakeServerOptions {
-  account?: { plan?: unknown; limits?: unknown; includeLimits?: boolean; quotaBytes?: number };
+  account?: { plan?: unknown; limits?: unknown; includeLimits?: boolean; quotaBytes?: number; subscriptionStatus?: SubscriptionStatus };
   llmErrorCode?: 'plan_not_allowed' | 'llm_budget_exceeded';
   enforceMonthlyLimit?: boolean;
 }
@@ -118,12 +118,12 @@ function createFakeServer(token: string, userId: string, email: string, options:
         userId,
         email,
         plan: options.account?.plan === undefined ? 'pro' : options.account.plan,
-        subscriptionStatus: 'active',
+        subscriptionStatus: options.account?.subscriptionStatus ?? 'active',
         usage: { bytesUsed: [...finalizedKeys].reduce((sum, key) => sum + objects.get(key)!.byteLength, 0), quotaBytes },
       };
       if (options.account?.includeLimits) account.limits = options.account.limits;
       if (options.enforceMonthlyLimit) {
-        account.limits = { monthlySyncLimit: 1, syncsUsedThisMonth: manifestVersion, llmEnabled: false };
+        account.limits = { monthlySyncLimit: 1, syncsUsedThisMonth: manifestVersion, aiAddon: false, llmEnabled: false };
       }
       return jsonResponse(account);
     }
@@ -213,6 +213,105 @@ function createFakeServer(token: string, userId: string, email: string, options:
   };
 }
 
+describe('billing', () => {
+  async function billingClient(reply: () => Response) {
+    const token = randomBytes(32).toString('base64url');
+    const secrets = memorySecrets();
+    await secrets.set('session-token', new TextEncoder().encode(token));
+    const requests: Array<{ path: string; body: unknown }> = [];
+    const redirects: RequestRedirect[] = [];
+    const service = createVaultService({
+      dataDir: await tempDirectory(), secrets, platform: 'win32', defaultApiUrl: 'https://api.test',
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        redirects.push(request.redirect);
+        if (request.headers.get('authorization') !== `Bearer ${token}`) return new Response(null, { status: 401 });
+        if (request.method !== 'POST' || request.headers.get('content-type') !== 'application/json') {
+          return new Response(null, { status: 400 });
+        }
+        requests.push({ path: new URL(request.url).pathname, body: await request.json() });
+        return reply();
+      },
+    });
+    return { service, requests, redirects };
+  }
+
+  it('sends the explicit AI choice only to checkout, defaulting to false', async () => {
+    const { service, requests } = await billingClient(() => jsonResponse({ url: 'https://billing.test/session' }));
+    await service.getBillingUrl('checkout', 'plus', { aiAddon: true });
+    await service.getBillingUrl('checkout', 'pro', { aiAddon: false });
+    await service.getBillingUrl('checkout', 'ultra');
+    await service.getBillingUrl('checkout', 'plus', {});
+    await service.getBillingUrl('portal');
+    expect(requests).toEqual([
+      { path: '/v1/billing/checkout', body: { plan: 'plus', aiAddon: true } },
+      { path: '/v1/billing/checkout', body: { plan: 'pro', aiAddon: false } },
+      { path: '/v1/billing/checkout', body: { plan: 'ultra', aiAddon: false } },
+      { path: '/v1/billing/checkout', body: { plan: 'plus', aiAddon: false } },
+      { path: '/v1/billing/portal', body: {} },
+    ]);
+  });
+
+  it('rejects invalid AI inputs and missing sessions before sending any request', async () => {
+    const { service, requests, redirects } = await billingClient(() => jsonResponse({ aiAddon: true }));
+    const invalid = { code: 'invalid_input' };
+    for (const opts of [true, null, [], new Date(), { aiAddon: 1 }, { aiAddon: 'false' }, { aiAddon: null }, { ai: true }, Object.create({ aiAddon: true })]) {
+      await expect(service.getBillingUrl('checkout', 'plus', opts as never)).rejects.toMatchObject(invalid);
+    }
+    await expect(service.getBillingUrl('checkout', 'free' as never, { aiAddon: true })).rejects.toMatchObject(invalid);
+    await expect(service.getBillingUrl('portal', undefined, { aiAddon: true })).rejects.toMatchObject(invalid);
+    for (const value of [1, 'false', null, undefined, { enabled: true }]) {
+      await expect(service.setAiAddon(value as never)).rejects.toMatchObject(invalid);
+    }
+    await service.signOut();
+    await expect(service.setAiAddon(true)).rejects.toMatchObject({ code: 'not_signed_in' });
+    expect(requests).toHaveLength(0);
+    expect(redirects).toHaveLength(0);
+  });
+
+  it.each([true, false])('posts enabled=%s with authentication and exposes only aiAddon', async (enabled) => {
+    const { service, requests } = await billingClient(() => jsonResponse({ aiAddon: enabled, extra: 1 }));
+    await expect(service.setAiAddon(enabled)).resolves.toEqual({ aiAddon: enabled });
+    expect(requests).toEqual([{ path: '/v1/billing/ai-addon', body: { enabled } }]);
+  });
+
+  it.each([
+    [401, 'unauthorized', 'not_signed_in'],
+    [402, 'subscription_inactive', 'subscription_inactive'],
+    [403, 'plan_not_allowed', 'plan_not_allowed'],
+    [429, 'rate_limited', 'network'],
+    [503, 'internal', 'network'],
+  ] as const)('maps HTTP %i without repeating the subscription change', async (status, code, expected) => {
+    const { service, requests } = await billingClient(() => jsonResponse({ error: { code, message: 'request failed' } }, status));
+    await expect(service.setAiAddon(true)).rejects.toMatchObject({ code: expected });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('does not retry a checkout or an AI change when the response is lost', async () => {
+    const { service, requests, redirects } = await billingClient(() => { throw new TypeError('response lost'); });
+    await expect(service.getBillingUrl('checkout', 'plus', { aiAddon: true })).rejects.toMatchObject({ code: 'network' });
+    await expect(service.setAiAddon(false)).rejects.toMatchObject({ code: 'network' });
+    expect(requests.map(({ path }) => path)).toEqual(['/v1/billing/checkout', '/v1/billing/ai-addon']);
+    expect(redirects).toEqual(['error', 'error']);
+  });
+
+  it('reports a network error once if the AI response breaks after headers arrive', async () => {
+    const { service, requests } = await billingClient(() => new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError('connection lost')); },
+    })));
+    await expect(service.setAiAddon(true)).rejects.toMatchObject({ code: 'network' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('rejects malformed successes without retrying or assuming the requested state', async () => {
+    for (const body of [{}, { aiAddon: 'false' }, { aiAddon: null }, null]) {
+      const { service, requests } = await billingClient(() => jsonResponse(body));
+      await expect(service.setAiAddon(true)).rejects.toMatchObject({ code: 'internal' });
+      expect(requests).toHaveLength(1);
+    }
+  });
+});
+
 describe('createVaultService', () => {
   it.skipIf(!supportedPlatform)('runs register, sign-in, key setup, plan, backup, and restore with a fake API', async () => {
     const root = await tempDirectory();
@@ -277,7 +376,7 @@ describe('createVaultService', () => {
     expect(await readFile(files[0]!)).toEqual(payload);
     expect(await service.getAccount()).toMatchObject({
       userId,
-      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, llmEnabled: false },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, aiAddon: false, llmEnabled: false },
     });
     expect(await service.getBillingUrl('checkout', 'plus')).toBe('https://billing.test/checkout');
     expect(await service.getBillingUrl('checkout', 'ultra')).toBe('https://billing.test/checkout');
@@ -306,8 +405,28 @@ describe('createVaultService', () => {
 
     await expect(service.getAccount()).resolves.toMatchObject({
       plan: 'free',
-      limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 1, llmEnabled: false },
+      limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 1, aiAddon: false, llmEnabled: false },
     });
+  });
+
+  it('reads AI subscription and availability independently and rejects malformed AI flags', async () => {
+    const token = randomBytes(32).toString('base64url');
+    const secrets = memorySecrets();
+    await secrets.set('session-token', new TextEncoder().encode(token));
+    const limits: Record<string, unknown> = { monthlySyncLimit: null, syncsUsedThisMonth: 2, llmEnabled: true };
+    const account = { plan: 'pro', includeLimits: true, limits };
+    const server = createFakeServer(token, randomUUID(), 'account@example.invalid', { account });
+    const service = createVaultService({
+      dataDir: await tempDirectory(), secrets, platform: 'win32', defaultApiUrl: 'https://api.test', fetch: server.fetch,
+    });
+    await expect(service.getAccount()).resolves.toMatchObject({ plan: 'pro', limits: { aiAddon: false, llmEnabled: true } });
+    account.plan = 'plus';
+    limits.aiAddon = true;
+    await expect(service.getAccount()).resolves.toMatchObject({ plan: 'plus', limits: { aiAddon: true, llmEnabled: true } });
+    for (const invalid of [1, 'true', null]) {
+      limits.aiAddon = invalid;
+      await expect(service.getAccount()).rejects.toMatchObject({ code: 'internal' });
+    }
   });
 
   it.skipIf(!supportedPlatform)('rejects malformed limits in the /v1/me response', async () => {
@@ -526,7 +645,7 @@ describe('createVaultService', () => {
     await expect(service.getBillingUrl('checkout', 'basic' as never)).rejects.toMatchObject({ code: 'invalid_input' });
   });
 
-  it.skipIf(!supportedPlatform).each(['disabled', 'plan_not_allowed', 'llm_budget_exceeded'] as const)('%s LLM falls back to review and backup continues', async (mode) => {
+  it.skipIf(!supportedPlatform).each(['disabled', 'past_due', 'plan_not_allowed', 'llm_budget_exceeded'] as const)('%s LLM falls back to review and keeps the file for backup', async (mode) => {
     const root = await tempDirectory();
     const scanRoot = join(process.cwd(), 'test', `llm-fallback-${randomUUID()}`);
     tempDirs.push(scanRoot);
@@ -535,9 +654,13 @@ describe('createVaultService', () => {
     const token = randomBytes(32).toString('base64url');
     const userId = randomBytes(12).toString('hex');
     const email = 'llm-fallback@example.invalid';
+    const llmEnabled = mode !== 'disabled' && mode !== 'past_due';
     const server = createFakeServer(token, userId, email, {
-      account: { includeLimits: true, limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, llmEnabled: mode !== 'disabled' } },
-      ...(mode === 'disabled' ? {} : { llmErrorCode: mode }),
+      account: {
+        plan: 'plus', includeLimits: true, subscriptionStatus: mode === 'past_due' ? 'past_due' : 'active',
+        limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, aiAddon: mode !== 'disabled', llmEnabled },
+      },
+      ...(llmEnabled ? { llmErrorCode: mode } : {}),
     });
     const service = createVaultService({
       dataDir: join(root, 'data'),
@@ -554,9 +677,15 @@ describe('createVaultService', () => {
 
     const plan = await service.plan();
     expect(plan.summary.verdicts.review).toBe(1);
+    expect(plan.summary.uploadFiles).toBe(1);
+    expect(server.llmRequests).toHaveLength(llmEnabled ? 1 : 0);
+    if (mode === 'past_due') {
+      await expect(service.getAccount()).resolves.toMatchObject({ limits: { aiAddon: true, llmEnabled: false } });
+      return; // 支払い保留中はアップロードできないため、計画だけを確認する。
+    }
     const result = await service.backup();
 
-    expect(server.llmRequests).toHaveLength(mode === 'disabled' ? 0 : 2);
+    expect(server.llmRequests).toHaveLength(llmEnabled ? 2 : 0);
     expect(result).toMatchObject({ uploaded: 1, failed: [] });
     expect(server.manifestVersion).toBe(1);
   });
