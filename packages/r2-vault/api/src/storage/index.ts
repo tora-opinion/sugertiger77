@@ -1460,7 +1460,10 @@ async function handleMultipartPartUrls(req: Request, env: Env): Promise<Response
   const partNumbers = requirePartNumbers(value.partNumbers, upload.part_count);
   const exp = Math.floor(Date.now() / 1000) + MULTIPART_URL_TTL_SECONDS;
   const requestUrl = new URL(req.url);
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(requestUrl.hostname);
+  // http はローカル実験（DOWNLOAD_MODE=worker）かつループバック宛てのときだけ許す。
+  // 本番（presigned）では Host ヘッダーに関係なく常に https。
+  const loopback = env.DOWNLOAD_MODE === 'worker' &&
+    ['localhost', '127.0.0.1', '[::1]'].includes(requestUrl.hostname);
   const protocol = loopback ? requestUrl.protocol : 'https:';
   const urls = await Promise.all(partNumbers.map(async (partNumber) => {
     const length = expectedPartLength(upload, partNumber);

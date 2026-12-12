@@ -65,13 +65,17 @@ function partLength(size: number, partSize: number, partCount: number, partNumbe
 
 describe('multipart storage endpoints', () => {
   it.each([
-    ['http://localhost:8787', 'http://localhost:8787'],
-    ['http://127.0.0.1:8787', 'http://127.0.0.1:8787'],
-    ['http://[::1]:8787', 'http://[::1]:8787'],
-    ['https://localhost:8787', 'https://localhost:8787'],
-    ['http://localhost.example.test:8787', 'https://localhost.example.test:8787'],
-  ])('generates multipart part URLs from %s with origin %s', async (requestOrigin, expectedOrigin) => {
+    ['http://localhost:8787', 'http://localhost:8787', 'worker'],
+    ['http://127.0.0.1:8787', 'http://127.0.0.1:8787', 'worker'],
+    ['http://[::1]:8787', 'http://[::1]:8787', 'worker'],
+    ['https://localhost:8787', 'https://localhost:8787', 'worker'],
+    ['http://localhost.example.test:8787', 'https://localhost.example.test:8787', 'worker'],
+    // 本番（presigned）では Host が localhost を名乗っても https に固定する
+    ['http://localhost:8787', 'https://localhost:8787', 'presigned'],
+    ['http://127.0.0.1:8787', 'https://127.0.0.1:8787', undefined],
+  ])('generates multipart part URLs from %s with origin %s (DOWNLOAD_MODE=%s)', async (requestOrigin, expectedOrigin, mode) => {
     const setup = makeEnv();
+    setup.env.DOWNLOAD_MODE = mode;
     const user = setup.db.addUser();
     const objectKey = 'large.enc';
     const { uploadId } = await createUpload(setup, user.id, objectKey);
