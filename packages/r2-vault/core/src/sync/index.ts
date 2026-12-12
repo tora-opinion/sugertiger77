@@ -744,6 +744,19 @@ function targetCandidates(candidates: Candidate[]): Map<string, FileEntry> {
   return targets;
 }
 
+// On an empty vault the entire plan consists of new files. Hash the effective
+// selection (keep + review) in stable order, including the bytes we actually read.
+function initialPlanFingerprint(plan: InternalPlan, retention: RetentionDays, scope?: SyncScope): string | undefined {
+  if (plan.hashErrors.size || plan.hashes.size !== plan.items.length) return undefined;
+  const hash = createHash('sha256');
+  hash.update(JSON.stringify([retention, scope?.scannedRoots.slice().sort(), scope?.unreadable.slice().sort()]));
+  for (const filePath of [...plan.hashes.keys()].sort()) {
+    const { size, mtimeMs, sha256 } = plan.hashes.get(filePath)!;
+    hash.update(JSON.stringify([filePath, size, mtimeMs, sha256]));
+  }
+  return hash.digest('hex');
+}
+
 function pathForRestore(sourcePath: string, destRoot: string): string | undefined {
   if (sourcePath.includes('\0')) throw new Error('Path contains a NUL byte');
   if (sourcePath.startsWith('\\\\')) throw new Error('Path uses a device or UNC namespace');
@@ -918,13 +931,19 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return stateStore.save({ ...state, unpublishedUploads: [...unpublished] });
   }
 
-  async function resumePendingManifest(operation: PendingManifest): Promise<boolean> {
+  async function replayManifest({ stagingKey, baseVersion, deletionEpoch }: PendingManifest): Promise<boolean> {
     try {
-      return (await opts.api.commit([], [], operation)).manifest?.status === 'applied';
+      // Never send the local plan fingerprint to storage.
+      const { manifest } = await opts.api.commit([], [], { stagingKey, baseVersion, deletionEpoch });
+      if (manifest?.status === 'conflict') return false;
+      if (manifest?.status !== 'applied' || manifest.version !== baseVersion + 1) {
+        throw new Error('Manifest commit result is missing or invalid');
+      }
+      return true;
     } catch (error) {
       // A rejected or expired stage can be abandoned under the current version fence.
       // Transport failures leave the operation in the journal for another replay.
-      if (!(error instanceof VaultApiError) || ![400, 402, 403, 409, 413].includes(error.status ?? 0)) throw error;
+      if (!(error instanceof VaultApiError) || ![400, 409, 413].includes(error.status ?? 0)) throw error;
       return false;
     }
   }
@@ -1268,6 +1287,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     knownPaths: Set<string>,
     timestamp: Date,
     scope?: SyncScope,
+    verifyKeys?: ReadonlySet<string>,
   ): Promise<InternalPlan> {
     const targets = targetCandidates(candidates);
     const items: SyncPlanItem[] = [];
@@ -1283,7 +1303,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
       const existing = manifest.entries[filePath];
       const tracksReappearance = existing?.missingSince !== undefined;
-      if (existing && !tracksReappearance && knownPaths.has(filePath) && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
+      if (existing && !tracksReappearance && knownPaths.has(filePath) && !verifyKeys?.has(existing.objectKey)
+        && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
         items.push({ path: filePath, action: 'unchanged', size: entry.size });
         continue;
       }
@@ -1356,15 +1377,37 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     let pendingManifest = state.pendingManifest;
     const timestamp = now();
     let loaded = await readManifest();
-    // The first backup can be replayed without superseding older files. For a
-    // later unpublished update, recover the space and re-evaluate retention and
-    // local file changes. Once the version advanced, replay only settles the CAS.
-    const resumed = pendingManifest !== undefined && (pendingManifest.baseVersion === 0 || loaded.version > pendingManifest.baseVersion)
-      && await resumePendingManifest(pendingManifest);
-    if (resumed) loaded = await readManifest();
-    const resumedKeys = new Set([...unpublished].filter(([, uploadState]) => resumed && uploadState === pendingManifest?.baseVersion)
-      .map(([key]) => key));
-    pendingManifest = undefined;
+    let initialPlan: InternalPlan | undefined;
+    const resumedKeys = new Set<string>();
+    if (pendingManifest) {
+      const { baseVersion, deletionEpoch, planFingerprint } = pendingManifest;
+      if (loaded.version < baseVersion) throw new Error('Remote manifest version regressed');
+      let applied = false;
+      if (loaded.version > baseVersion) {
+        // The CAS can no longer win. Replay only checks the adoption receipt.
+        applied = await replayManifest(pendingManifest);
+      } else if (baseVersion === 0 && planFingerprint !== undefined && deletionEpoch === loaded.deletionEpoch) {
+        // At version zero a replay can spend the first monthly sync. Reuse only
+        // a complete stage that matches the current scan and retention policy.
+        initialPlan = await calculatePlan(candidates, loaded.manifest, knownPaths, timestamp, scope);
+        if (planFingerprint === initialPlanFingerprint(initialPlan, effectiveRetention(loaded.manifest), scope)) {
+          applied = await replayManifest(pendingManifest);
+        }
+      }
+      if (applied) {
+        loaded = await readManifest();
+        if (loaded.version <= baseVersion) throw new Error('Adopted manifest is not yet visible');
+        // An earlier failed cleanup can share this base version. Only the exact
+        // adopted manifest can prove which of those keys were never published.
+        const adoptedKeys = loaded.version === baseVersion + 1 ? referencedKeys(loaded.manifest) : undefined;
+        for (const [key, uploadState] of unpublished) {
+          if (uploadState !== baseVersion || (adoptedKeys && !adoptedKeys.has(key))) continue;
+          resumedKeys.add(key);
+          unpublished.delete(key);
+        }
+      }
+      pendingManifest = undefined;
+    }
     const warnings: NonNullable<RunResult['warnings']> = [];
     if (state.recovered) {
       warnings.push(state.recoveryReason === 'invalid-json' ? 'state-recovered-invalid-json' : 'state-recovered-invalid-schema');
@@ -1377,14 +1420,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       loaded = await readManifest();
     }
     const baseManifest = loaded.manifest;
-    if (resumed) {
+    let resumedUploads = 0;
+    if (resumedKeys.size) {
       const references = referencedKeys(baseManifest);
+      for (const key of resumedKeys) if (references.has(key)) resumedUploads += 1;
       for (const entry of Object.values(baseManifest.entries)) {
         if (resumedKeys.has(entry.objectKey)) knownPaths.add(entry.path);
       }
-      await saveUnpublished({ version: 1, knownPaths: [...knownPaths], updatedAt: timestamp.toISOString() }, unpublished);
-      return { manifest: baseManifest, uploaded: [...resumedKeys].filter((key) => references.has(key)).length,
-        failed: failures, retainedVersionBytes: retainedVersionBytes(baseManifest), ...(warnings.length ? { warnings } : {}) };
+      state.knownPaths = [...knownPaths];
     }
     const backlogError = `Pending delete backlog still exceeds ${MAX_PENDING_DELETED} keys after recovery; retry sync to continue`;
     const pendingAfterFlush = (base: Manifest): string[] => (base.pendingDeleted ?? []).filter((key) => !acknowledged.has(key));
@@ -1394,9 +1437,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
       warnings.push('pending-delete-limit');
       failures.push({ path: MANIFEST_OBJECT_KEY, error: backlogError });
-      return { manifest: baseManifest, uploaded: 0, failed: failures, retainedVersionBytes: retainedVersionBytes(baseManifest), warnings };
+      return { manifest: baseManifest, uploaded: resumedUploads, failed: failures, retainedVersionBytes: retainedVersionBytes(baseManifest), warnings };
     }
-    const internal = await calculatePlan(candidates, baseManifest, knownPaths, timestamp, scope);
+    // A concurrent adoption invalidates the empty-vault plan. A receipt alone
+    // doesn't verify the current bytes, even when size and mtime still match.
+    const verifyKeys = !initialPlan && resumedKeys.size > 0 ? resumedKeys : undefined;
+    const internal = loaded.version === 0 && initialPlan
+      ? initialPlan
+      : await calculatePlan(candidates, baseManifest, knownPaths, timestamp, scope, verifyKeys);
     const total = internal.items.length;
     let done = 0;
     const progress = (filePath: string): void => {
@@ -1699,8 +1747,12 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         const attempted = [...replacements.values()].map(({ objectKey }) => objectKey);
         const journal = new Map(unpublished);
         for (const key of attempted) journal.set(key, operation.baseVersion);
-        await saveUnpublished({ ...state, pendingManifest: operation }, journal);
-        pendingManifest = operation;
+        const pending: PendingManifest = { ...operation };
+        if (operation.baseVersion === 0 && replacements.size === targets.size) {
+          pending.planFingerprint = initialPlanFingerprint(internal, effectiveRetention(baseManifest), scope);
+        }
+        await saveUnpublished({ ...state, pendingManifest: pending }, journal);
+        pendingManifest = pending;
         unpublished = journal;
       });
       pendingManifest = undefined;
@@ -1742,7 +1794,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       if (item.action !== 'upload') progress(item.path);
     }
     const uploaded = [...replacements].filter(([filePath, replacement]) => manifest.entries[filePath]?.objectKey === replacement.objectKey).length;
-    return { manifest, uploaded, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };
+    return { manifest, uploaded: resumedUploads + uploaded, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };
   }
 
   async function restore(

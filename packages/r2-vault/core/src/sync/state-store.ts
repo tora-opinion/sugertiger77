@@ -15,6 +15,8 @@ export interface PendingManifest {
   stagingKey: string;
   baseVersion: number;
   deletionEpoch?: number;
+  /** Local only. Absent for legacy journals and incomplete first backups. */
+  planFingerprint?: string;
 }
 
 export interface SyncState {
@@ -105,13 +107,17 @@ function normalizeSyncState(state: unknown): SyncState {
     if (typeof pendingManifest !== 'object' || pendingManifest === null || Array.isArray(pendingManifest)) {
       throw new TypeError('Invalid pending manifest');
     }
-    const { stagingKey, baseVersion, deletionEpoch } = pendingManifest as Partial<PendingManifest>;
+    const { stagingKey, baseVersion, deletionEpoch, planFingerprint } = pendingManifest as Partial<PendingManifest>;
     if (typeof stagingKey !== 'string' || !/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/.test(stagingKey)
       || typeof baseVersion !== 'number' || !Number.isSafeInteger(baseVersion) || baseVersion < 0
       || (deletionEpoch !== undefined && (!Number.isSafeInteger(deletionEpoch) || deletionEpoch < 0))) {
       throw new TypeError('Invalid pending manifest');
     }
     publication = { stagingKey, baseVersion, deletionEpoch };
+    // An unverifiable plan still has a receipt to check and uploads to protect.
+    if (typeof planFingerprint === 'string' && /^[a-f0-9]{64}$/.test(planFingerprint)) {
+      publication.planFingerprint = planFingerprint;
+    }
   }
   return { version, knownPaths: [...paths].sort(), updatedAt,
     ...(uploads.size ? { unpublishedUploads: [...uploads] } : {}),
