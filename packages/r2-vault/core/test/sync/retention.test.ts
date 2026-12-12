@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MANIFEST_OBJECT_KEY, type Classification, type CommitRequest, type Manifest, type RetentionDays } from 'r2-vault-contracts';
 import { vaultCrypto } from '../../src/crypto/index.js';
-import { createApiClient, createSyncEngine, listVersions, type SyncEngineOptions, type VaultApiClient } from '../../src/sync/index.js';
+import { createApiClient, createSyncEngine, listVersions, VaultApiError, type SyncEngineOptions, type VaultApiClient } from '../../src/sync/index.js';
 import { createFileStateStore, createMemoryStateStore } from '../../src/sync/state-store.js';
 
 const tempDirs: string[] = [];
@@ -24,7 +24,8 @@ async function fixture() {
   const putKeys: string[] = [];
   const commits: CommitRequest[] = [];
   const events: string[] = [];
-  const storage = { version: 0, failManifest: false, conflicts: 0, onConflict: async () => {} };
+  const storage = { version: 0, deletionEpoch: 0, failManifest: false, conflicts: 0, onConflict: async () => {} };
+  const adoptions = new Map<number, string>();
   const clock = { date: new Date(start) };
   const unsupported = async (): Promise<never> => { throw new Error('Unexpected multipart or classify request'); };
   const api: VaultApiClient = {
@@ -34,15 +35,22 @@ async function fixture() {
     },
     async downloadUrls(keys) {
       const urls = new Map(keys.filter((key) => objects.has(key)).map((key) => [key, `get:${key}`]));
-      return Object.assign(urls, { manifestVersion: storage.version });
+      return Object.assign(urls, { manifestVersion: storage.version, manifestDeletionEpoch: storage.deletionEpoch });
     },
-    async commit(uploaded, deleted, manifest) {
+    async commit(uploaded, deleted, manifest, deleteBaseVersion) {
       commits.push({ uploaded, deleted, ...(manifest ? { manifest } : {}) });
       const usage = { bytesUsed: 0, quotaBytes: 0 };
       if (manifest) {
         expect(uploaded).toEqual([]);
         expect(deleted).toEqual([]);
         if (storage.failManifest) throw new Error('Manifest commit unavailable');
+        if (adoptions.get(manifest.baseVersion + 1) === manifest.stagingKey) {
+          return { usage, manifest: { status: 'applied', version: manifest.baseVersion + 1 } };
+        }
+        if (manifest.deletionEpoch !== storage.deletionEpoch) {
+          objects.delete(manifest.stagingKey);
+          throw new VaultApiError('invalid_request', 'objects were deleted since publication began', 409);
+        }
         if (storage.conflicts > 0 || manifest.baseVersion !== storage.version) {
           storage.conflicts -= 1;
           objects.delete(manifest.stagingKey);
@@ -50,10 +58,11 @@ async function fixture() {
           return { usage, manifest: { status: 'conflict', version: storage.version } };
         }
         const staged = objects.get(manifest.stagingKey);
-        if (!staged) throw new Error('Missing staged manifest');
+        if (!staged) throw new VaultApiError('invalid_request', 'Missing staged manifest', 400);
         objects.set(MANIFEST_OBJECT_KEY, staged);
         objects.delete(manifest.stagingKey);
         storage.version += 1;
+        adoptions.set(storage.version, manifest.stagingKey);
         events.push('manifest-applied');
         return { usage, manifest: { status: 'applied', version: storage.version } };
       }
@@ -62,12 +71,15 @@ async function fixture() {
       expect(uploaded.length === 0 || deleted.length === 0).toBe(true);
       const adopted = objects.get(MANIFEST_OBJECT_KEY);
       if (deleted.length > 0) {
+        if (deleteBaseVersion !== undefined && deleteBaseVersion !== storage.version) {
+          throw new VaultApiError('invalid_request', 'storage state changed during commit', 409);
+        }
         events.push('deleted');
-        if (!adopted) throw new Error('Delete occurred without an applied manifest');
-        const manifest = await vaultCrypto.decryptJson<Manifest>(key, adopted);
-        const references = Object.values(manifest.entries).flatMap((entry) => [
+        const manifest = adopted ? await vaultCrypto.decryptJson<Manifest>(key, adopted) : undefined;
+        const references = Object.values(manifest?.entries ?? {}).flatMap((entry) => [
           entry.objectKey, ...(entry.versions ?? []).map((version) => version.objectKey),
         ]);
+        if (deleteBaseVersion !== undefined && deleted.some((objectKey) => objects.has(objectKey))) storage.deletionEpoch += 1;
         for (const objectKey of deleted) {
           expect(references).not.toContain(objectKey);
           objects.delete(objectKey);
@@ -215,8 +227,8 @@ describe('sync retention', () => {
     const next = await f.file('cas.txt', 'replacement');
     const interrupted = f.engine({
       stateStore: createFileStateStore(statePath),
-      api: { ...f.api, async commit(uploaded, deleted, manifest) {
-        const result = await f.api.commit(uploaded, deleted, manifest);
+      api: { ...f.api, async commit(uploaded, deleted, manifest, deleteBaseVersion) {
+        const result = await f.api.commit(uploaded, deleted, manifest, deleteBaseVersion);
         if (result.manifest?.status === 'applied') throw new Error('Client stopped after CAS');
         return result;
       }, async downloadUrls(keys) {
@@ -238,7 +250,10 @@ describe('sync retention', () => {
     expect(f.objects.has(key)).toBe(false);
     expect(f.objects.has(adoptedKey)).toBe(true);
     expect((await stateStore.load()).unpublishedUploads).toBeUndefined();
-    expect(f.commits.slice(before)).toEqual([{ uploaded: [], deleted: [key] }]);
+    expect(f.commits.slice(before)).toEqual([
+      { uploaded: [], deleted: [], manifest: expect.objectContaining({ baseVersion: 1, deletionEpoch: 0 }) },
+      { uploaded: [], deleted: [key] },
+    ]);
     expect(f.storage.version).toBe(2);
     const dest = path.join(f.root, 'restore-after-lost-response');
     expect(await restarted.restore(dest)).toEqual({ restored: 1 });
@@ -260,8 +275,8 @@ describe('sync retention', () => {
     initial.manifest.pendingDeleted = [...keys, entry.objectKey, historicalKey];
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, initial.manifest)));
 
-    const peer = f.engine({ api: { ...f.api, async commit(uploaded, deleted, manifest) {
-      const result = await f.api.commit(uploaded, deleted, manifest);
+    const peer = f.engine({ api: { ...f.api, async commit(uploaded, deleted, manifest, deleteBaseVersion) {
+      const result = await f.api.commit(uploaded, deleted, manifest, deleteBaseVersion);
       if (deleted.includes(keys[500]!)) throw new Error('Delete applied but response lost');
       return result;
     } } });
@@ -337,10 +352,10 @@ describe('sync retention', () => {
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
     const attemptedDeletes: string[] = [];
     let failRecovery = true;
-    const sync = f.engine({ api: { ...f.api, async commit(uploaded, deleted, manifest) {
+    const sync = f.engine({ api: { ...f.api, async commit(uploaded, deleted, manifest, deleteBaseVersion) {
       attemptedDeletes.push(...deleted);
       if (deleted.length > 0 && failRecovery) throw new Error('Delete temporarily unavailable');
-      return f.api.commit(uploaded, deleted, manifest);
+      return f.api.commit(uploaded, deleted, manifest, deleteBaseVersion);
     } } });
     const file = await f.file('backlog-recovery.txt', 'local upload');
 
@@ -511,14 +526,19 @@ describe('sync retention', () => {
     expect(() => f.engine({ retentionDays: 1 as RetentionDays })).toThrow(RangeError);
   });
 
-  it('commits a metadata-only change when there are no files or old versions', async () => {
+  it('updates retention on an existing manifest after its last file is deleted', async () => {
     const f = await fixture();
-    await f.engine({ retentionDays: 7 }).run([]);
+    const sync = f.engine({ retentionDays: 0, graceDays: 0 });
+    const file = await f.file('last-file.txt', 'last file');
+    await sync.run([file]);
+    await sync.run([]);
+    expect((await sync.run([])).manifest.entries).toEqual({});
     const version = f.storage.version;
-    expect((await f.engine({ retentionDays: 0 }).run([])).manifest.retentionDays).toBe(0);
+    const before = f.commits.length;
+    expect((await f.engine({ retentionDays: 7 }).run([])).manifest.retentionDays).toBe(7);
     expect(f.storage.version).toBe(version + 1);
-    expect(f.commits).toHaveLength(2);
-    expect(f.commits.every(({ manifest, uploaded, deleted }) => manifest && !uploaded.length && !deleted.length)).toBe(true);
+    expect(f.commits.slice(before).filter(({ manifest }) => manifest))
+      .toEqual([{ uploaded: [], deleted: [], manifest: expect.any(Object) }]);
   });
 
   it('keeps a deleted file restorable for the retention grace even with graceDays zero', async () => {
@@ -587,7 +607,7 @@ describe('sync retention', () => {
     const originalAgain = await f.file('retry.txt', 'original');
     await sync.run([originalAgain]);
     expect(f.objects.has(old.objectKey)).toBe(true);
-    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([attemptedKey]);
     const replacement = await f.file('retry.txt', 'new replacement');
     const recovered = await sync.run([replacement]);
     expect(recovered.failed).toEqual([]);

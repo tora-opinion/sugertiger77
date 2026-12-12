@@ -22,7 +22,7 @@ it('applies the ordered migrations to an empty SQLite database with foreign keys
     expect(db.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     for (const table of [
-      'object_usage', 'multipart_uploads', 'upload_reservations', 'manifest_state', 'checkout_in_progress', 'sync_usage',
+      'object_usage', 'multipart_uploads', 'upload_reservations', 'manifest_state', 'checkout_in_progress', 'sync_usage', 'manifest_adoptions',
     ]) {
       expect(db.prepare('SELECT * FROM pragma_foreign_key_list(?)').all(table)).toMatchObject([
         { table: 'users', from: 'user_id', to: 'id', on_delete: 'CASCADE' },
@@ -104,7 +104,7 @@ it('migrates populated 0013 data through 0014 and 0015 and defaults legacy regis
 
     applyMigrations(db, ['0014_plans_free_ultra.sql', '0015_llm_budget_microusd.sql']);
     expect(db.prepare('SELECT * FROM users ORDER BY id').all()).toEqual(users.map((row, index) => ({
-      ...row, plan: oldAccounts[index].nextPlan, subscription_status: oldAccounts[index].nextStatus,
+      ...row, plan: oldAccounts[index].nextPlan, subscription_status: oldAccounts[index].nextStatus, manifest_deletion_epoch: 0,
     })));
     const newUserId = '00000000-0000-4000-8000-000000000099';
     db.prepare('INSERT INTO users (id, email, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -117,10 +117,13 @@ it('migrates populated 0013 data through 0014 and 0015 and defaults legacy regis
         .toEqual(table === 'llm_usage' ? rows.map((row) => ({ ...row, monthly_cost_microusd: 0 })) : rows);
     }
     expect(db.prepare('SELECT * FROM sync_usage').all()).toEqual([]);
+    expect(db.prepare('SELECT user_id, version, object_key FROM manifest_adoptions ORDER BY user_id').all())
+      .toEqual(users.map(({ id }) => ({ user_id: id, version: 3, object_key: 'manifest-abcdefghijklmnop.enc' })));
     expect(db.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 
     db.prepare('DELETE FROM users WHERE id = ?').run(users[0].id);
+    expect(db.prepare('SELECT version FROM manifest_adoptions WHERE user_id = ?').get(users[0].id)).toBeUndefined();
     for (const [index, table] of childTables.entries()) {
       expect(db.prepare(`SELECT * FROM ${table} ORDER BY user_id`).all()).toEqual(expectedChildren[index].slice(1));
     }

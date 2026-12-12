@@ -187,6 +187,7 @@ type FakeStorage = {
     commitCallCount: number;
     failCommitCalls: Set<number>;
     manifestVersion: number;
+    deletionEpoch: number;
     manifestConflictsRemaining: number;
     manifestCommitFailuresRemaining: number;
     conflictManifest: Manifest | undefined;
@@ -201,6 +202,7 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
   let dataPutCount = 0;
   const uploadRequests: Array<Array<{ objectKey: string; size: number }>> = [];
   const putContentLengths: Array<{ objectKey: string; value: string | null }> = [];
+  const adoptions = new Map<number, string>();
   const multipart: FakeStorage['multipart'] = {
     creates: [],
     partUrlRequests: [],
@@ -219,6 +221,7 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
     commitCallCount: 0,
     failCommitCalls: new Set<number>(),
     manifestVersion: 0,
+    deletionEpoch: 0,
     manifestConflictsRemaining: 0,
     manifestCommitFailuresRemaining: 0,
     conflictManifest: undefined,
@@ -232,10 +235,10 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
       downloadRequests.push([...keys]);
       return Object.assign(
         new Map(keys.filter((key) => objects.has(key)).map((key) => [key, `fake-download://${key}`])),
-        { manifestVersion: state.manifestVersion },
+        { manifestVersion: state.manifestVersion, manifestDeletionEpoch: state.deletionEpoch },
       );
     },
-    async commit(uploaded, deleted, manifest) {
+    async commit(uploaded, deleted, manifest, deleteBaseVersion) {
       state.commitCallCount += 1;
       commits.push({ uploaded: [...uploaded], deleted: [...deleted], ...(manifest ? { manifest: { ...manifest } } : {}) });
       if (state.commitFailuresRemaining > 0) {
@@ -247,11 +250,18 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
         if (uploaded.some((key) => key === MANIFEST_OBJECT_KEY || isManifestStagingKey(key))) {
           throw new Error('manifest key must not be in uploaded');
         }
+        if (adoptions.get(manifest.baseVersion + 1) === manifest.stagingKey) {
+          return { usage: { bytesUsed: 0, quotaBytes: 1 }, manifest: { status: 'applied', version: manifest.baseVersion + 1 } };
+        }
         const staged = objects.get(manifest.stagingKey);
-        if (!staged) throw new Error('staging manifest is missing');
+        if (!staged) throw new VaultApiError('invalid_request', 'staging manifest is missing', 400);
         if (state.manifestCommitFailuresRemaining > 0) {
           state.manifestCommitFailuresRemaining -= 1;
           throw new Error('temporary manifest commit failure');
+        }
+        if ((manifest.deletionEpoch ?? 0) !== state.deletionEpoch) {
+          objects.delete(manifest.stagingKey);
+          throw new VaultApiError('invalid_request', 'objects were deleted since publication began', 409);
         }
         if (state.manifestConflictsRemaining > 0 || manifest.baseVersion !== state.manifestVersion) {
           if (state.manifestConflictsRemaining > 0) state.manifestConflictsRemaining -= 1;
@@ -267,8 +277,13 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
         objects.set(MANIFEST_OBJECT_KEY, Buffer.from(staged));
         objects.delete(manifest.stagingKey);
         state.manifestVersion += 1;
+        adoptions.set(state.manifestVersion, manifest.stagingKey);
         return { usage: { bytesUsed: 0, quotaBytes: 1 }, manifest: { status: 'applied', version: state.manifestVersion } };
       }
+      if (deleteBaseVersion !== undefined && deleteBaseVersion !== state.manifestVersion) {
+        throw new VaultApiError('invalid_request', 'storage state changed during commit', 409);
+      }
+      if (deleteBaseVersion !== undefined && deleted.some((key) => objects.has(key))) state.deletionEpoch += 1;
       for (const key of deleted) objects.delete(key);
       return { usage: { bytesUsed: 0, quotaBytes: 1 } };
     },
@@ -1805,8 +1820,8 @@ describe('createSyncEngine', () => {
     const scan = await Promise.all(files.map((file) => candidate(file)));
     const commit = storage.api.commit;
     let reject = true;
-    storage.api.commit = async (uploaded, deleted, manifest) => {
-      const result = await commit(uploaded, deleted, manifest);
+    storage.api.commit = async (uploaded, deleted, manifest, deleteBaseVersion) => {
+      const result = await commit(uploaded, deleted, manifest, deleteBaseVersion);
       if (!reject || uploaded.length === 0) return result;
       reject = false;
       const [missing, rejected] = storage.uploadRequests.at(-1)!.map(({ objectKey }) => objectKey);
@@ -1877,19 +1892,40 @@ describe('createSyncEngine', () => {
 
     const second = await sync.run(candidates);
     expect(second.manifest.entries[filePath]).toBeDefined();
-    expect(second.manifest.entries[filePath]!.objectKey).not.toBe(objectKey);
-    expect(storage.commits.at(-2)?.uploaded).toEqual([second.manifest.entries[filePath]!.objectKey]);
+    expect(second.manifest.entries[filePath]!.objectKey).toBe(objectKey);
+    expect(storage.commits.filter(({ uploaded }) => uploaded.length)).toHaveLength(1);
     expect(storage.commits.at(-1)?.uploaded).toEqual([]);
     expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
-    expect(storage.commits.at(-1)?.manifest?.stagingKey).not.toBe(firstStageKey);
+    expect(storage.commits.at(-1)?.manifest?.stagingKey).toBe(firstStageKey);
     expect(storage.downloadRequests.some((keys) => keys.includes(MANIFEST_OBJECT_KEY))).toBe(true);
     expect(storage.objects.has(objectKey)).toBe(true);
 
     const third = await sync.run(candidates);
     expect(third.failed).toEqual([]);
-    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([objectKey]);
-    expect(storage.objects.has(objectKey)).toBe(false);
-    expect(storage.objects.has(third.manifest.entries[filePath]!.objectKey)).toBe(true);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    expect(third.manifest.entries[filePath]!.objectKey).toBe(objectKey);
+    expect(storage.objects.has(objectKey)).toBe(true);
+  });
+
+  it('preserves unpublished data when the server does not advertise deletion fencing', async () => {
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const key = 'K'.repeat(43);
+    storage.objects.set(key, Buffer.from('unpublished fixture'));
+    const stateStore = createMemoryStateStore({
+      version: 1, knownPaths: [], updatedAt: new Date().toISOString(), unpublishedUploads: [[key, null]],
+    });
+    const downloadUrls = storage.api.downloadUrls;
+    storage.api.downloadUrls = async (keys) => {
+      const snapshot = await downloadUrls(keys);
+      delete snapshot.manifestDeletionEpoch;
+      return snapshot;
+    };
+
+    await engine(storage, crypto, { stateStore }).cleanupPendingUploads();
+    expect(storage.commits).toEqual([]);
+    expect(storage.objects.has(key)).toBe(true);
+    expect((await stateStore.load()).unpublishedUploads).toEqual([[key, null]]);
   });
 
   it.each([
@@ -1907,14 +1943,14 @@ describe('createSyncEngine', () => {
     const downloadUrls = storage.api.downloadUrls;
     let loseReply = true;
     let failDownload = false;
-    storage.api.commit = async (uploaded, deleted, manifest) => {
+    storage.api.commit = async (uploaded, deleted, manifest, deleteBaseVersion) => {
       if (manifest && loseReply) {
         loseReply = false;
-        if (applied) await commit(uploaded, deleted, manifest);
+        if (applied) await commit(uploaded, deleted, manifest, deleteBaseVersion);
         failDownload = readFails;
         throw new Error('Manifest reply lost');
       }
-      return commit(uploaded, deleted, manifest);
+      return commit(uploaded, deleted, manifest, deleteBaseVersion);
     };
     storage.api.downloadUrls = async (keys) => {
       if (failDownload) {
@@ -1929,30 +1965,25 @@ describe('createSyncEngine', () => {
     const key = storage.uploadRequests[0]![0]!.objectKey;
     expect(first.failed).toEqual([
       { path: MANIFEST_OBJECT_KEY, error: expect.stringContaining('Manifest reply lost') },
-      ...(readFails ? [{ path: MANIFEST_OBJECT_KEY, error: expect.stringContaining('Remote read unavailable') }] : []),
     ]);
     expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     expect(storage.objects.has(key)).toBe(true);
 
     if (!applied) expect(storage.state.manifestVersion).toBe(0);
+    if (readFails) await expect(sync.run(candidates)).rejects.toThrow('Remote read unavailable');
     const retried = await sync.run(candidates);
     expect(retried.failed).toEqual([]);
+    expect(retried.uploaded).toBe(1);
     expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     expect(storage.objects.has(key)).toBe(true);
     expect(storage.state.manifestVersion).toBe(1);
 
     const afterAdvance = await sync.run(candidates);
     expect(afterAdvance.failed).toEqual([]);
-    if (applied) {
-      expect(retried.uploaded).toBe(0);
-      expect(afterAdvance.manifest.entries[filePath]?.objectKey).toBe(key);
-      expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
-      expect(storage.objects.has(key)).toBe(true);
-    } else {
-      expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([key]);
-      expect(afterAdvance.manifest.entries[filePath]?.objectKey).not.toBe(key);
-      expect(storage.objects.has(key)).toBe(false);
-    }
+    expect(afterAdvance.manifest.entries[filePath]?.objectKey).toBe(key);
+    expect(storage.commits.filter(({ uploaded }) => uploaded.length)).toHaveLength(1);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    expect(storage.objects.has(key)).toBe(true);
   });
 
   it('preserves a key when a retried CAS applies after the response was lost', async () => {
@@ -1965,12 +1996,12 @@ describe('createSyncEngine', () => {
     storage.state.conflictManifest = { version: 1, generatedAt: new Date().toISOString(), entries: {}, retentionDays: 0 };
     const commit = storage.api.commit;
     let applyLostCommit: (() => ReturnType<typeof commit>) | undefined;
-    storage.api.commit = async (uploaded, deleted, manifest) => {
+    storage.api.commit = async (uploaded, deleted, manifest, deleteBaseVersion) => {
       if (manifest?.baseVersion === 1 && !applyLostCommit) {
-        applyLostCommit = () => commit(uploaded, deleted, manifest);
+        applyLostCommit = () => commit(uploaded, deleted, manifest, deleteBaseVersion);
         throw new Error('Manifest reply lost');
       }
-      return commit(uploaded, deleted, manifest);
+      return commit(uploaded, deleted, manifest, deleteBaseVersion);
     };
     const sync = engine(storage, crypto);
     const candidates = [await candidate(filePath)];
@@ -1980,16 +2011,10 @@ describe('createSyncEngine', () => {
     expect(storage.state.manifestVersion).toBe(1);
     expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
 
-    const sameVersion = await sync.run([]);
-    expect(sameVersion.failed).toEqual([]);
-    expect(storage.state.manifestVersion).toBe(1);
-    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
-    expect(storage.objects.has(key)).toBe(true);
-
     expect((await applyLostCommit?.())?.manifest?.status).toBe('applied');
     const retried = await sync.run(candidates);
     expect(retried.failed).toEqual([]);
-    expect(retried.uploaded).toBe(0);
+    expect(retried.uploaded).toBe(1);
     expect(retried.manifest.entries[filePath]?.objectKey).toBe(key);
     expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     expect(storage.objects.has(key)).toBe(true);
@@ -2019,9 +2044,9 @@ describe('createSyncEngine', () => {
         }
         return snapshot;
       },
-      async commit(uploaded, deleted, manifest) {
+      async commit(uploaded, deleted, manifest, deleteBaseVersion) {
         if (device === 'B' && manifest) await aCommitted;
-        const result = await storage.api.commit(uploaded, deleted, manifest);
+        const result = await storage.api.commit(uploaded, deleted, manifest, deleteBaseVersion);
         if (device === 'A' && manifest) releaseACommit?.();
         return result;
       },
@@ -2124,12 +2149,12 @@ describe('createSyncEngine', () => {
     storage.state.commitFailuresRemaining = 1;
     const commit = storage.api.commit;
     let failDelete = true;
-    storage.api.commit = async (uploaded, deleted, manifest) => {
+    storage.api.commit = async (uploaded, deleted, manifest, deleteBaseVersion) => {
       if (deleted.length > 0 && failDelete) {
         failDelete = false;
         storage.state.commitFailuresRemaining = 1;
       }
-      return commit(uploaded, deleted, manifest);
+      return commit(uploaded, deleted, manifest, deleteBaseVersion);
     };
     const sync = engine(storage, crypto);
     const candidates = [await candidate(filePath)];

@@ -44,6 +44,7 @@ const MULTIPART_PART_DOMAIN = 'r2-vault/multipart-part/v1';
 const OBJECT_PUT_DOMAIN = 'r2-vault/object-put/v1';
 const OBJECT_PUT_PATH = '/v1/storage/object';
 const OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}(?:\.enc)?$/;
+const VERSION_OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const MANIFEST_STAGING_KEY_PATTERN = /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/;
 function manifestStagingKeySql(key: string): string {
   return `(${key} GLOB 'manifest-*.enc' AND LENGTH(${key}) BETWEEN 29 AND 77
@@ -500,7 +501,11 @@ async function handleDownloadUrls(req: Request, env: Env): Promise<Response> {
   const value = await readJson(req);
   if (!isRecord(value)) throw new StorageError(400, 'invalid_request', 'invalid request');
   const objectKeys = requireObjectKeys(value.objectKeys, 'object keys');
-  const manifestState = await getManifestState(env, userId);
+  const manifestState = await env.DB.prepare(
+    `SELECT COALESCE(manifest.version, 0) AS version, manifest.object_key, users.manifest_deletion_epoch
+     FROM users LEFT JOIN manifest_state AS manifest ON manifest.user_id = users.id WHERE users.id = ?`,
+  ).bind(userId).first<Pick<ManifestStateRow, 'version' | 'object_key'> & { manifest_deletion_epoch: number }>();
+  if (!manifestState) throw new StorageError(404, 'not_found', 'account not found');
   const client = awsClient(env);
   const expiresAt = new Date(Date.now() + URL_TTL_SECONDS * 1000).toISOString();
   const resolved = await Promise.all(objectKeys.map(async (objectKey) => {
@@ -523,14 +528,20 @@ async function handleDownloadUrls(req: Request, env: Env): Promise<Response> {
   }));
   return Response.json({
     urls: resolved.filter((item): item is NonNullable<typeof item> => item !== null),
-    manifestVersion: manifestState?.version ?? 0,
+    manifestVersion: manifestState.version,
+    manifestDeletionEpoch: manifestState.manifest_deletion_epoch,
   });
 }
 
 interface CommitRequest {
   uploaded: string[];
   deleted: string[];
-  manifest?: { stagingKey: string; baseVersion: number };
+  deleteBaseVersion?: number;
+  manifest?: { stagingKey: string; baseVersion: number; deletionEpoch?: number };
+}
+
+function isVersion(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function parseCommitRequest(value: unknown): CommitRequest {
@@ -546,21 +557,33 @@ function parseCommitRequest(value: unknown): CommitRequest {
   if (uploaded.some((key) => key === MANIFEST_OBJECT_KEY || MANIFEST_STAGING_KEY_PATTERN.test(key))) {
     throw new StorageError(400, 'invalid_request', 'manifest keys must use the manifest field');
   }
+  if (value.deleteBaseVersion !== undefined) {
+    if (!isVersion(value.deleteBaseVersion) || uploaded.length || value.manifest !== undefined
+      || deleted.some((key) => key === MANIFEST_OBJECT_KEY || MANIFEST_STAGING_KEY_PATTERN.test(key))) {
+      throw new StorageError(400, 'invalid_request', 'invalid conditional delete');
+    }
+    return { uploaded, deleted, deleteBaseVersion: value.deleteBaseVersion };
+  }
+  // Older clients can resume after a local lock takeover too. Never let their
+  // unguarded recovery remove a version object that was published in the meantime.
+  if (deleted.some((key) => VERSION_OBJECT_KEY_PATTERN.test(key))) {
+    throw new StorageError(409, 'invalid_request', 'version object deletion requires a manifest version');
+  }
   if (value.manifest === undefined) return { uploaded, deleted };
   if (
     !isRecord(value.manifest) ||
     typeof value.manifest.stagingKey !== 'string' ||
     !MANIFEST_STAGING_KEY_PATTERN.test(value.manifest.stagingKey) ||
-    typeof value.manifest.baseVersion !== 'number' ||
-    !Number.isSafeInteger(value.manifest.baseVersion) ||
-    value.manifest.baseVersion < 0
+    !isVersion(value.manifest.baseVersion) ||
+    (value.manifest.deletionEpoch !== undefined && !isVersion(value.manifest.deletionEpoch))
   ) {
     throw new StorageError(400, 'invalid_request', 'invalid manifest update');
   }
   return {
     uploaded,
     deleted,
-    manifest: { stagingKey: value.manifest.stagingKey, baseVersion: value.manifest.baseVersion },
+    manifest: { stagingKey: value.manifest.stagingKey, baseVersion: value.manifest.baseVersion,
+      deletionEpoch: value.manifest.deletionEpoch },
   };
 }
 
@@ -574,9 +597,21 @@ const PLAN_QUOTA_SQL = `CASE plan ${Object.entries(PLAN_QUOTA_BYTES)
 
 type ManifestCommit = NonNullable<CommitRequest['manifest']>;
 type ManifestResult = { status: 'applied' | 'conflict'; version: number };
+type ManifestAdoption = Pick<ManifestStateRow, 'version' | 'object_key'>;
+
+const syncCountSql = `COALESCE((SELECT sync_count FROM sync_usage
+  WHERE user_id = users.id AND month_key = strftime('%Y-%m', 'now')), 0)`;
+const freeSyncLimit = PLAN_MONTHLY_SYNC_LIMIT.free;
+const monthlyLimitReachedSql = `plan IS 'free' AND ${syncCountSql} >= ${freeSyncLimit ?? 'NULL'}`;
+
+function manifestReceipt(env: Env, userId: string, manifest: ManifestCommit): D1PreparedStatement {
+  return env.DB.prepare(
+    'SELECT version, object_key FROM manifest_adoptions WHERE user_id = ? AND version = ? AND object_key = ?',
+  ).bind(userId, manifest.baseVersion + 1, manifest.stagingKey);
+}
 
 function appliedManifest(
-  state: Pick<ManifestStateRow, 'version' | 'object_key'> | null | undefined,
+  state: ManifestAdoption | null | undefined,
   manifest: ManifestCommit,
 ): ManifestResult | undefined {
   if (state?.object_key === manifest.stagingKey && state.version === manifest.baseVersion + 1) {
@@ -600,8 +635,8 @@ async function processManifestCommit(
   const commitId = crypto.randomUUID();
   const reservationKeys = JSON.stringify([manifest.stagingKey]);
 
-  // The batch sets the commit ID only when the CAS, upload generation, and
-  // latest quota all permit adoption. The manifest write shares this guard.
+  // The epoch covers data deletions since the publisher took its snapshot.
+  // Unfenced writers can only publish before the first data deletion.
   const usageUpdate = env.DB.prepare(
     `UPDATE users
      SET bytes_used = MAX(0, bytes_used + ?), storage_commit_id = ?
@@ -616,7 +651,9 @@ async function processManifestCommit(
          OR EXISTS (
            SELECT 1 FROM manifest_state WHERE user_id = ? AND version = ?
          )
-       ) AND ${COMPLETED_GENERATIONS_EXIST}`,
+       ) AND ${COMPLETED_GENERATIONS_EXIST}
+       AND manifest_deletion_epoch = ?
+       AND NOT COALESCE((${monthlyLimitReachedSql}), 0)`,
   ).bind(
     delta,
     commitId,
@@ -630,6 +667,7 @@ async function processManifestCommit(
     manifest.baseVersion,
     completedGenerations,
     userId,
+    manifest.deletionEpoch ?? 0,
   );
   const adopt = env.DB.prepare(
     `INSERT INTO manifest_state (user_id, version, object_key, object_size)
@@ -641,17 +679,23 @@ async function processManifestCommit(
   const removeReservation = env.DB.prepare(
     `DELETE FROM upload_reservations WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))
      AND ${COMPLETED_GENERATIONS_EXIST}
+     AND NOT EXISTS (
+       SELECT 1 FROM users WHERE id = ? AND ${monthlyLimitReachedSql}
+       AND COALESCE((SELECT version FROM manifest_state WHERE user_id = users.id), 0) = ?
+     )
      RETURNING object_key`,
-  ).bind(userId, reservationKeys, completedGenerations, userId);
+  ).bind(userId, reservationKeys, completedGenerations, userId, userId, manifest.baseVersion);
 
-  const [, adoption, removed, manifestAfter, userAfter] = await env.DB.batch([
+  const [, adoption, removed, manifestAfter, userAfter, receipt] = await env.DB.batch([
     usageUpdate,
     adopt,
     removeReservation,
     env.DB.prepare(MANIFEST_STATE_SELECT).bind(userId),
-    env.DB.prepare(STORAGE_USER_SELECT).bind(userId),
+    env.DB.prepare(`SELECT id, plan, subscription_status, bytes_used, deletion_started_at,
+      manifest_deletion_epoch, ${syncCountSql} AS sync_count FROM users WHERE id = ?`).bind(userId),
+    manifestReceipt(env, userId, manifest),
   ]);
-  const adopted = adoption?.results[0] as Pick<ManifestStateRow, 'version' | 'object_key'> | undefined;
+  const adopted = adoption?.results[0] as ManifestAdoption | undefined;
   const applied = appliedManifest(adopted, manifest);
   if (applied) {
     if (state?.object_key) await deleteUnprotectedObjects(env, userId, [state.object_key]);
@@ -659,14 +703,21 @@ async function processManifestCommit(
   }
 
   const current = manifestAfter?.results[0] as ManifestStateRow | undefined;
-  const replay = appliedManifest(current, manifest);
+  const replay = appliedManifest(receipt?.results[0] as ManifestAdoption | undefined, manifest);
   if (replay) return replay;
   const removedStaging = removed?.results.length === 1;
   if (current?.object_key !== manifest.stagingKey && removedStaging) {
     await deleteUnprotectedObjects(env, userId, [manifest.stagingKey]);
   }
   const version = current?.version ?? 0;
-  const currentUser = userAfter?.results[0] as UserStorageRow | undefined;
+  const currentUser = userAfter?.results[0] as (UserStorageRow & { manifest_deletion_epoch: number; sync_count: number }) | undefined;
+  if (currentUser && currentUser.manifest_deletion_epoch !== (manifest.deletionEpoch ?? 0)) {
+    throw new StorageError(409, 'invalid_request', 'objects were deleted since publication began');
+  }
+  if (matchesBase && version === manifest.baseVersion && currentUser?.plan === 'free' && freeSyncLimit !== null
+    && currentUser.sync_count >= freeSyncLimit) {
+    throw new StorageError(403, 'sync_limit_exceeded', 'monthly sync limit exceeded');
+  }
   if (matchesBase && version === manifest.baseVersion && removedStaging
     && currentUser?.deletion_started_at === null && isSubscriptionUsable(currentUser.subscription_status)
     && actualSize > MANIFEST_QUOTA_ALLOWANCE_BYTES
@@ -680,32 +731,22 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   const { userId } = await requireUser(req, env);
   const user = await getStorageUser(env, userId);
   requireStorageAccount(user);
-  const { uploaded, deleted, manifest } = parseCommitRequest(await readJson(req));
+  const { uploaded, deleted, deleteBaseVersion, manifest } = parseCommitRequest(await readJson(req));
 
   const nowIso = new Date().toISOString();
   let manifestResult: ManifestResult | undefined;
   let stagedManifest: { size: number; state: ManifestStateRow | null; generation: string } | undefined;
   if (manifest) {
-    const [reservation, state] = await Promise.all([
+    const [reservation, state, receipt] = await Promise.all([
       env.DB.prepare(
         `SELECT reserved_size, object_key, id, created_at, put_at FROM upload_reservations
          WHERE user_id = ? AND object_key = ?
            AND (put_at IS NOT NULL OR (id IS NULL AND expires_at > ?))`,
       ).bind(userId, manifest.stagingKey, nowIso).first<Omit<UploadReservationRow, 'put_started_at'>>(),
       getManifestState(env, userId),
+      manifestReceipt(env, userId, manifest).first<ManifestAdoption>(),
     ]);
-    manifestResult = appliedManifest(state, manifest);
-    if (!manifestResult && (state?.version ?? 0) === manifest.baseVersion) {
-      try {
-        await assertSyncLimitAvailable(env, userId, user.plan);
-      } catch (error) {
-        if (!(error instanceof StorageError) || error.code !== 'sync_limit_exceeded') throw error;
-        // Another request can adopt this base between the state and limit reads.
-        const current = await getManifestState(env, userId);
-        if ((current?.version ?? 0) === manifest.baseVersion) throw error;
-        manifestResult = appliedManifest(current, manifest);
-      }
-    }
+    manifestResult = appliedManifest(receipt ?? state, manifest);
     if (!manifestResult) {
       if (state?.object_key === manifest.stagingKey) {
         throw new StorageError(400, 'invalid_request', 'manifest staging key is already active');
@@ -720,7 +761,7 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
         reservation.reserved_size < 0 ||
         stagedObject.size > reservation.reserved_size
       ) {
-        manifestResult = appliedManifest(await getManifestState(env, userId), manifest);
+        manifestResult = appliedManifest(await manifestReceipt(env, userId, manifest).first<ManifestAdoption>(), manifest);
         if (!manifestResult) throw new StorageError(400, 'invalid_request', 'manifest staging object is invalid');
       } else {
         if (state?.object_key && !OBJECT_KEY_PATTERN.test(state.object_key)) throw new Error('invalid manifest object key');
@@ -828,6 +869,18 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   const matchesDeletion = (object: string) => `${object}.object_key = json_extract(deleted.value, '$.object_key')
     AND ${object}.size = json_extract(deleted.value, '$.size')
     AND ${object}.updated_at = json_extract(deleted.value, '$.updated_at')`;
+  // The client found these keys unreferenced at this version. If the manifest
+  // advanced, or a candidate changed or is still being uploaded, defer deletion.
+  const conditionalDelete = deleteBaseVersion === undefined ? '' : `
+       AND COALESCE((SELECT version FROM manifest_state WHERE user_id = users.id), 0) = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM json_each(?) AS candidate
+         LEFT JOIN object_usage AS prior ON prior.user_id = users.id AND prior.object_key = candidate.value
+         WHERE NOT (${canDelete('users.id', 'candidate.value')})
+           OR (prior.object_key IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM json_each(?) AS deleted WHERE ${matchesDeletion('prior')}
+           ))
+       )`;
   const usageUpdate = env.DB.prepare(
     `UPDATE users
      SET bytes_used = MAX(0, bytes_used
@@ -843,6 +896,7 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
          JOIN object_usage AS prior ON prior.user_id = users.id AND ${matchesDeletion('prior')}
          WHERE ${canDelete('users.id', 'prior.object_key')}
        ), 0)), storage_commit_id = ?
+       ${deleteBaseVersion === undefined ? '' : ', manifest_deletion_epoch = manifest_deletion_epoch + ?'}
      WHERE id = ? AND deletion_started_at IS NULL
        AND (subscription_status IN ('active', 'trialing') OR ? = 1)
        AND (? = 0 OR (plan IS ? AND bytes_used = ?))
@@ -852,11 +906,13 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
              AND ${matchesDeletion('prior')} AND ${canDelete('users.id', 'prior.object_key')}
          )
        ))
-       AND ${COMPLETED_GENERATIONS_EXIST}
+       AND ${COMPLETED_GENERATIONS_EXIST}${conditionalDelete}
      RETURNING bytes_used, plan`,
-  ).bind(JSON.stringify(accepted), deletionGenerations, now, commitId, userId, Number(allowInactiveRecommits),
+  ).bind(JSON.stringify(accepted), deletionGenerations, now, commitId,
+    ...(deleteBaseVersion === undefined ? [] : [Number(deletions.length > 0)]), userId, Number(allowInactiveRecommits),
     Number(hasNewObjects), user.plan, user.bytes_used, Number(dependsOnDeletions), deletionGenerations, now,
-    completedGenerations, userId);
+    completedGenerations, userId,
+    ...(deleteBaseVersion === undefined ? [] : [deleteBaseVersion, JSON.stringify(deleted), now, deletionGenerations]));
   // Every mutation shares the first statement's guard within this D1 batch.
   // A concurrent plan/usage change must not turn a stale quota check into a write.
   const commitApplied = 'EXISTS (SELECT 1 FROM users WHERE id = ? AND storage_commit_id = ?)';

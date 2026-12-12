@@ -1,4 +1,4 @@
-import { MANIFEST_QUOTA_ALLOWANCE_BYTES } from 'r2-vault-contracts';
+import { MANIFEST_QUOTA_ALLOWANCE_BYTES, PLAN_MONTHLY_SYNC_LIMIT } from 'r2-vault-contracts';
 import {
   bearer,
   executionContext,
@@ -58,6 +58,10 @@ export function makeStorageEnv() {
   const bucket: typeof storageMethods & typeof setup.bucket = Object.assign(setup.bucket, storageMethods);
   const reservations = new Map<string, FakeUploadReservation>();
   const manifestStates = new Map<string, FakeManifestState>();
+  const manifestAdoptions = new Map<string, { version: number; object_key: string }>();
+  const deletionEpochs = new Map<string, number>();
+  const depletion = (userId: string) => setup.db.users.get(userId)?.plan === 'free'
+    && setup.db.syncsUsed(userId) >= PLAN_MONTHLY_SYNC_LIMIT.free!;
   const isManifestStagingKey = (key: string) => /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/.test(key);
   const usesManifestAllowance = (key: string, size: number) =>
     size <= MANIFEST_QUOTA_ALLOWANCE_BYTES && isManifestStagingKey(key);
@@ -94,7 +98,10 @@ export function makeStorageEnv() {
     });
 
     if (normalized.includes("json_extract(generation.value, '$.put_at')")) {
-      const [generationsJson, userId] = values.slice(-2);
+      const generationIndex = normalized.startsWith('update users set bytes_used = max(0, bytes_used + ?),') ? 10
+        : normalized.startsWith('delete from upload_reservations') ? 2
+        : normalized.includes('manifest_deletion_epoch') ? 13 : values.length - 2;
+      const [generationsJson, userId] = values.slice(generationIndex, generationIndex + 2);
       const generations = JSON.parse(String(generationsJson)) as FakeUploadReservation[];
       if (!generations.every((generation) => {
         const row = reservations.get(`${userId}\0${generation.object_key}`);
@@ -302,6 +309,25 @@ export function makeStorageEnv() {
       return result(state ? [{ version: state.version, object_key: state.object_key, object_size: state.object_size ?? null }] : []);
     }
 
+    if (normalized.startsWith('select coalesce(manifest.version, 0)')) {
+      const userId = String(values[0]);
+      const state = manifestStates.get(userId);
+      return result(setup.db.users.has(userId) ? [{ version: state?.version ?? 0, object_key: state?.object_key ?? null,
+        manifest_deletion_epoch: deletionEpochs.get(userId) ?? 0 }] : []);
+    }
+
+    if (normalized.startsWith('select version, object_key from manifest_adoptions')) {
+      const adoption = manifestAdoptions.get(`${values[0]}\0${values[1]}`);
+      return result(adoption?.object_key === values[2] && adoption ? [adoption] : []);
+    }
+
+    if (normalized.startsWith('select id, plan, subscription_status, bytes_used, deletion_started_at, manifest_deletion_epoch')) {
+      const userId = String(values[0]);
+      const user = setup.db.users.get(userId);
+      return result(user ? [{ ...user, manifest_deletion_epoch: deletionEpochs.get(userId) ?? 0,
+        sync_count: setup.db.syncsUsed(userId) }] : []);
+    }
+
     if (normalized.startsWith('select object_key from manifest_state where user_id = ?')) {
       const state = manifestStates.get(String(values[0]));
       return result(state ? [{ object_key: state.object_key }] : []);
@@ -321,15 +347,18 @@ export function makeStorageEnv() {
         object_size: Number(objectSizeValue),
       });
       const recordsSync = prior?.version !== version;
-      if (recordsSync) setup.db.recordSync(userId);
-      // D1 reports total_changes(), which also counts the sync_usage trigger.
+      if (recordsSync) {
+        setup.db.recordSync(userId);
+        manifestAdoptions.set(`${userId}\0${version}`, { version, object_key });
+      }
+      // D1 reports total_changes(), which includes both trigger writes.
       const rows = normalized.endsWith('returning version, object_key') ? [{ version, object_key }] : [];
-      return result(rows, recordsSync ? 2 : 1);
+      return result(rows, recordsSync ? 3 : 1);
     }
 
     if (normalized.startsWith('update users set bytes_used = max(0, bytes_used + ?), storage_commit_id = ?')) {
       const [delta, commitId, userIdValue, matchesSnapshot, actualSize, quotaDelta, baseVersion,
-        noRowUserId, versionUserId, expectedVersion] = values;
+        noRowUserId, versionUserId, expectedVersion, , , deletionEpoch] = values;
       const userId = String(userIdValue);
       const user = setup.db.users.get(userId);
       if (!user || user.deletion_started_at !== null || (user.subscription_status !== 'active' && user.subscription_status !== 'trialing')) return result();
@@ -339,7 +368,8 @@ export function makeStorageEnv() {
       const quota = user.plan ? TEST_PLAN_QUOTA_BYTES[user.plan] : 0;
       const withinQuota = Number(actualSize) <= MANIFEST_QUOTA_ALLOWANCE_BYTES
         || Math.max(0, user.bytes_used + Number(quotaDelta)) <= quota;
-      if (matchesSnapshot !== 1 || !matchesBase || !withinQuota) return result();
+      if (matchesSnapshot !== 1 || !matchesBase || !withinQuota || depletion(userId)
+        || deletionEpoch !== (deletionEpochs.get(userId) ?? 0)) return result();
       user.bytes_used = Math.max(0, user.bytes_used + Number(delta));
       user.storage_commit_id = String(commitId);
       return result([], 1);
@@ -397,6 +427,8 @@ export function makeStorageEnv() {
     if (normalized.startsWith('delete from upload_reservations') && (normalized.includes('object_key in') || normalized.includes('json_extract(item.value'))) {
       const [userIdValue, keysJson] = values;
       const userId = String(userIdValue);
+      if (normalized.includes('select sync_count from sync_usage') && depletion(userId)
+        && (manifestStates.get(userId)?.version ?? 0) === values[5]) return result();
       const guardUser = setup.db.users.get(String(values[2]));
       if (normalized.includes('storage_commit_id = ?') && (!guardUser || guardUser.storage_commit_id !== values[3])) {
         return result();
@@ -473,7 +505,11 @@ export function makeStorageEnv() {
     }
 
     if (normalized.startsWith('update users set bytes_used') && normalized.includes('join object_usage as prior')) {
-      const [, deleted, now, , userId, , , , , dependsOnDeletions, requiredDeletions, guardTime] = values;
+      const bindings = [...values];
+      const conditional = normalized.includes('manifest_deletion_epoch');
+      const bump = conditional ? Number(bindings.splice(4, 1)[0]) : 0;
+      const [, deleted, now, , userId, , , , , dependsOnDeletions, requiredDeletions, guardTime, , ,
+        deleteBaseVersion, keys, deleteTime, expected] = bindings;
       type DeletionGeneration = { object_key: string; size: number; updated_at: string };
       const parseGenerations = (json: unknown) => JSON.parse(String(json)) as DeletionGeneration[];
       const eligible = (generations: DeletionGeneration[], at: unknown) => generations.filter((generation) => {
@@ -483,9 +519,17 @@ export function makeStorageEnv() {
       });
       const required = parseGenerations(requiredDeletions);
       if (Number(dependsOnDeletions) === 1 && eligible(required, guardTime).length !== required.length) return result();
-      const bindings = [...values];
+      if (conditional) {
+        const id = String(userId);
+        if ((manifestStates.get(id)?.version ?? 0) !== deleteBaseVersion) return result();
+        const expectedRows = new Set(eligible(parseGenerations(expected), deleteTime).map(({ object_key }) => object_key));
+        if ((JSON.parse(String(keys)) as string[]).some((key) => !canDelete(id, key, deleteTime)
+          || (isFinalized(id, key) && !expectedRows.has(key)))) return result();
+      }
       bindings[1] = JSON.stringify(eligible(parseGenerations(deleted), now));
-      return originalExecute(sql, bindings);
+      const updated = originalExecute(sql, bindings);
+      if (bump && updated.results?.length) deletionEpochs.set(String(userId), (deletionEpochs.get(String(userId)) ?? 0) + bump);
+      return updated;
     }
     if (normalized.startsWith('delete from object_usage') && normalized.includes('returning object_key')) {
       const [userId, deleted, guardUser, commitId, now] = values;

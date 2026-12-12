@@ -19,7 +19,8 @@ CREATE TABLE users_new (
   stripe_subscription_id TEXT,
   deletion_started_at TEXT,
   tokens_valid_after INTEGER,
-  storage_commit_id TEXT
+  storage_commit_id TEXT,
+  manifest_deletion_epoch INTEGER NOT NULL DEFAULT 0
 );
 
 INSERT INTO users_new (
@@ -134,9 +135,21 @@ CREATE TABLE sync_usage (
 
 CREATE INDEX sync_usage_month_key_idx ON sync_usage (month_key);
 
+CREATE TABLE manifest_adoptions (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL CHECK (version > 0),
+  object_key TEXT NOT NULL,
+  PRIMARY KEY (user_id, version)
+);
+
+INSERT INTO manifest_adoptions (user_id, version, object_key)
+SELECT user_id, version, object_key FROM manifest_state WHERE version > 0 AND object_key IS NOT NULL;
+
 CREATE TRIGGER manifest_state_sync_usage_insert
 AFTER INSERT ON manifest_state
 BEGIN
+  INSERT INTO manifest_adoptions (user_id, version, object_key)
+  SELECT NEW.user_id, NEW.version, NEW.object_key WHERE NEW.version > 0 AND NEW.object_key IS NOT NULL;
   INSERT INTO sync_usage (user_id, month_key, sync_count)
   VALUES (NEW.user_id, strftime('%Y-%m', 'now'), 1)
   ON CONFLICT (user_id, month_key) DO UPDATE SET sync_count = sync_count + 1;
@@ -146,6 +159,8 @@ CREATE TRIGGER manifest_state_sync_usage_update
 AFTER UPDATE OF version ON manifest_state
 WHEN NEW.version <> OLD.version
 BEGIN
+  INSERT INTO manifest_adoptions (user_id, version, object_key)
+  SELECT NEW.user_id, NEW.version, NEW.object_key WHERE NEW.version > 0 AND NEW.object_key IS NOT NULL;
   INSERT INTO sync_usage (user_id, month_key, sync_count)
   VALUES (NEW.user_id, strftime('%Y-%m', 'now'), 1)
   ON CONFLICT (user_id, month_key) DO UPDATE SET sync_count = sync_count + 1;

@@ -47,7 +47,7 @@ import type {
   UploadUrlsResponse,
 } from 'r2-vault-contracts';
 import { batchLlmItems, isSafeLlmClassifyRequest, projectLlmClassifyItem } from '../classify/llm-metadata.js';
-import { createMemoryStateStore, type SyncState, type SyncStateStore, type UnpublishedUploadState } from './state-store.js';
+import { createMemoryStateStore, type PendingManifest, type SyncState, type SyncStateStore, type UnpublishedUploadState } from './state-store.js';
 import {
   iso8601TimestampMs,
   newVersionObjectKey,
@@ -68,10 +68,11 @@ const UPLOAD_COMMIT_DELAY_MS = 60_000;
 const MAX_RETRIES = 3;
 const MAX_MANIFEST_CONFLICT_ATTEMPTS = 5;
 
-export type DownloadUrlMap = Map<string, string> & { manifestVersion: number };
-export type ManifestCommitRequest = NonNullable<CommitRequest['manifest']>;
+export type DownloadUrlMap = Map<string, string> & { manifestVersion: number; manifestDeletionEpoch?: number };
+export type ManifestCommitRequest = NonNullable<CommitRequest['manifest']> & Pick<PendingManifest, 'deletionEpoch'>;
 interface DownloadApiResponse extends DownloadUrlsResponse {
   manifestVersion: number;
+  manifestDeletionEpoch?: number;
 }
 
 /** APIエラーを契約コードとHTTPステータス付きで表す。 */
@@ -91,7 +92,7 @@ export class VaultApiError extends Error {
 export interface VaultApiClient extends LlmClient {
   uploadUrls(objects: Array<{ objectKey: string; size: number }>): Promise<Map<string, string>>;
   downloadUrls(objectKeys: string[]): Promise<DownloadUrlMap>;
-  commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest): Promise<CommitResponse>;
+  commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest, deleteBaseVersion?: number): Promise<CommitResponse>;
   multipartCreate(objectKey: string, size: number): Promise<MultipartCreateResponse>;
   multipartPartUrls(objectKey: string, uploadId: string, partNumbers: number[]): Promise<Map<number, string>>;
   multipartComplete(objectKey: string, uploadId: string, parts: MultipartCompleteRequest['parts']): Promise<MultipartCompleteResponse>;
@@ -344,22 +345,27 @@ export function createApiClient(opts: {
     }
     const merged = new Map<string, string>();
     let manifestVersion = 0;
+    let manifestDeletionEpoch: number | undefined;
     for (let start = 0; start < objectKeys.length; start += API_URL_CHUNK_SIZE) {
       const request: DownloadUrlsRequest = { objectKeys: objectKeys.slice(start, start + API_URL_CHUNK_SIZE) };
       const raw = await requestJson('/v1/storage/download-urls', request);
       const response = assertApiResponse<DownloadApiResponse>(raw, 'download-urls');
-      if (!Number.isSafeInteger(response.manifestVersion) || response.manifestVersion < 0) {
+      if (!Number.isSafeInteger(response.manifestVersion) || response.manifestVersion < 0
+        || (response.manifestDeletionEpoch !== undefined
+          && (!Number.isSafeInteger(response.manifestDeletionEpoch) || response.manifestDeletionEpoch < 0))) {
         throw new VaultApiError('internal', 'Malformed download-urls response');
       }
       manifestVersion = response.manifestVersion;
+      manifestDeletionEpoch = response.manifestDeletionEpoch;
       for (const result of validateUrlResponse(response, 'download-urls')) merged.set(result.objectKey, result.url);
     }
     const result = merged as DownloadUrlMap;
     result.manifestVersion = manifestVersion;
+    result.manifestDeletionEpoch = manifestDeletionEpoch;
     return result;
   }
 
-  async function commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest): Promise<CommitResponse> {
+  async function commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest, deleteBaseVersion?: number): Promise<CommitResponse> {
     if (!Array.isArray(uploaded)
       || !Array.isArray(deleted)
       || uploaded.length > API_URL_CHUNK_SIZE
@@ -370,10 +376,13 @@ export function createApiClient(opts: {
         || typeof manifest.stagingKey !== 'string'
         || !isManifestStagingKey(manifest.stagingKey)
         || !Number.isSafeInteger(manifest.baseVersion)
-        || manifest.baseVersion < 0))) {
+        || manifest.baseVersion < 0
+        || (manifest.deletionEpoch !== undefined && (!Number.isSafeInteger(manifest.deletionEpoch) || manifest.deletionEpoch < 0))))
+      || (deleteBaseVersion !== undefined && (!Number.isSafeInteger(deleteBaseVersion) || deleteBaseVersion < 0
+        || uploaded.length > 0 || manifest !== undefined))) {
       throw new VaultApiError('invalid_request', 'Invalid commit request');
     }
-    const request: CommitRequest = manifest === undefined ? { uploaded, deleted } : { uploaded, deleted, manifest };
+    const request = { uploaded, deleted, manifest, deleteBaseVersion };
     const raw = await requestJson('/v1/storage/commit', request, false, true);
     const response = assertApiResponse<CommitResponse>(raw, 'commit');
     if (!isRecord(response.usage)
@@ -551,7 +560,7 @@ type FileSnapshot = { size: number; mtimeMs: number; ctimeMs: number; ino: numbe
 type HashedFile = { sha256: string; size: number; mtimeMs: number; cipherSize: number; snapshot: FileSnapshot };
 type InternalPlan = { items: SyncPlanItem[]; hashes: Map<string, HashedFile>; hashErrors: Map<string, string> };
 type SyncFailure = { path: string; error: string };
-type LoadedManifest = { manifest: Manifest; version: number };
+type LoadedManifest = { manifest: Manifest; version: number; deletionEpoch?: number };
 type ManifestUpdate = { manifest: Manifest; changed: boolean; deferred: boolean; backlogBlocked?: true };
 export type RunResult = {
   manifest: Manifest;
@@ -825,13 +834,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     else multipartProducerLocked = false;
   }
 
-  async function flushDeleted(keys: string[], manifest: Manifest, failures: SyncFailure[]): Promise<Set<string>> {
+  async function flushDeleted(keys: string[], snapshot: LoadedManifest, failures: SyncFailure[]): Promise<Set<string>> {
     const acknowledged = new Set<string>();
     if (keys.length === 0) return acknowledged;
-    const references = referencedKeys(manifest);
+    const references = referencedKeys(snapshot.manifest);
     for (const batch of chunk(keys.filter((key) => !references.has(key)), API_URL_CHUNK_SIZE)) {
       try {
-        await opts.api.commit([], batch);
+        await opts.api.commit([], batch, undefined, snapshot.deletionEpoch === undefined ? undefined : snapshot.version);
         for (const key of batch) acknowledged.add(key);
       } catch (error) {
         const message = `Delete commit failed: ${errorText(error)}`;
@@ -844,12 +853,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   async function readManifest(): Promise<LoadedManifest> {
     const download = await opts.api.downloadUrls([MANIFEST_OBJECT_KEY]);
     const manifestVersion = download.manifestVersion;
+    const deletionEpoch = download.manifestDeletionEpoch;
     if (!Number.isSafeInteger(manifestVersion) || manifestVersion < 0) {
       throw new Error('Invalid remote manifest version');
     }
     const url = download.get(MANIFEST_OBJECT_KEY);
     if (url === undefined) {
-      if (manifestVersion === 0) return { manifest: emptyManifest(now()), version: 0 };
+      if (manifestVersion === 0) return { manifest: emptyManifest(now()), version: 0, deletionEpoch };
       throw new Error('Remote manifest download URL is missing');
     }
     if (typeof url !== 'string' || url.trim().length === 0) throw new Error('Invalid remote manifest download URL');
@@ -858,7 +868,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const encrypted = new Uint8Array(await response.arrayBuffer());
     const decrypted = await opts.crypto.decryptJson<unknown>(opts.key, encrypted);
     const manifest = validateManifest(decrypted);
-    return { manifest, version: manifestVersion };
+    return { manifest, version: manifestVersion, deletionEpoch };
   }
 
   function referencedKeys(manifest: Manifest): Set<string> {
@@ -873,16 +883,18 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   async function cleanupUnpublished(
     unpublished: Map<string, UnpublishedUploadState>,
     keys: Iterable<string>,
-    { manifest, version }: LoadedManifest,
+    snapshot: LoadedManifest,
     failures: SyncFailure[],
   ): Promise<void> {
-    const references = referencedKeys(manifest);
+    const references = referencedKeys(snapshot.manifest);
     const unreferenced: string[] = [];
     const unconfirmed: string[] = [];
     for (const key of keys) {
       const state = unpublished.get(key);
-      if (state === undefined || (typeof state === 'number' && version <= state)) continue;
+      if (state === undefined) continue;
       if (references.has(key)) unpublished.delete(key);
+      // A server without the fence cannot safely reclaim an unreferenced upload.
+      else if (snapshot.deletionEpoch === undefined) continue;
       else if (state === 'data-commit-pending') unconfirmed.push(key);
       else unreferenced.push(key);
     }
@@ -898,12 +910,23 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         for (const key of batch) failures.push({ path: key, error: message });
       }
     }
-    const acknowledged = await flushDeleted(unreferenced, manifest, failures);
+    const acknowledged = await flushDeleted(unreferenced, snapshot, failures);
     for (const key of acknowledged) unpublished.delete(key);
   }
 
   function saveUnpublished(state: SyncState, unpublished: Map<string, UnpublishedUploadState>): Promise<void> {
     return stateStore.save({ ...state, unpublishedUploads: [...unpublished] });
+  }
+
+  async function resumePendingManifest(operation: PendingManifest): Promise<boolean> {
+    try {
+      return (await opts.api.commit([], [], operation)).manifest?.status === 'applied';
+    } catch (error) {
+      // A rejected or expired stage can be abandoned under the current version fence.
+      // Transport failures leave the operation in the journal for another replay.
+      if (!(error instanceof VaultApiError) || ![400, 402, 403, 409, 413].includes(error.status ?? 0)) throw error;
+      return false;
+    }
   }
 
   async function cleanupPendingUploads(): Promise<void> {
@@ -1014,19 +1037,23 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     loaded: LoadedManifest,
     applyChanges: (manifest: Manifest) => ManifestUpdate,
     update: ManifestUpdate,
-    beforeCommit: (baseVersion: number) => Promise<void>,
-  ): Promise<{ update: ManifestUpdate; applied: boolean }> {
+    beforeCommit: (operation: ManifestCommitRequest) => Promise<void>,
+  ): Promise<{ update: ManifestUpdate; appliedVersion?: number }> {
     let latest = loaded;
     for (let attempt = 1; attempt <= MAX_MANIFEST_CONFLICT_ATTEMPTS; attempt += 1) {
       if (attempt > 1) {
         latest = await readManifest();
+        // Rebase on newer manifests only while the original uploaded keys could
+        // still be intact. Refreshing the epoch here would bless a stale upload.
+        if (latest.deletionEpoch !== loaded.deletionEpoch) throw new Error('Objects were deleted since publication began');
         update = applyChanges(latest.manifest);
       }
-      if (!update.changed) return { update: { ...update, manifest: latest.manifest }, applied: false };
+      if (!update.changed) return { update: { ...update, manifest: latest.manifest } };
       const stagingKey = await stageManifest(update.manifest);
-      await beforeCommit(latest.version);
-      const result = await opts.api.commit([], [], { stagingKey, baseVersion: latest.version });
-      if (result.manifest?.status === 'applied') return { update, applied: true };
+      const operation = { stagingKey, baseVersion: latest.version, deletionEpoch: loaded.deletionEpoch };
+      await beforeCommit(operation);
+      const result = await opts.api.commit([], [], operation);
+      if (result.manifest?.status === 'applied') return { update, appliedVersion: result.manifest.version };
       if (result.manifest?.status !== 'conflict') throw new Error('Manifest commit result is missing or invalid');
     }
     throw new Error(`Manifest update conflicted ${MAX_MANIFEST_CONFLICT_ATTEMPTS} times`);
@@ -1326,20 +1353,45 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const state = await stateStore.load();
     const knownPaths = new Set(state.knownPaths);
     let unpublished = new Map(state.unpublishedUploads);
+    let pendingManifest = state.pendingManifest;
     const timestamp = now();
-    const loaded = await readManifest();
-    const baseManifest = loaded.manifest;
+    let loaded = await readManifest();
+    // The first backup can be replayed without superseding older files. For a
+    // later unpublished update, recover the space and re-evaluate retention and
+    // local file changes. Once the version advanced, replay only settles the CAS.
+    const resumed = pendingManifest !== undefined && (pendingManifest.baseVersion === 0 || loaded.version > pendingManifest.baseVersion)
+      && await resumePendingManifest(pendingManifest);
+    if (resumed) loaded = await readManifest();
+    const resumedKeys = new Set([...unpublished].filter(([, uploadState]) => resumed && uploadState === pendingManifest?.baseVersion)
+      .map(([key]) => key));
+    pendingManifest = undefined;
     const warnings: NonNullable<RunResult['warnings']> = [];
     if (state.recovered) {
       warnings.push(state.recoveryReason === 'invalid-json' ? 'state-recovered-invalid-json' : 'state-recovered-invalid-schema');
     }
     const unpublishedCount = unpublished.size;
     if (unpublishedCount > 0) await cleanupUnpublished(unpublished, unpublished.keys(), loaded, failures);
-    const acknowledged = await flushDeleted(baseManifest.pendingDeleted ?? [], baseManifest, failures);
+    const pendingDeleted = loaded.manifest.pendingDeleted ?? [];
+    const acknowledged = await flushDeleted(pendingDeleted, loaded, failures);
+    if (loaded.deletionEpoch !== undefined && (unpublishedCount > 0 || pendingDeleted.length > 0)) {
+      loaded = await readManifest();
+    }
+    const baseManifest = loaded.manifest;
+    if (resumed) {
+      const references = referencedKeys(baseManifest);
+      for (const entry of Object.values(baseManifest.entries)) {
+        if (resumedKeys.has(entry.objectKey)) knownPaths.add(entry.path);
+      }
+      await saveUnpublished({ version: 1, knownPaths: [...knownPaths], updatedAt: timestamp.toISOString() }, unpublished);
+      return { manifest: baseManifest, uploaded: [...resumedKeys].filter((key) => references.has(key)).length,
+        failed: failures, retainedVersionBytes: retainedVersionBytes(baseManifest), ...(warnings.length ? { warnings } : {}) };
+    }
     const backlogError = `Pending delete backlog still exceeds ${MAX_PENDING_DELETED} keys after recovery; retry sync to continue`;
     const pendingAfterFlush = (base: Manifest): string[] => (base.pendingDeleted ?? []).filter((key) => !acknowledged.has(key));
     if (pendingAfterFlush(baseManifest).length > MAX_PENDING_DELETED) {
-      if (unpublished.size !== unpublishedCount) await saveUnpublished(state, unpublished);
+      if (unpublished.size !== unpublishedCount || state.pendingManifest) {
+        await saveUnpublished({ ...state, pendingManifest }, unpublished);
+      }
       warnings.push('pending-delete-limit');
       failures.push({ path: MANIFEST_OBJECT_KEY, error: backlogError });
       return { manifest: baseManifest, uploaded: 0, failed: failures, retainedVersionBytes: retainedVersionBytes(baseManifest), warnings };
@@ -1460,7 +1512,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         manifest,
         deferred,
         // Fold acknowledged pending deletions into the next substantive update.
-        changed: changedPaths.size > 0 || retention !== (base.retentionDays ?? 0),
+        changed: changedPaths.size > 0 || (loaded.version > 0 && retention !== (base.retentionDays ?? 0)),
       };
     }
 
@@ -1480,7 +1532,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
             // Persist before committing data. An interrupted commit may already have been applied.
             const journal = new Map(unpublished);
             for (const key of batch) journal.set(key, 'data-commit-pending');
-            await saveUnpublished(state, journal);
+            await saveUnpublished({ ...state, pendingManifest }, journal);
             unpublished = journal;
             const result = await opts.api.commit(batch, []);
             for (const key of batch) unpublished.set(key, null);
@@ -1643,19 +1695,21 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
     let manifest = baseManifest;
     try {
-      const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest), async (baseVersion) => {
-        if (!replacements.size) return;
-        // A lost response can leave this CAS in flight while its base version remains current.
+      const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest), async (operation) => {
         const attempted = [...replacements.values()].map(({ objectKey }) => objectKey);
         const journal = new Map(unpublished);
-        for (const key of attempted) journal.set(key, baseVersion);
-        await saveUnpublished(state, journal);
+        for (const key of attempted) journal.set(key, operation.baseVersion);
+        await saveUnpublished({ ...state, pendingManifest: operation }, journal);
+        pendingManifest = operation;
         unpublished = journal;
       });
+      pendingManifest = undefined;
       manifest = outcome.update.manifest;
       if (outcome.update.deferred) warnings.push('pending-delete-limit');
       if (outcome.update.backlogBlocked) throw new Error(backlogError);
-      if (outcome.applied) await flushDeleted(manifest.pendingDeleted ?? [], manifest, failures);
+      if (outcome.appliedVersion !== undefined) {
+        await flushDeleted(manifest.pendingDeleted ?? [], { manifest, version: outcome.appliedVersion, deletionEpoch: loaded.deletionEpoch }, failures);
+      }
       for (const item of internal.items) {
         const entry = manifest.entries[item.path];
         const replacement = replacements.get(item.path);
@@ -1669,7 +1723,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     } catch (error) {
       failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
     }
-    const cleanupKeys = [...uploadedThisRun].filter((key) => unpublished.has(key));
+    const cleanupKeys = [...uploadedThisRun].filter((key) => unpublished.has(key)
+      && !(pendingManifest && typeof unpublished.get(key) === 'number'));
     if (cleanupKeys.length > 0) {
       try {
         const latest = await readManifest();
@@ -1679,14 +1734,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
     }
     try {
-      await saveUnpublished({ version: 1, knownPaths: [...knownPaths].sort(), updatedAt: timestamp.toISOString() }, unpublished);
+      await saveUnpublished({ version: 1, knownPaths: [...knownPaths], updatedAt: timestamp.toISOString(), pendingManifest }, unpublished);
     } catch {
       failures.push({ path: '<sync-state>', error: 'Sync state save failed' });
     }
     for (const item of internal.items) {
       if (item.action !== 'upload') progress(item.path);
     }
-    return { manifest, uploaded: replacements.size, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };
+    const uploaded = [...replacements].filter(([filePath, replacement]) => manifest.entries[filePath]?.objectKey === replacement.objectKey).length;
+    return { manifest, uploaded, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };
   }
 
   async function restore(

@@ -684,6 +684,7 @@ describe('storage endpoints', () => {
         expiresAt: expect.any(String),
       }],
       manifestVersion: 0,
+      manifestDeletionEpoch: 0,
     });
   });
 

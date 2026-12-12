@@ -82,8 +82,10 @@ function createFakeServer(token: string, userId: string, email: string, options:
   const llmRequests: unknown[] = [];
   const uploadedKeys = new Set<string>();
   const finalizedKeys = new Set<string>();
+  const adoptions = new Map<number, string>();
   const quotaBytes = options.account?.quotaBytes ?? 1024 * 1024;
   let manifestVersion = 0;
+  let deletionEpoch = 0;
   let commitCalls = 0;
   const base = 'https://storage.test/';
 
@@ -142,6 +144,7 @@ function createFakeServer(token: string, userId: string, email: string, options:
       const request = parsed as { objectKeys: string[] };
       return jsonResponse({
         manifestVersion,
+        manifestDeletionEpoch: deletionEpoch,
         urls: request.objectKeys.flatMap((key) => objects.has(key)
           ? [{ objectKey: key, url: `${base}${encodeURIComponent(key)}`, expiresAt: new Date(Date.now() + 60_000).toISOString() }]
           : []),
@@ -162,25 +165,35 @@ function createFakeServer(token: string, userId: string, email: string, options:
     }
     if (url.pathname === '/v1/storage/commit') {
       commitCalls += 1;
-      const request = parsed as CommitRequest;
+      const request = parsed as CommitRequest & { deleteBaseVersion?: number; manifest?: { deletionEpoch?: number } };
       let manifest: { status: 'applied' | 'conflict'; version: number } | undefined;
+      if (request.deleteBaseVersion !== undefined && request.deleteBaseVersion !== manifestVersion) {
+        return jsonResponse({ error: { code: 'invalid_request', message: 'storage state changed during commit' } }, 409);
+      }
       if (request.manifest) {
         const { stagingKey, baseVersion } = request.manifest;
-        if (baseVersion === manifestVersion && options.enforceMonthlyLimit && manifestVersion >= 1) {
+        if (adoptions.get(baseVersion + 1) === stagingKey) {
+          manifest = { status: 'applied', version: baseVersion + 1 };
+        } else if ((request.manifest.deletionEpoch ?? 0) !== deletionEpoch) {
+          return jsonResponse({ error: { code: 'invalid_request', message: 'objects were deleted since publication began' } }, 409);
+        } else if (baseVersion === manifestVersion && options.enforceMonthlyLimit && manifestVersion >= 1) {
           return jsonResponse({ error: { code: 'sync_limit_exceeded', message: 'sync limit' } }, 403);
+        } else {
+          const staged = objects.get(stagingKey);
+          if (!staged) return jsonResponse({ error: { code: 'invalid_request', message: 'missing stage' } }, 400);
+          objects.delete(stagingKey);
+          const applied = baseVersion === manifestVersion;
+          if (applied) {
+            objects.set('manifest.enc', staged);
+            manifestVersion += 1;
+            adoptions.set(manifestVersion, stagingKey);
+          }
+          manifest = { status: applied ? 'applied' : 'conflict', version: manifestVersion };
         }
-        const staged = objects.get(stagingKey);
-        if (!staged) return jsonResponse({ error: { code: 'invalid_request', message: 'missing stage' } }, 400);
-        objects.delete(stagingKey);
-        const applied = baseVersion === manifestVersion;
-        if (applied) {
-          objects.set('manifest.enc', staged);
-          manifestVersion += 1;
-        }
-        manifest = { status: applied ? 'applied' : 'conflict', version: manifestVersion };
       }
       const missingObjectKeys = request.uploaded.filter((key) => !objects.has(key));
       for (const key of request.uploaded) if (objects.has(key)) finalizedKeys.add(key);
+      if (request.deleteBaseVersion !== undefined && request.deleted.some((key) => finalizedKeys.has(key))) deletionEpoch += 1;
       for (const key of request.deleted) if (finalizedKeys.delete(key)) objects.delete(key);
       const bytesUsed = [...finalizedKeys].reduce((sum, key) => sum + objects.get(key)!.byteLength, 0);
       return jsonResponse({ usage: { bytesUsed, quotaBytes }, manifest, missingObjectKeys });
@@ -411,7 +424,7 @@ describe('createVaultService', () => {
     const loserOptions = deviceOptions('loser', async (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === '/v1/storage/commit') {
-        const request = JSON.parse(await bodyText(init)) as CommitRequest;
+        const request = JSON.parse(await bodyText(init)) as CommitRequest & { deleteBaseVersion?: number };
         if (request.uploaded.length && losingKey === undefined) {
           const response = await server.fetch(input, init);
           losingKey = request.uploaded[0]!;
@@ -422,6 +435,7 @@ describe('createVaultService', () => {
         }
         if (request.deleted.length) {
           expect(request.deleted).toEqual([losingKey]);
+          expect(request.deleteBaseVersion).toBe(1);
           deleteAttempts += 1;
           if (restart && deleteAttempts === 1) {
             return jsonResponse({ error: { code: 'invalid_request', message: 'storage state changed during commit' } }, 409);
