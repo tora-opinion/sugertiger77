@@ -269,6 +269,7 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
       env,
       upstreamRequestBody,
       uncachedItems.map((item) => item.index),
+      reservationCostMicroUsd,
     );
 
     const actualCostMicroUsd = upstream.actualCostMicroUsd;
@@ -488,7 +489,8 @@ export class D1LlmUsageStore implements LlmUsageStore {
   }): Promise<void> {
     if (
       !Number.isSafeInteger(input.reservedCostMicroUsd) || input.reservedCostMicroUsd < 0 ||
-      !Number.isSafeInteger(input.actualCostMicroUsd) || input.actualCostMicroUsd < 0
+      !Number.isSafeInteger(input.actualCostMicroUsd) || input.actualCostMicroUsd <= 0 ||
+      input.actualCostMicroUsd > input.reservedCostMicroUsd
     ) {
       throw new RangeError('invalid LLM cost settlement');
     }
@@ -499,8 +501,7 @@ export class D1LlmUsageStore implements LlmUsageStore {
              updated_at = MAX(updated_at, ?5)
          WHERE user_id = ?1
            AND month_key = ?2
-           AND monthly_cost_microusd >= ?3
-           AND monthly_cost_microusd - ?3 + ?4 <= ?6`,
+           AND monthly_cost_microusd >= ?3`,
       )
       .bind(
         input.userId,
@@ -508,7 +509,6 @@ export class D1LlmUsageStore implements LlmUsageStore {
         input.reservedCostMicroUsd,
         input.actualCostMicroUsd,
         input.now,
-        Number.MAX_SAFE_INTEGER,
       )
       .run();
     if (result.meta.changes !== 1) throw new Error('LLM usage settlement did not update exactly one row');
@@ -655,6 +655,7 @@ async function classifyWithOpenAI(
   env: Env,
   requestBody: string,
   requestedIndexes: number[],
+  reservationCostMicroUsd: number,
 ): Promise<UpstreamClassification> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
@@ -681,7 +682,10 @@ async function classifyWithOpenAI(
       return { results: [], actualCostMicroUsd: null };
     }
 
-    const actualCostMicroUsd = parseOpenAIUsageCost(upstreamBody);
+    const actualCostMicroUsd = parseOpenAIUsageCost(upstreamBody, reservationCostMicroUsd);
+    if (actualCostMicroUsd === null && isRecord(upstreamBody) && upstreamBody.usage !== undefined) {
+      console.warn('llm_upstream_invalid_usage');
+    }
     const parsed = parseOpenAIResults(
       upstreamBody,
       new Set(requestedIndexes),
@@ -811,7 +815,7 @@ function parseOpenAIResults(
   return results;
 }
 
-function parseOpenAIUsageCost(value: unknown): number | null {
+function parseOpenAIUsageCost(value: unknown, reservationCostMicroUsd: number): number | null {
   if (!isRecord(value) || !isRecord(value.usage)) return null;
   const { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens } = value.usage;
   if (
@@ -819,12 +823,14 @@ function parseOpenAIUsageCost(value: unknown): number | null {
     typeof outputTokens !== 'number' || !Number.isSafeInteger(outputTokens) ||
     outputTokens < 0 || outputTokens > MAX_OUTPUT_TOKENS ||
     typeof totalTokens !== 'number' || !Number.isSafeInteger(totalTokens) ||
-    totalTokens !== inputTokens + outputTokens
+    totalTokens <= 0 || totalTokens !== inputTokens + outputTokens
   ) {
     return null;
   }
   const cost = costTenthsMicroUsd(inputTokens, outputTokens);
-  return Number.isSafeInteger(cost) ? Math.ceil(cost / 10) : null;
+  if (!Number.isSafeInteger(cost)) return null;
+  const actualCostMicroUsd = Math.ceil(cost / 10);
+  return actualCostMicroUsd <= reservationCostMicroUsd ? actualCostMicroUsd : null;
 }
 
 function buildResponse(

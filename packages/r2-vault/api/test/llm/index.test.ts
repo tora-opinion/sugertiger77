@@ -107,12 +107,20 @@ class MemoryUsageStore implements LlmUsageStore {
 
   async settle(input: Parameters<LlmUsageStore['settle']>[0]): Promise<void> {
     this.settlementCalls += 1;
+    if (
+      !Number.isSafeInteger(input.reservedCostMicroUsd) || input.reservedCostMicroUsd < 0 ||
+      !Number.isSafeInteger(input.actualCostMicroUsd) || input.actualCostMicroUsd <= 0 ||
+      input.actualCostMicroUsd > input.reservedCostMicroUsd
+    ) {
+      throw new RangeError('invalid LLM cost settlement');
+    }
     const monthId = this.monthId(input.userId, input.monthKey);
     const month = this.months.get(monthId);
     if (!month || month.costMicroUsd < input.reservedCostMicroUsd) throw new Error('missing reservation');
-    const settledCost = month.costMicroUsd - input.reservedCostMicroUsd + input.actualCostMicroUsd;
-    if (!Number.isSafeInteger(settledCost)) throw new Error('invalid settled cost');
-    this.months.set(monthId, { ...month, costMicroUsd: settledCost });
+    this.months.set(monthId, {
+      ...month,
+      costMicroUsd: month.costMicroUsd - input.reservedCostMicroUsd + input.actualCostMicroUsd,
+    });
   }
 
   private monthId(userId: string, monthKey: string): string {
@@ -765,6 +773,30 @@ describe('D1 LLM reservation and settlement', () => {
         month_key: MONTH_KEY, monthly_cost_microusd: cost, minute_key: MINUTE_KEY, minute_count: 1,
       }]);
     } finally {
+      sqlite.close();
+    }
+  });
+
+  it.each([
+    { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+    { input_tokens: 50_000, output_tokens: 5_000, total_tokens: 55_000 },
+  ])('keeps the Pro reservation near the monthly cap for anomalous usage %j', async (usage) => {
+    const upstream = makeFetch(() => openaiResponse([CLASSIFICATION], 200, usage));
+    const { sqlite, seed, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const initialCost = 9_995_500;
+    try {
+      seed(initialCost);
+      const response = await classify();
+      expect(response.status).toBe(200);
+      expect(await responseJson(response)).toEqual({ results: [CLASSIFICATION] });
+      const reserved = estimateMaximumRequestCostMicroUsd(String(upstream.calls[0].init?.body));
+      expect(readUsage()).toEqual([{
+        month_key: MONTH_KEY, monthly_cost_microusd: initialCost + reserved, minute_key: MINUTE_KEY, minute_count: 2,
+      }]);
+      expect(warning.mock.calls).toEqual([['llm_upstream_invalid_usage']]);
+    } finally {
+      warning.mockRestore();
       sqlite.close();
     }
   });

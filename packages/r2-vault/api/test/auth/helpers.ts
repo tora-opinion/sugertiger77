@@ -235,7 +235,7 @@ export class FakeD1 {
         tokens_valid_after: user.tokens_valid_after,
       }] : []);
     }
-    if (normalized.startsWith('select id, plan, subscription_status, stripe_customer_id, current_period_end from users')) {
+    if (normalized.startsWith('select id, plan, subscription_status, stripe_customer_id, current_period_end, stripe_subscription_id from users')) {
       const user = normalized.includes('where stripe_customer_id')
         ? [...this.users.values()].find((item) => item.stripe_customer_id === values[0])
         : this.users.get(String(values[0]));
@@ -245,6 +245,7 @@ export class FakeD1 {
         subscription_status: user.subscription_status,
         stripe_customer_id: user.stripe_customer_id,
         current_period_end: user.current_period_end,
+        stripe_subscription_id: user.stripe_subscription_id,
       }] : []);
     }
     if (normalized.startsWith('select id, email, plan, subscription_status, bytes_used from users')) {

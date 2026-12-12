@@ -659,7 +659,8 @@ async function persistSubscriptionSignal(
   deps: BillingDependencies,
   env: Env,
 ): Promise<void> {
-  const current = await retrieveSubscriptionState(input.subscriptionId, deps, priceConfiguration(env).plansByPrice);
+  const { plansByPrice } = priceConfiguration(env);
+  const current = await retrieveSubscriptionState(input.subscriptionId, deps, plansByPrice);
   const customerId = current?.customerId ?? input.customerId;
   const matchedByCustomer = customerId
     ? await deps.store.findByStripeCustomerId(customerId)
@@ -668,12 +669,29 @@ async function persistSubscriptionSignal(
     (input.userIdFromMetadata ? await deps.store.get(input.userIdFromMetadata) : null);
   if (!user) return;
 
-  await deps.store.applyStripeSubscription(user.userId, input.subscriptionId, {
+  const status = (input.deleted ? 'canceled' : current?.status) ?? 'canceled';
+  const savedSubscriptionId = user.stripeSubscriptionId;
+  if (savedSubscriptionId !== null && savedSubscriptionId !== input.subscriptionId) {
+    if (status === 'canceled') return;
+
+    const saved = await retrieveSubscriptionState(savedSubscriptionId, deps, plansByPrice);
+    if (
+      (user.stripeCustomerId !== null && user.stripeCustomerId !== customerId) ||
+      (saved !== null && (saved.customerId !== customerId || saved.status !== 'canceled'))
+    ) {
+      throw new Error('previous Stripe subscription has not been confirmed ended for this customer');
+    }
+  }
+
+  const applied = await deps.store.applyStripeSubscription(user.userId, input.subscriptionId, {
     ...(current?.plan === undefined ? {} : { plan: current.plan }),
-    status: (input.deleted ? 'canceled' : current?.status) ?? 'canceled',
+    status,
     currentPeriodEnd: current?.currentPeriodEnd ?? null,
     stripeCustomerId: customerId,
-  });
+  }, savedSubscriptionId);
+  if (!applied && !await isAccountUnavailable(env, user.userId)) {
+    throw new Error('stored Stripe subscription changed during webhook processing');
+  }
 }
 
 async function applyWebhookEvent(
