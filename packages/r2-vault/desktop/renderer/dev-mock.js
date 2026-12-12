@@ -40,7 +40,15 @@
     beginKeySetup: async () => { pending = Array.from({ length: 24 }, (_, i) => words[i % words.length]).join(' '); return { recoveryPhrase: pending }; },
     confirmRecoveryPhrase: async (p) => { if (p.trim().split(/\s+/).join(' ') !== pending) throw err('invalid_input', 'フレーズが一致しません。もう一度確認してください。'); hasKey = true; localStorage.setItem('mockKey', '1'); },
     restoreKeyFromPhrase: async (p) => { if (p.trim().split(/\s+/).length !== 24) throw err('invalid_input', '24個の英単語を入力してください。'); hasKey = true; localStorage.setItem('mockKey', '1'); },
-    getAccount: async () => ({ userId: 'u1', email: session.email, plan: 'plus', subscriptionStatus: 'active', usage: { bytesUsed: usedBytes, quotaBytes: 500 * 1024 ** 3 } }),
+    // ?plan=free|plus|pro|ultra で表示プランを切り替え、&syncs=1 で Free の今月同期を使い切った状態にできる
+    getAccount: async () => {
+      const q = new URLSearchParams(location.search);
+      const plan = ['free', 'plus', 'pro', 'ultra'].includes(q.get('plan')) ? q.get('plan') : 'pro';
+      const G = 1024 ** 3;
+      const quota = { free: 5 * G, plus: 100 * G, pro: 500 * G, ultra: 2048 * G }[plan];
+      return { userId: 'u1', email: session.email, plan, subscriptionStatus: 'active', usage: { bytesUsed: Math.min(usedBytes, quota), quotaBytes: quota },
+        limits: { monthlySyncLimit: plan === 'free' ? 1 : null, syncsUsedThisMonth: Number(q.get('syncs') || 0), llmEnabled: plan === 'pro' || plan === 'ultra' } };
+    },
     getBillingUrl: async () => 'https://example.invalid/pay',
     deleteAccount: async () => { session = null; hasKey = false; localStorage.removeItem('mockKey'); },
     plan: async () => { await simulate('plan', 15); return {

@@ -49,6 +49,8 @@
     bad_credentials: 'メールアドレスかパスワードが違います。',
     subscription_inactive: 'プランが有効ではありません。アカウントからプランを選んでください。',
     quota_exceeded: '容量の上限に達しました。プランを上げるか、保存対象を減らしてください。',
+    sync_limit_exceeded: 'Free プランの同期は月1回までです。今月分は使い切りました。プランを上げるか、来月までお待ちください。',
+    plan_not_allowed: 'この機能は現在のプランでは使えません（AI分類は Pro 以上）。',
     network: 'サーバーに接続できません。通信状況を確認してください。',
     cancelled: '中断しました。',
     busy: '別の処理が実行中です。終わってからやり直してください。',
@@ -134,7 +136,24 @@
     document.getElementById('navQuota').textContent = a && a.usage.quotaBytes ? fmtSize(a.usage.quotaBytes) : '';
     document.getElementById('navVersion').textContent = state.appInfo ? `バージョン ${state.appInfo.version}` : '';
   }
-  const planName = (p) => ({ basic: 'Basic', plus: 'Plus', pro: 'Pro' }[p] ?? String(p));
+  // 価格・容量は packages/r2-vault/contracts の PLAN_PRICE_JPY / PLAN_QUOTA_BYTES と一致させること（レンダラーは契約を import できないため表示用に複製）
+  const PLANS = [
+    { id: 'free', name: 'Free', price: 0, cap: '5 GB', feats: ['同期は月1回まで', 'AI分類なし'] },
+    { id: 'plus', name: 'Plus', price: 500, cap: '100 GB', feats: ['同期は無制限', 'AI分類なし', '容量が足りなくなったら上位プランへ'] },
+    { id: 'pro', name: 'Pro', price: 2480, cap: '500 GB', feats: ['同期は無制限', 'AI分類つき（月 $10 分まで）'], pick: true },
+    { id: 'ultra', name: 'Ultra', price: 9800, cap: '2 TB', feats: ['同期は無制限', 'AI分類つき（月 $50 分まで）'] },
+  ];
+  const planName = (p) => (PLANS.find((x) => x.id === p) || {}).name ?? String(p);
+  const fmtYen = (n) => (n === 0 ? '無料' : `¥${n.toLocaleString('ja-JP')}`);
+  // Stripe の有料契約を持っているか（Free は Stripe を通さない）
+  const hasPaidPlan = () => !!state.account && !!state.account.plan && state.account.plan !== 'free'
+    && ['active', 'trialing', 'past_due'].includes(state.account.subscriptionStatus);
+  // Free の今月の同期を使い切ったか
+  const freeSyncUsedUp = () => {
+    const a = state.account;
+    const l = a && a.limits;
+    return !!l && l.monthlySyncLimit !== null && l.syncsUsedThisMonth >= l.monthlySyncLimit;
+  };
   const subscriptionOk = () => !!state.account && ['active', 'trialing'].includes(state.account.subscriptionStatus);
 
   function render() {
@@ -234,7 +253,10 @@
     const used = a ? a.usage.bytesUsed : 0;
     const quota = a ? a.usage.quotaBytes : 0;
     const pct = quota > 0 ? Math.min(100, (used / quota) * 100) : 0;
-    const banner = !a || subscriptionOk() ? '' : `<div class="banner"><div class="grow"><b>プランが有効ではありません。</b> バックアップを始めるには、プランを選んでください。</div><a class="btn primary" href="#/account">プランを選ぶ</a></div>`;
+    const banner = !a ? ''
+      : !subscriptionOk() ? `<div class="banner"><div class="grow"><b>プランが有効ではありません。</b> バックアップを始めるには、プランを選んでください。</div><a class="btn primary" href="#/account">プランを選ぶ</a></div>`
+      : freeSyncUsedUp() ? `<div class="banner"><div class="grow"><b>今月の同期は使い切りました。</b> Free プランは月1回までです。続けて保存するには、プランを上げてください（Plus は月 ¥500 から）。</div><a class="btn primary" href="#/account">プランを見る</a></div>`
+      : '';
     const lastLine = last
       ? `${fmtDate(last.finishedAt)} に完了（${fmtNum(last.uploaded)} 件を保存${last.failed.length ? `、失敗 ${fmtNum(last.failed.length)} 件` : ''}）`
       : 'まだバックアップしていません';
@@ -363,15 +385,40 @@
   }
 
   // ───────── アカウント ─────────
+  function planCard(p, cur) {
+    const isCur = cur === p.id;
+    const paid = hasPaidPlan();
+    // 契約中の有料プランの変更・解約はブラウザの管理画面（Stripe）で行う。Free／未契約／解約済みの人だけここから申し込める
+    let action;
+    if (isCur) action = '<span class="plan-tag">現在のプラン</span>';
+    else if (p.id === 'free') action = '';
+    else if (paid) action = '';
+    else action = `<button class="btn ${p.pick ? 'primary' : ''}" type="button" data-action="billing-checkout" data-plan="${p.id}">${esc(p.name)} にする</button>`;
+    return `<article class="plan-card${isCur ? ' current' : ''}${p.pick ? ' featured' : ''}" aria-label="${esc(p.name)} プラン">
+      ${p.pick && !isCur ? '<span class="plan-flag">おすすめ</span>' : ''}
+      <h3>${esc(p.name)}</h3>
+      <p class="plan-price"><span class="num">${esc(fmtYen(p.price))}</span>${p.price ? '<small> /月</small>' : ''}</p>
+      <p class="plan-cap">${esc(p.cap)}</p>
+      <ul>${p.feats.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
+      <div class="plan-action">${action}</div>
+    </article>`;
+  }
+
   function viewAccount() {
     const a = state.account;
     const st = a ? a.subscriptionStatus : 'none';
     const stLabel = { none: '未契約', trialing: 'お試し中', active: '有効', past_due: '支払いに問題があります', canceled: '解約済み' }[st] ?? st;
+    const l = a && a.limits;
+    const syncLine = l ? (l.monthlySyncLimit === null ? '無制限' : `今月 ${fmtNum(l.syncsUsedThisMonth)} / ${fmtNum(l.monthlySyncLimit)} 回`) : '—';
+    const quota = a ? a.usage.quotaBytes : 0;
+    const pct = a && quota > 0 ? Math.min(100, (a.usage.bytesUsed / quota) * 100) : 0;
+    const curId = a && a.plan && ['active', 'trialing', 'past_due'].includes(st) ? a.plan : null;
     return `<div class="page-head"><div><h1>アカウント</h1></div></div>
-      <section class="card card-pad"><dl class="kv"><dt>メール</dt><dd>${esc(state.session.email)}</dd><dt>プラン</dt><dd>${a && a.plan ? esc(planName(a.plan)) : '未契約'}</dd><dt>状態</dt><dd>${esc(stLabel)}</dd><dt>使用量</dt><dd>${a ? `${fmtSize(a.usage.bytesUsed)}${a.usage.quotaBytes ? ` / ${fmtSize(a.usage.quotaBytes)}` : ''}` : '—'}</dd></dl></section>
+      <section class="card card-pad"><dl class="kv"><dt>メール</dt><dd>${esc(state.session.email)}</dd><dt>プラン</dt><dd>${a && a.plan ? esc(planName(a.plan)) : '未契約'}</dd><dt>状態</dt><dd>${esc(stLabel)}</dd><dt>使用量</dt><dd>${a ? `${fmtSize(a.usage.bytesUsed)}${quota ? ` / ${fmtSize(quota)}（${pct.toFixed(1)}%）` : ''}` : '—'}</dd><dt>同期</dt><dd>${esc(syncLine)}</dd><dt>AI分類</dt><dd>${l ? (l.llmEnabled ? '使えます' : 'Pro 以上で使えます') : '—'}</dd></dl></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>プラン</h2></div>
-        <div class="row">${subscriptionOk() || st === 'past_due' ? '<button class="btn" type="button" data-action="billing-portal">支払い・プランの管理（ブラウザ）</button>' : ['basic', 'plus', 'pro'].map((p) => `<button class="btn ${p === 'plus' ? 'primary' : ''}" type="button" data-action="billing-checkout" data-plan="${p}">${planName(p)} を選ぶ</button>`).join('')}</div>
-        <p class="sub" style="margin-top:10px">支払いの画面はブラウザで開きます。</p></section>
+        <div class="plan-grid">${PLANS.map((p) => planCard(p, curId)).join('')}</div>
+        ${hasPaidPlan() ? '<div class="row" style="margin-top:14px"><button class="btn" type="button" data-action="billing-portal">支払い・プランの変更・解約（ブラウザ）</button></div>' : ''}
+        <p class="sub" style="margin-top:10px">金額は税込。容量はいっぱいになると、それ以上は保存できません（既存のデータは消えません）。支払いの画面はブラウザで開きます。</p></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>ログアウト</h2></div>
         <p class="sub" style="margin-bottom:10px">この端末の鍵は残ります。再ログインするとすぐ使えます。</p><button class="btn" type="button" data-action="signout">ログアウト</button></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>退会（全データを削除）</h2></div>
