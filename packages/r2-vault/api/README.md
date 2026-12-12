@@ -33,6 +33,8 @@ Subscription の状態だけを見た同期では付与しません。課金期�
 `STRIPE_SECRET_KEY` が未設定の間は、申込み・AI 変更・管理ポータルは 503 `billing_unavailable` を返します。
 
 - `STRIPE_PRICE_AI` には本体 3 種と `STRIPE_LEGACY_PRICE_MAP` のどの Price とも異なる月額 Price ID を指定します。
+- Stripe の Price（本体 3 種と AI）は、円・月額・**税込（`tax_behavior: inclusive`）**で作ってください。AI の予算は支払われた円（税込）から計算し、採算ガードも税込価格を前提にしています。
+- AI の予算は `invoice.paid` の Webhook でだけ付与します（再同期の仕組みはまだありません）。Stripe のダッシュボードで Webhook の配信失敗を監視し、失敗した `invoice.paid` は再送してください。
 - AI の販売用 Price を切り替えたら、旧 Price ID を `STRIPE_LEGACY_PRICE_AI`（カンマ区切り）に残してください。既存契約者の AI アイテムを識別して、解約時に請求が残らないようにするためです。
   空欄でも本体の決済・契約同期は動作します。空欄の間、Webhook は AI の契約状態を維持し、契約終了時に解除します。
 - 新規契約は `POST /v1/billing/checkout` で `aiAddon: true` を指定します。省略時は本体のみです。
