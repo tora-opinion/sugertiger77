@@ -293,7 +293,7 @@ describe('auth endpoints', () => {
 
       await createSubscriptionStore(env).applyStripeSubscription(userId, 'sub_ended', {
         status: 'canceled', currentPeriodEnd: null, stripeCustomerId: null,
-      });
+      }, 'sub_ended');
       const storage = (path: string, body: unknown) => handleStorage(authRequest(`/v1/storage/${path}`, {
         method: 'POST',
         headers: { ...bearer(token), 'content-type': 'application/json' },
@@ -599,6 +599,7 @@ describe('auth endpoints', () => {
       status: 'past_due',
       stripeCustomerId: 'cus_test',
       currentPeriodEnd: null,
+      stripeSubscriptionId: null,
     });
     expect(await store.findByStripeCustomerId('cus_test')).toMatchObject({ userId: user.id });
     expect(await store.findByStripeCustomerId('missing')).toBeNull();
@@ -617,6 +618,7 @@ describe('auth endpoints', () => {
       status: 'active',
       stripeCustomerId: 'cus_updated',
       currentPeriodEnd: '2027-01-01T00:00:00.000Z',
+      stripeSubscriptionId: null,
     });
     expect(setup.db.executed.at(-1)?.sql).toContain('current_period_end');
     expect(setup.db.executed.at(-1)?.values.at(-1)).toBe(user.id);

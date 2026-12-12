@@ -4,7 +4,11 @@ import { createSqliteD1 } from '../auth/sqlite.js';
 import type Stripe from 'stripe';
 import type { SubscriptionRecord } from 'r2-vault-contracts';
 import type { Env } from '../../src/env.js';
-import { createSubscriptionStore, type InternalSubscriptionStore } from '../../src/auth/index.js';
+import {
+  createSubscriptionStore,
+  type InternalSubscriptionRecord,
+  type InternalSubscriptionStore,
+} from '../../src/auth/index.js';
 import {
   cancelStripeSubscriptionsForAccount,
   createBillingHandler,
@@ -74,14 +78,14 @@ class MemorySubscriptionStore implements InternalSubscriptionStore {
     for (const record of records) this.records.set(record.userId, { ...record });
   }
 
-  async get(userId: string): Promise<SubscriptionRecord | null> {
+  async get(userId: string): Promise<InternalSubscriptionRecord | null> {
     const record = this.records.get(userId);
-    return record ? { ...record } : null;
+    return record ? { ...record, stripeSubscriptionId: this.stripeSubscriptionIds.get(userId) ?? null } : null;
   }
 
-  async findByStripeCustomerId(customerId: string): Promise<SubscriptionRecord | null> {
+  async findByStripeCustomerId(customerId: string): Promise<InternalSubscriptionRecord | null> {
     for (const record of this.records.values()) {
-      if (record.stripeCustomerId === customerId) return { ...record };
+      if (record.stripeCustomerId === customerId) return this.get(record.userId);
     }
     return null;
   }
@@ -104,11 +108,11 @@ class MemorySubscriptionStore implements InternalSubscriptionStore {
     userId: string,
     subscriptionId: string,
     state: Parameters<InternalSubscriptionStore['applyStripeSubscription']>[2],
-  ): Promise<void> {
+    expectedSubscriptionId: string | null,
+  ): Promise<boolean> {
     const record = this.records.get(userId);
-    if (!record) return;
-    const savedId = this.stripeSubscriptionIds.get(userId);
-    if (savedId && savedId !== subscriptionId && !['none', 'canceled'].includes(record.status)) return;
+    const savedId = this.stripeSubscriptionIds.get(userId) ?? null;
+    if (!record || savedId !== expectedSubscriptionId) return false;
     const ended = state.status === 'canceled';
     const customerId = (ended ? record.stripeCustomerId : null) ?? state.stripeCustomerId;
     await this.update(userId, {
@@ -118,6 +122,7 @@ class MemorySubscriptionStore implements InternalSubscriptionStore {
       ...(customerId === null ? {} : { stripeCustomerId: customerId }),
     });
     this.stripeSubscriptionIds.set(userId, ended ? null : subscriptionId);
+    return true;
   }
 
   async current(): Promise<SubscriptionRecord> {
@@ -670,6 +675,98 @@ describe('account subscription cancellation', () => {
 });
 
 describe('billing webhook', () => {
+  it.each(['canceled', 'incomplete_expired', 'missing'])(
+    'applies a new subscription before the old deletion webhook when Stripe reports the old subscription as %s',
+    async (oldStatus) => {
+      const { sqlite, env, handler, fixture } = billingSqlite();
+      const newEvent = webhookEvent('customer.subscription.created',
+        { id: 'sub_new', customer: TEST_CUSTOMER_ID }, 'evt_new', 200);
+      const oldEvent = webhookEvent('customer.subscription.deleted',
+        { id: 'sub_old', customer: TEST_CUSTOMER_ID }, 'evt_old', 100);
+      const deliver = (event: Stripe.Event) => {
+        fixture.setEvent(event);
+        return billingResponse(handler, request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }), env);
+      };
+      try {
+        sqlite.exec("UPDATE users SET plan = 'plus', stripe_subscription_id = 'sub_old'");
+        fixture.setSubscription('sub_new',
+          subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_pro', 1_800_000_000, 'sub_new'));
+        if (oldStatus === 'missing') {
+          fixture.setRetrieveError('sub_old', { statusCode: 404, code: 'resource_missing' });
+        } else {
+          fixture.setSubscription('sub_old',
+            subscriptionObject(TEST_CUSTOMER_ID, oldStatus, 'price_plus', 1_800_000_000, 'sub_old'));
+        }
+        const stored = sqlite.prepare('SELECT plan, subscription_status, stripe_subscription_id FROM users');
+        const applied = { plan: 'pro', subscription_status: 'active', stripe_subscription_id: 'sub_new' };
+
+        expect((await deliver(newEvent)).status).toBe(200);
+        expect(stored.get()).toEqual(applied);
+        expect((await deliver(oldEvent)).status).toBe(200);
+        expect(stored.get()).toEqual(applied);
+        expect((await deliver(newEvent)).status).toBe(200);
+        expect(stored.get()).toEqual(applied);
+        expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_new', 'sub_old', 'sub_old']);
+      } finally {
+        sqlite.close();
+      }
+    },
+  );
+
+  it.each(['active', 'unavailable', 'changed'])(
+    'retries the same new subscription event after the old contract check is %s',
+    async (oldCheck) => {
+      const { sqlite, env, handler, fixture } = billingSqlite();
+      const newEvent = webhookEvent('customer.subscription.created',
+        { id: 'sub_new', customer: TEST_CUSTOMER_ID }, 'evt_new', 200);
+      const deliver = (event: Stripe.Event) => {
+        fixture.setEvent(event);
+        return billingResponse(handler, request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }), env);
+      };
+      const savedId = oldCheck === 'changed' ? 'sub_concurrent' : 'sub_old';
+      try {
+        sqlite.exec("UPDATE users SET plan = 'plus', stripe_subscription_id = 'sub_old'");
+        fixture.setSubscription('sub_new',
+          subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_pro', 1_800_000_000, 'sub_new'));
+        if (oldCheck === 'unavailable') {
+          fixture.setRetrieveError('sub_old', new Error('Stripe unavailable'));
+        } else {
+          const oldStatus = oldCheck === 'active' ? 'active' : 'canceled';
+          fixture.setSubscription('sub_old',
+            subscriptionObject(TEST_CUSTOMER_ID, oldStatus, 'price_plus', 1_800_000_000, 'sub_old'));
+        }
+        if (oldCheck === 'changed') {
+          const retrieve = fixture.stripe.subscriptions.retrieve;
+          fixture.stripe.subscriptions.retrieve = async (id) => {
+            const subscription = await retrieve(id);
+            if (id === 'sub_old') {
+              sqlite.exec("UPDATE users SET stripe_subscription_id = 'sub_concurrent'");
+            }
+            return subscription;
+          };
+        }
+        const stored = sqlite.prepare('SELECT plan, stripe_subscription_id FROM users');
+        const eventState = sqlite.prepare("SELECT processing_state, processed_at FROM stripe_events WHERE id = 'evt_new'");
+
+        expect((await deliver(newEvent)).status).toBe(500);
+        expect(stored.get()).toEqual({ plan: 'plus', stripe_subscription_id: savedId });
+        expect(eventState.get()).toEqual({ processing_state: 'failed', processed_at: 0 });
+
+        fixture.setSubscription(savedId,
+          subscriptionObject(TEST_CUSTOMER_ID, 'canceled', 'price_plus', 1_800_000_000, savedId));
+        expect((await deliver(webhookEvent('customer.subscription.deleted',
+          { id: savedId, customer: TEST_CUSTOMER_ID }, 'evt_old', 100))).status).toBe(200);
+        expect(stored.get()).toEqual({ plan: 'free', stripe_subscription_id: null });
+
+        expect((await deliver(newEvent)).status).toBe(200);
+        expect(stored.get()).toEqual({ plan: 'pro', stripe_subscription_id: 'sub_new' });
+        expect(eventState.get()).toEqual({ processing_state: 'processed', processed_at: makeClock().now() });
+      } finally {
+        sqlite.close();
+      }
+    },
+  );
+
   it.each([
     ['price_old_basic', 'plus'],
     ['price_old_plus', 'pro'],

@@ -658,7 +658,13 @@ export async function authenticate(req: Request, env: Env): Promise<AuthedUser |
   return authenticateRequest(req, env);
 }
 
+export interface InternalSubscriptionRecord extends SubscriptionRecord {
+  stripeSubscriptionId: string | null;
+}
+
 export interface InternalSubscriptionStore extends SubscriptionStore {
+  get(userId: string): Promise<InternalSubscriptionRecord | null>;
+  findByStripeCustomerId(customerId: string): Promise<InternalSubscriptionRecord | null>;
   applyStripeSubscription(
     userId: string,
     subscriptionId: string,
@@ -668,13 +674,15 @@ export interface InternalSubscriptionStore extends SubscriptionStore {
       stripeCustomerId: string | null;
       currentPeriodEnd: string | null;
     },
-  ): Promise<void>;
+    expectedSubscriptionId: string | null,
+  ): Promise<boolean>;
 }
 
 export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
-  const find = async (where: 'id' | 'stripe_customer_id', value: string): Promise<SubscriptionRecord | null> => {
+  const find = async (where: 'id' | 'stripe_customer_id', value: string): Promise<InternalSubscriptionRecord | null> => {
     const row = await env.DB.prepare(
-      `SELECT id, plan, subscription_status, stripe_customer_id, current_period_end FROM users WHERE ${where} = ?`,
+      `SELECT id, plan, subscription_status, stripe_customer_id, current_period_end, stripe_subscription_id
+       FROM users WHERE ${where} = ?`,
     )
       .bind(value)
       .first<{
@@ -683,6 +691,7 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
         subscription_status: SubscriptionRecord['status'];
         stripe_customer_id: string | null;
         current_period_end: string | null;
+        stripe_subscription_id: string | null;
       }>();
     if (!row) return null;
     return {
@@ -691,6 +700,7 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
       status: row.subscription_status,
       stripeCustomerId: row.stripe_customer_id,
       currentPeriodEnd: row.current_period_end,
+      stripeSubscriptionId: row.stripe_subscription_id,
     };
   };
 
@@ -726,16 +736,14 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
       const row = await env.DB.prepare('SELECT email FROM users WHERE id = ?').bind(userId).first<{ email: string }>();
       return row?.email ?? null;
     },
-    async applyStripeSubscription(userId, subscriptionId, state) {
+    async applyStripeSubscription(userId, subscriptionId, state, expectedSubscriptionId) {
       const ended = state.status === 'canceled';
-      await env.DB.prepare(
+      const result = await env.DB.prepare(
         `UPDATE users
          SET plan = COALESCE(?1, plan), subscription_status = ?2, stripe_subscription_id = ?3,
              stripe_customer_id = COALESCE(CASE WHEN ?3 IS NULL THEN stripe_customer_id END, ?4, stripe_customer_id),
              current_period_end = ?5
-         WHERE id = ?6 AND deletion_started_at IS NULL
-           AND (stripe_subscription_id IS NULL OR stripe_subscription_id = ?7
-                OR subscription_status IN ('none', 'canceled'))`,
+         WHERE id = ?6 AND deletion_started_at IS NULL AND stripe_subscription_id IS ?7`,
       ).bind(
         ended ? 'free' : state.plan ?? null,
         ended ? 'active' : state.status,
@@ -743,8 +751,9 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
         state.stripeCustomerId,
         ended ? null : state.currentPeriodEnd,
         userId,
-        subscriptionId,
+        expectedSubscriptionId,
       ).run();
+      return result.meta.changes === 1;
     },
   };
 }
