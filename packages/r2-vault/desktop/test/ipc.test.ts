@@ -1,13 +1,45 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { contextBridge, ipcRenderer } from 'electron';
+import { build } from 'esbuild';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { VaultServiceError } from 'r2-vault-client';
-import type { VaultConfig, VaultService } from 'r2-vault-client';
+import type { AccountInfo, DesktopBridge, VaultConfig, VaultService } from 'r2-vault-client';
+import { llmMonthlyBudgetMicroUsd, PAID_PLAN_IDS, PLAN_MONTHLY_SYNC_LIMIT, PLAN_QUOTA_BYTES, type PlanId } from 'r2-vault-contracts';
 import { IPC_EVENT_CHANNEL, registerIpc } from '../src/main/ipc.js';
 
+vi.mock('electron', () => ({
+  contextBridge: { exposeInMainWorld: vi.fn() },
+  ipcRenderer: { invoke: vi.fn() },
+}));
+
 const tempDirs: string[] = [];
+let bridge: DesktopBridge;
+
+beforeAll(async () => {
+  await import('../src/preload/preload.js');
+  expect(contextBridge.exposeInMainWorld).toHaveBeenCalledExactlyOnceWith('r2vault', expect.any(Object));
+  bridge = vi.mocked(contextBridge.exposeInMainWorld).mock.calls[0]![1] as DesktopBridge;
+});
+
+function accountForPlan(plan: PlanId, syncsUsedThisMonth: number, aiAddon = false): AccountInfo {
+  return {
+    userId: 'user',
+    email: 'user@example.invalid',
+    plan,
+    subscriptionStatus: 'active',
+    usage: { bytesUsed: 0, quotaBytes: PLAN_QUOTA_BYTES[plan] },
+    limits: {
+      monthlySyncLimit: PLAN_MONTHLY_SYNC_LIMIT[plan],
+      syncsUsedThisMonth,
+      aiAddon,
+      llmEnabled: llmMonthlyBudgetMicroUsd(plan, aiAddon) > 0,
+    },
+  };
+}
 
 async function makeHarness(serviceOverrides: Partial<VaultService> = {}) {
   const base = await mkdtemp(join(tmpdir(), 'r2-vault-ipc-'));
@@ -39,8 +71,9 @@ async function makeHarness(serviceOverrides: Partial<VaultService> = {}) {
     beginKeySetup: vi.fn(async () => ({ recoveryPhrase: '' })),
     confirmRecoveryPhrase: vi.fn(async () => {}),
     restoreKeyFromPhrase: vi.fn(async () => {}),
-    getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
+    getAccount: vi.fn(async () => accountForPlan('free', 0)),
     getBillingUrl: vi.fn(async () => 'https://example.invalid/billing'),
+    setAiAddon: vi.fn(async (enabled: boolean) => ({ aiAddon: enabled })),
     deleteAccount: vi.fn(async () => {}),
     plan: vi.fn(async (options?: Parameters<VaultService['plan']>[0]) => {
       options?.onProgress?.({ phase: 'scan', done: 1, total: 1 });
@@ -84,11 +117,48 @@ async function makeHarness(serviceOverrides: Partial<VaultService> = {}) {
   return { base, mainFrame, webContents, service, handlers, ipcMain, shell, app, dialog, registered, event, invoke, result };
 }
 
+function connectPreload(harness: Awaited<ReturnType<typeof makeHarness>>): DesktopBridge {
+  vi.mocked(ipcRenderer.invoke).mockImplementation(async (channel, ...args: unknown[]) => {
+    const handler = harness.handlers.get(channel);
+    if (!handler) throw new Error('Missing handler.');
+    return structuredClone(await handler(harness.event, ...args));
+  });
+  return bridge;
+}
+
 afterEach(async () => {
+  vi.mocked(ipcRenderer.invoke).mockReset();
   await Promise.all(tempDirs.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
 describe('registerIpc', () => {
+  it('exposes the bundled preload bridge in a sandbox without Node globals', async () => {
+    const desktopDir = fileURLToPath(new URL('..', import.meta.url));
+    const { outputFiles } = await build({
+      absWorkingDir: desktopDir,
+      entryPoints: ['src/preload/preload.ts'],
+      tsconfig: 'tsconfig.json',
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      target: 'node22',
+      external: ['electron', 'electron-updater'],
+      write: false,
+    });
+    const exposeInMainWorld = vi.fn();
+    runInNewContext(outputFiles[0]!.text, {
+      require(moduleName: string) {
+        expect(moduleName).toBe('electron');
+        return { contextBridge: { exposeInMainWorld }, ipcRenderer: {} };
+      },
+    });
+    expect(exposeInMainWorld).toHaveBeenCalledExactlyOnceWith('r2vault', expect.objectContaining({
+      getAccount: expect.any(Function),
+      getBillingUrl: expect.any(Function),
+      setAiAddon: expect.any(Function),
+    }));
+  });
+
   it('allows the main frame with a hash route and query string without an isMainFrame property', async () => {
     const harness = await makeHarness();
     harness.mainFrame.url = `${harness.mainFrame.url}?view=settings#/settings`;
@@ -146,6 +216,152 @@ describe('registerIpc', () => {
     const response = await harness.invoke('getConfig');
     expect(response).toEqual({ ok: false, error: { name: 'VaultServiceError', code: 'network', message: 'Network unavailable.' } });
     expect(JSON.stringify(response)).not.toContain('stack');
+    harness.registered.dispose();
+  });
+
+  it.each(PAID_PLAN_IDS)('passes checkout for %s through preload to the service', async (plan) => {
+    const harness = await makeHarness();
+    const bridge = connectPreload(harness);
+    await expect(bridge.getBillingUrl('checkout', plan)).resolves.toBe('https://example.invalid/billing');
+    expect(harness.service.getBillingUrl).toHaveBeenCalledExactlyOnceWith('checkout', plan);
+    harness.registered.dispose();
+  });
+
+  it.each([true, false])('passes checkout with aiAddon=%s through preload to the service', async (aiAddon) => {
+    const harness = await makeHarness();
+    await expect(connectPreload(harness).getBillingUrl('checkout', 'plus', { aiAddon }))
+      .resolves.toBe('https://example.invalid/billing');
+    expect(harness.service.getBillingUrl).toHaveBeenCalledExactlyOnceWith('checkout', 'plus', { aiAddon });
+    harness.registered.dispose();
+  });
+
+  it('accepts checkout options without an AI selection', async () => {
+    const harness = await makeHarness();
+    await expect(connectPreload(harness).getBillingUrl('checkout', 'pro', {})).resolves.toBe('https://example.invalid/billing');
+    expect(harness.service.getBillingUrl).toHaveBeenCalledExactlyOnceWith('checkout', 'pro', {});
+    harness.registered.dispose();
+  });
+
+  it('rejects invalid checkout options and prevents adding AI through the portal', async () => {
+    const harness = await makeHarness();
+    const invalid = { ok: false, error: { code: 'invalid_input' } };
+    for (const options of [null, true, [], new Date(), new Map(), { aiAddon: 'false' }, { aiAddon: null }, { aiAddon: true, plan: 'pro' }]) {
+      await expect(harness.invoke('getBillingUrl', 'checkout', 'plus', options)).resolves.toMatchObject(invalid);
+    }
+    await expect(harness.invoke('getBillingUrl', 'checkout', 'free', { aiAddon: true })).resolves.toMatchObject(invalid);
+    await expect(harness.invoke('getBillingUrl', 'checkout', 'plus', {}, true)).resolves.toMatchObject(invalid);
+    await expect(harness.invoke('getBillingUrl', 'portal', undefined, { aiAddon: true })).resolves.toMatchObject(invalid);
+    expect(harness.service.getBillingUrl).not.toHaveBeenCalled();
+    harness.registered.dispose();
+  });
+
+  it.each(['free', 'basic', undefined, null, 'unknown'])('rejects checkout for %s at the IPC boundary', async (plan) => {
+    const harness = await makeHarness();
+    await expect(harness.invoke('getBillingUrl', 'checkout', plan)).resolves.toMatchObject({
+      ok: false, error: { code: 'invalid_input' },
+    });
+    expect(harness.service.getBillingUrl).not.toHaveBeenCalled();
+    harness.registered.dispose();
+  });
+
+  it('passes a portal request without a checkout plan', async () => {
+    const harness = await makeHarness();
+    await expect(connectPreload(harness).getBillingUrl('portal')).resolves.toBe('https://example.invalid/billing');
+    expect(harness.service.getBillingUrl).toHaveBeenCalledExactlyOnceWith('portal', undefined);
+    harness.registered.dispose();
+  });
+
+  it.each([true, false])('passes setAiAddon(%s) once and returns the subscription state through preload', async (enabled) => {
+    const harness = await makeHarness();
+    await expect(connectPreload(harness).setAiAddon(enabled)).resolves.toEqual({ aiAddon: enabled });
+    expect(harness.service.setAiAddon).toHaveBeenCalledExactlyOnceWith(enabled);
+    harness.registered.dispose();
+    expect(harness.handlers.has('r2-vault:invoke:setAiAddon')).toBe(false);
+  });
+
+  it('rejects malformed arguments and foreign senders before changing the AI subscription', async () => {
+    const harness = await makeHarness();
+    const invalid = { ok: false, error: { code: 'invalid_input' } };
+    for (const args of [[], [undefined], [null], [1], ['false'], [{ enabled: true }], [true, false]]) {
+      await expect(harness.invoke('setAiAddon', ...args)).resolves.toMatchObject(invalid);
+    }
+    const handler = harness.handlers.get('r2-vault:invoke:setAiAddon')!;
+    await expect(handler({ ...harness.event, sender: {} }, true)).resolves.toMatchObject(invalid);
+    harness.mainFrame.detached = true;
+    await expect(connectPreload(harness).setAiAddon(false)).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(harness.service.setAiAddon).not.toHaveBeenCalled();
+    harness.registered.dispose();
+  });
+
+  it.each(['plan_not_allowed', 'subscription_inactive', 'billing_unavailable', 'network'] as const)('passes AI subscription error %s through preload once', async (code) => {
+    const message = 'AI 分類オプションの変更に失敗しました。';
+    const setAiAddon = vi.fn(async () => { throw new VaultServiceError(code, message); });
+    const harness = await makeHarness({ setAiAddon });
+    await expect(connectPreload(harness).setAiAddon(true)).rejects.toEqual({ name: 'VaultServiceError', code, message });
+    expect(setAiAddon).toHaveBeenCalledExactlyOnceWith(true);
+    harness.registered.dispose();
+  });
+
+  it.each([
+    ['free', 0, 1, false],
+    ['free', 1, 1, false],
+    ['plus', 1, null, false],
+    ['plus', 1, null, true],
+    ['pro', 1, null, false],
+    ['pro', 1, null, true],
+    ['ultra', 1, null, false],
+    ['ultra', 1, null, true],
+  ] as const)('returns %s limits after %i syncs (limit %s, aiAddon=%s) through preload', async (plan, used, limit, aiAddon) => {
+    const harness = await makeHarness({ getAccount: async () => accountForPlan(plan, used, aiAddon) });
+    await expect(connectPreload(harness).getAccount()).resolves.toMatchObject({
+      plan,
+      limits: { monthlySyncLimit: limit, syncsUsedThisMonth: used, aiAddon, llmEnabled: aiAddon },
+    });
+    harness.registered.dispose();
+  });
+
+  it('keeps AI subscription and current availability distinct when payment is overdue', async () => {
+    const account = accountForPlan('plus', 0, true);
+    account.subscriptionStatus = 'past_due';
+    account.limits.llmEnabled = false;
+    const harness = await makeHarness({ getAccount: async () => account });
+    await expect(connectPreload(harness).getAccount()).resolves.toMatchObject({
+      limits: { aiAddon: true, llmEnabled: false },
+    });
+    harness.registered.dispose();
+  });
+
+  it('delivers the plan restriction message through preload', async () => {
+    const code = 'plan_not_allowed';
+    const message = 'この機能は現在のプランでは利用できません。';
+    const harness = await makeHarness({ plan: async () => { throw new VaultServiceError(code, message); } });
+    await expect(connectPreload(harness).plan()).rejects.toEqual({ name: 'VaultServiceError', code, message });
+    harness.registered.dispose();
+  });
+
+  it('reports a Free commit race and rejects a concurrent local backup as busy', async () => {
+    const code = 'sync_limit_exceeded';
+    const message = '今月の同期上限に達しました。';
+    let rejectCommit!: (error: VaultServiceError) => void;
+    const commit = new Promise<never>((_resolve, reject) => { rejectCommit = reject; });
+    let notifyStarted!: () => void;
+    const started = new Promise<void>((resolve) => { notifyStarted = resolve; });
+    const backup = vi.fn(async () => {
+      notifyStarted();
+      return commit;
+    });
+    const harness = await makeHarness({ backup });
+    const bridge = connectPreload(harness);
+    const result = expect(bridge.backup()).rejects.toEqual({ name: 'VaultServiceError', code, message });
+    await started;
+    await expect(bridge.backup()).rejects.toMatchObject({ code: 'busy' });
+    rejectCommit(new VaultServiceError(code, message));
+    await result;
+    expect(backup).toHaveBeenCalledTimes(1);
+    expect(harness.webContents.send).toHaveBeenCalledWith(IPC_EVENT_CHANNEL, {
+      type: 'backup-failed', trigger: 'manual', code, message,
+    });
+    expect(harness.registered.isBusy()).toBe(false);
     harness.registered.dispose();
   });
 

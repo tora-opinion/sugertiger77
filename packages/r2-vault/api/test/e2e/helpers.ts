@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import type { PaidPlanId } from 'r2-vault-contracts';
 import type { Env } from '../../src/env.js';
 import router from '../../src/index.js';
 import { createSubscriptionStore } from '../../src/auth/index.js';
@@ -11,13 +12,6 @@ import {
 } from '../storage/helpers.js';
 
 const API_BASE = 'https://api.example.test';
-
-type FakeLlmUsage = {
-  month_count: number;
-  monthly_input_chars: number;
-  minute_key: string;
-  minute_count: number;
-};
 
 type FakeLlmCache = {
   verdict: string;
@@ -89,7 +83,7 @@ export function makeRouterHarness(): RouterHarness {
   const completedMultipartPartCounts: number[] = [];
   const manifestVersionsRead: number[] = [];
   const multipartPartBytes = new Map<string, Map<number, Uint8Array>>();
-  const llmUsage = new Map<string, FakeLlmUsage>();
+  const llmUsage = setup.db.llmUsage;
   const llmCache = new Map<string, FakeLlmCache>();
 
   const originalExecute = setup.db.execute.bind(setup.db);
@@ -116,49 +110,64 @@ export function makeRouterHarness(): RouterHarness {
       setup.db.llmCache.add(String(cacheKey));
       return result([], 1);
     }
+    if (normalized.startsWith('select users.plan, users.subscription_status, users.deletion_started_at, users.ai_addon')) {
+      // 本物: users LEFT JOIN llm_usage（予約が拒否された理由の分類用）
+      const [userId, monthKey] = values;
+      const user = setup.db.users.get(String(userId));
+      if (!user) return result();
+      const row = llmUsage.get(`${String(userId)}\0${String(monthKey)}`);
+      return result([{
+        plan: user.plan,
+        subscription_status: user.subscription_status,
+        deletion_started_at: user.deletion_started_at,
+        ai_addon: user.ai_addon,
+        monthly_cost_microusd: row?.monthly_cost_microusd ?? 0,
+      }]);
+    }
     if (normalized.startsWith('insert into llm_usage')) {
-      const [userIdValue, monthKeyValue, charsValue, minuteKeyValue, ,
-        monthlyLimitValue, inputLimitValue, minuteLimitValue] = values;
-      const userId = String(userIdValue);
-      const monthKey = String(monthKeyValue);
-      const key = `${userId}\0${monthKey}`;
-      const prior = llmUsage.get(key);
-      const chars = Number(charsValue);
-      const minuteKey = String(minuteKeyValue);
-      const monthlyLimit = Number(monthlyLimitValue);
-      const inputLimit = Number(inputLimitValue);
-      const minuteLimit = Number(minuteLimitValue);
-      if (chars > inputLimit) return result();
-      if (prior && (prior.month_count >= monthlyLimit
-        || prior.monthly_input_chars + chars > inputLimit
-        || (prior.minute_key === minuteKey && prior.minute_count >= minuteLimit))) {
+      const [userId, monthKey, minuteKeyValue, now, cost, budget, minuteLimit, plan, aiAddon] = values;
+      const key = `${String(userId)}\0${String(monthKey)}`;
+      // 予約時点のプラン・AI オプション・購読・削除状態と、翌月以降の予約の有無を照合する。
+      const user = setup.db.users.get(String(userId));
+      if (!user || user.plan !== plan || user.ai_addon !== aiAddon
+        || !['active', 'trialing'].includes(user.subscription_status) || user.deletion_started_at !== null
+        || [...llmUsage.keys()].some((id) => id.startsWith(`${String(userId)}\0`) && id > key)) {
         return result();
       }
-      const next: FakeLlmUsage = prior
-        ? {
-          month_count: prior.month_count + 1,
-          monthly_input_chars: prior.monthly_input_chars + chars,
-          minute_key: minuteKey,
-          minute_count: prior.minute_key === minuteKey ? prior.minute_count + 1 : 1,
-        }
-        : { month_count: 1, monthly_input_chars: chars, minute_key: minuteKey, minute_count: 1 };
-      llmUsage.set(key, next);
-      setup.db.llmUsage.set(userId, {
-        month_count: next.month_count,
-        monthly_input_chars: next.monthly_input_chars,
-      });
-      return result([{ month_count: next.month_count, monthly_input_chars: next.monthly_input_chars, minute_count: next.minute_count }], 1);
-    }
-    if (normalized.startsWith('select month_count, monthly_input_chars, minute_key, minute_count from llm_usage')) {
-      const row = llmUsage.get(`${String(values[0])}\0${String(values[1])}`);
-      return result(row ? [{ ...row }] : []);
-    }
-    if (normalized.startsWith('delete from llm_usage where user_id')) {
-      const userId = String(values[0]);
-      for (const key of llmUsage.keys()) {
-        if (key.startsWith(`${userId}\0`)) llmUsage.delete(key);
+      const prior = llmUsage.get(key);
+      const minuteKey = String(minuteKeyValue);
+      const monthlyCost = (prior?.monthly_cost_microusd ?? 0) + Number(cost);
+      const sameMinute = prior?.minute_key === minuteKey;
+      // 本物の SQL と同じく: 予算0は不可、予算超過・同一分の上限・古い分への巻き戻りは予約しない
+      if (Number(budget) <= 0 || Number(cost) > Number(budget)) return result();
+      if (prior && (monthlyCost > Number(budget)
+        || (sameMinute && prior.minute_count >= Number(minuteLimit))
+        || prior.minute_key > minuteKey)) {
+        return result();
       }
-      return originalExecute(sql, values);
+      const minuteCount = sameMinute ? prior.minute_count + 1 : 1;
+      llmUsage.set(key, {
+        monthly_cost_microusd: monthlyCost,
+        minute_key: minuteKey,
+        minute_count: minuteCount,
+        updated_at: Math.max(prior?.updated_at ?? Number(now), Number(now)),
+      });
+      return result([{ monthly_cost_microusd: monthlyCost, minute_count: minuteCount }], 1);
+    }
+    if (normalized.startsWith('select monthly_cost_microusd, minute_key, minute_count from llm_usage')) {
+      const row = llmUsage.get(`${String(values[0])}\0${String(values[1])}`);
+      if (!row) return result();
+      const { monthly_cost_microusd, minute_key, minute_count } = row;
+      return result([{ monthly_cost_microusd, minute_key, minute_count }]);
+    }
+    if (normalized.startsWith('update llm_usage set monthly_cost_microusd')) {
+      const [userId, monthKey, reserved, actual, now] = values;
+      const key = `${String(userId)}\0${String(monthKey)}`;
+      const prior = llmUsage.get(key);
+      if (!prior || prior.monthly_cost_microusd < Number(reserved)) return result();
+      const monthlyCost = prior.monthly_cost_microusd - Number(reserved) + Number(actual);
+      llmUsage.set(key, { ...prior, monthly_cost_microusd: monthlyCost, updated_at: Math.max(prior.updated_at, Number(now)) });
+      return result([], 1);
     }
     if (normalized.startsWith('delete from llm_cache where cache_key like')) {
       const prefix = String(values[0]).replace(/%$/, '');
@@ -170,6 +179,12 @@ export function makeRouterHarness(): RouterHarness {
     return originalExecute(sql, values);
   }) as typeof setup.db.execute;
 
+  Object.assign(setup.bucket, {
+    async get(key: string) {
+      const bytes = objectBytes.get(key);
+      return bytes ? { size: bytes.byteLength, body: new Response(bytes.slice()).body } : null;
+    },
+  });
   setup.bucket.put = async (key, body) => {
     const bytes = await readPutBytes(body);
     setup.bucket.objects.set(key, { size: bytes.byteLength, uploaded: new Date() });
@@ -349,8 +364,12 @@ export async function registerAndLogin(
   return { userId, token };
 }
 
-export async function activateSubscription(harness: RouterHarness, userId: string): Promise<void> {
-  await createSubscriptionStore(harness.env).update(userId, { plan: 'basic', status: 'active' });
+export async function activateSubscription(
+  harness: RouterHarness,
+  userId: string,
+  plan: PaidPlanId = 'plus',
+): Promise<void> {
+  await createSubscriptionStore(harness.env).update(userId, { plan, status: 'active' });
 }
 
 export async function apiJson(

@@ -10,6 +10,7 @@ export type DesktopEvent =
 
 /**
  * レンダラーに見える API 全体。VaultService の各メソッドは IPC 越しに呼べる形に写像する:
+ * - getBillingUrl のオプションと setAiAddon は VaultService の型をそのまま使う。
  * - signal / onProgress は渡せないため、進捗は onEvent、中断は cancel() で行う。
  * - 戻り値・引数は structured clone 可能な値のみ。
  */

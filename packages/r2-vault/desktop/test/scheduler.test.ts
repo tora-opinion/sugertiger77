@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { VaultServiceError } from 'r2-vault-client';
-import type { ScheduleConfig, VaultService } from 'r2-vault-client';
+import type { AccountInfo, DesktopEvent, ScheduleConfig, VaultService } from 'r2-vault-client';
+import { PLAN_MONTHLY_SYNC_LIMIT, PLAN_QUOTA_BYTES } from 'r2-vault-contracts';
 import { createScheduler, latestRunAt, MAX_NETWORK_RETRIES, missedRunAt, networkRetryAt, nextRunAt } from '../src/main/scheduler.js';
 
 const originalTimezone = process.env.TZ;
@@ -14,6 +15,21 @@ afterAll(() => {
   else process.env.TZ = originalTimezone;
 });
 afterEach(() => { vi.useRealTimers(); });
+
+const paidPlan = 'plus';
+const paidAccount: AccountInfo = {
+  userId: 'user',
+  email: 'user@example.invalid',
+  plan: paidPlan,
+  subscriptionStatus: 'active',
+  usage: { bytesUsed: 0, quotaBytes: PLAN_QUOTA_BYTES[paidPlan] },
+  limits: {
+    monthlySyncLimit: PLAN_MONTHLY_SYNC_LIMIT[paidPlan],
+    syncsUsedThisMonth: 0,
+    aiAddon: false,
+    llmEnabled: false,
+  },
+};
 
 function scheduledService(schedule: ScheduleConfig, lastBackupAt: string): VaultService {
   const result = {
@@ -32,7 +48,7 @@ function scheduledService(schedule: ScheduleConfig, lastBackupAt: string): Vault
     getStatus: vi.fn(async () => ({ running: null, lastBackup: result })),
     getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
     hasKey: vi.fn(async () => true),
-    getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
+    getAccount: vi.fn(async () => paidAccount),
   } as unknown as VaultService;
 }
 
@@ -183,7 +199,7 @@ describe('scheduler timer', () => {
       getStatus: vi.fn(async () => ({ running: null, lastBackup: { ...result, finishedAt: '2026-04-11T12:00:00.000Z' } })),
       getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
       hasKey: vi.fn(async () => true),
-      getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
+      getAccount: vi.fn(async () => paidAccount),
     } as unknown as VaultService;
     const runScheduledBackup = successfulScheduledBackup(result);
     const scheduler = createScheduler({
@@ -221,7 +237,7 @@ describe('scheduler timer', () => {
       getStatus: vi.fn(async () => ({ running: null, lastBackup: { ...result, finishedAt: '2026-04-12T14:30:00.000Z' } })),
       getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
       hasKey: vi.fn(async () => true),
-      getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
+      getAccount: vi.fn(async () => paidAccount),
     } as unknown as VaultService;
     const runScheduledBackup = successfulScheduledBackup(result);
     const statuses: Array<() => void> = [];
@@ -269,7 +285,7 @@ describe('scheduler timer', () => {
       getStatus: vi.fn(async () => ({ running: null, lastBackup: { ...result, finishedAt: '2026-04-12T13:30:00.000Z' } })),
       getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
       hasKey: vi.fn(async () => true),
-      getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
+      getAccount: vi.fn(async () => paidAccount),
     } as unknown as VaultService;
     const runScheduledBackup = successfulScheduledBackup(result);
     const statuses: Array<() => void> = [];
@@ -296,6 +312,49 @@ describe('scheduler timer', () => {
     }
   });
 
+  it('skips exhausted Free runs without failure notifications and runs again when a sync is available', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-04-12T10:59:00-04:00'));
+    const dataDir = await mkdtemp(join(tmpdir(), 'r2-vault-free-schedule-'));
+    const service = scheduledService({ mode: 'hourly' }, '2026-04-12T14:30:00.000Z');
+    let syncsUsedThisMonth = 1;
+    service.getAccount = vi.fn(async (): Promise<AccountInfo> => ({
+      ...paidAccount,
+      plan: 'free',
+      limits: { monthlySyncLimit: 1, syncsUsedThisMonth, aiAddon: false, llmEnabled: false },
+    }));
+    const result = (await service.getStatus()).lastBackup!;
+    const runScheduledBackup = successfulScheduledBackup(result);
+    let statusPublished: (() => void) | undefined;
+    const emit = vi.fn((event: DesktopEvent) => {
+      if (event.type === 'status') statusPublished?.();
+    });
+    const scheduler = createScheduler({
+      service, dataDir, isBusy: () => false, isOnBatteryPower: () => false, runScheduledBackup, emit,
+    });
+    async function advanceToNextRun(milliseconds: number) {
+      const status = new Promise<void>((resolve) => { statusPublished = resolve; });
+      await vi.advanceTimersByTimeAsync(milliseconds);
+      await status;
+    }
+    try {
+      await scheduler.start();
+      await advanceToNextRun(60_000);
+      await advanceToNextRun(60 * 60_000);
+      expect(runScheduledBackup).not.toHaveBeenCalled();
+      expect(emit.mock.calls.flat().every((event) => event.type === 'status')).toBe(true);
+      const saved = JSON.parse(await readFile(join(dataDir, 'scheduler-state.json'), 'utf8'));
+      expect(saved).toEqual({ lastSkippedAt: '2026-04-12T16:00:00.000Z' });
+
+      syncsUsedThisMonth = 0;
+      await advanceToNextRun(60 * 60_000);
+      expect(runScheduledBackup).toHaveBeenCalledTimes(1);
+    } finally {
+      scheduler.stop();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('retries a scheduled network failure three times, then waits for the next hourly run', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-04-12T10:59:00-04:00'));
@@ -312,7 +371,7 @@ describe('scheduler timer', () => {
       getStatus: vi.fn(async () => ({ running: null, lastBackup: { ...result, finishedAt: '2026-04-12T14:30:00.000Z' } })),
       getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
       hasKey: vi.fn(async () => true),
-      getAccount: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid', plan: 'basic' as const, subscriptionStatus: 'active' as const, usage: { bytesUsed: 0, quotaBytes: 1 } })),
+      getAccount: vi.fn(async () => paidAccount),
     } as unknown as VaultService;
     const runScheduledBackup = vi.fn(async (onStart: () => Promise<void>) => {
       await onStart();

@@ -1,4 +1,6 @@
 import { isAbsolute } from 'node:path';
+import { AI_ADDON_PRICE_JPY, PAID_PLAN_IDS, PLAN_PRICE_JPY } from 'r2-vault-contracts';
+import type { PaidPlanId, PlanId } from 'r2-vault-contracts';
 import { VaultServiceError, type AccountInfo, type BackupResult, type PlanReport, type RestoreRequest, type RestoreResult, type RunStatus, type VaultConfig, type VaultService } from 'r2-vault-client';
 import { CliArgumentError, normalizeApiUrl, type ParsedCliArgs, parseCliArguments } from './args.js';
 import { PromptInterruptedError, type Output, type Prompter } from './io.js';
@@ -16,6 +18,7 @@ export interface CliDependencies {
   openExternal?: (url: string) => Promise<void>;
 }
 
+const AI_ADDON_GUIDANCE = `AI 分類は別オプション（月 ¥${AI_ADDON_PRICE_JPY}、Plus 以上で追加可）。`;
 const HELP = `r2vault ${CLI_VERSION} — PC のファイルを暗号化してバックアップ
 
 使い方: r2vault [共通オプション] <コマンド> [引数]
@@ -24,15 +27,16 @@ const HELP = `r2vault ${CLI_VERSION} — PC のファイルを暗号化してバ
   signup                              アカウント登録と鍵作成
   login                               ログイン
   logout                              ログアウト
-  whoami                              アカウントと使用量を表示
+  whoami                              アカウント、契約と使用量を表示
   plan                                バックアップ対象を確認（dry-run）
   backup                              バックアップを実行
   restore <destDir>                   ファイルを復元
-  status                              最後のバックアップ結果を表示
+  status                              最後のバックアップ結果と契約を表示
   config get [key]                    設定を表示
   config set <key> <value>            設定を変更
-  billing checkout <basic|plus|pro>   Checkout URL を取得
-  billing portal                     顧客ポータル URL を取得
+  billing checkout <plus|pro|ultra> [--ai]  Checkout URL を取得（--ai で AI 分類も申し込み）
+  billing ai on|off                   AI 分類オプションを追加・解除
+  billing portal                      顧客ポータル URL を取得
   account delete                      アカウントとデータを削除
 
 共通オプション:
@@ -45,9 +49,11 @@ const HELP = `r2vault ${CLI_VERSION} — PC のファイルを暗号化してバ
   -v, --version      バージョン
 
 restore オプション: --as-of <ISO8601|7d> --prefix <path>
-billing オプション: --open（HTTPS URL のみブラウザーで開く）
+${AI_ADDON_GUIDANCE}
+billing checkout / portal のオプション: --open（HTTPS URL のみブラウザーで開く）
 config set include|exclude add|delete <glob>  glob を追加・削除（get で一覧）
 `;
+const BILLING_CHECKOUT_USAGE = '料金プランは plus、pro、ultra です。使い方: r2vault billing checkout <plus|pro|ultra> [--ai]';
 
 export async function runCli(argv: string[], dependencies: CliDependencies): Promise<number> {
   let parsed: ParsedCliArgs | undefined;
@@ -63,8 +69,7 @@ export async function runCli(argv: string[], dependencies: CliDependencies): Pro
     }
     return await execute(parsed, dependencies);
   } catch (error) {
-    const options = parsed?.options;
-    return reportError(error, dependencies, options, argv.includes('--json'));
+    return reportError(error, dependencies, parsed, argv.includes('--json'));
   }
 }
 
@@ -92,7 +97,7 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
     case 'whoami': {
       requireCount(positionals, 0);
       const account = await service.getAccount();
-      writeData(deps.output, options.json, account, formatAccount(account));
+      writeData(deps.output, options.json, { ...account, planSummary: accountPlanSummary(account) }, formatAccount(account));
       return 0;
     }
     case 'plan': {
@@ -129,7 +134,14 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
     case 'status': {
       requireCount(positionals, 0);
       const status = await service.getStatus();
-      writeData(deps.output, options.json, status, formatStatus(status));
+      let account: AccountInfo | undefined;
+      try {
+        if (await service.getSession()) account = await service.getAccount();
+      } catch {
+        // Account data is optional for the locally stored backup status.
+      }
+      const result = account ? { ...status, planSummary: accountPlanSummary(account) } : status;
+      writeData(deps.output, options.json, result, formatStatus(status, account));
       return 0;
     }
     case 'config':
@@ -170,7 +182,7 @@ function validateCommandArguments(parsed: ParsedCliArgs, now: Date): void {
       validateConfigArguments(positionals, options);
       return;
     case 'billing':
-      validateBillingArguments(positionals);
+      parseBillingArguments(positionals);
       return;
     case 'account':
       if (positionals.length !== 1 || positionals[0] !== 'delete') throw new CliArgumentError();
@@ -230,14 +242,20 @@ function validateConfigKey(key: string): void {
   }
 }
 
-function validateBillingArguments(args: string[]): void {
-  if (args[0] === 'checkout' && args.length === 2) {
-    if (args[1] !== 'basic' && args[1] !== 'plus' && args[1] !== 'pro') {
-      throw new CliArgumentError('プランは basic、plus、pro のいずれかです。');
+function parseBillingArguments(args: string[]): ['checkout', PaidPlanId] | ['portal'] | ['ai', 'on' | 'off'] {
+  if (args[0] === 'checkout') {
+    if (args.length !== 2 || !PAID_PLAN_IDS.includes(args[1] as PaidPlanId)) {
+      throw new CliArgumentError(BILLING_CHECKOUT_USAGE);
     }
-    return;
+    return ['checkout', args[1] as PaidPlanId];
   }
-  if (args[0] === 'portal' && args.length === 1) return;
+  if (args[0] === 'ai') {
+    if (args.length !== 2 || (args[1] !== 'on' && args[1] !== 'off')) {
+      throw new CliArgumentError('使い方: r2vault billing ai on|off');
+    }
+    return ['ai', args[1]];
+  }
+  if (args[0] === 'portal' && args.length === 1) return ['portal'];
   throw new CliArgumentError();
 }
 
@@ -386,18 +404,15 @@ async function billing(
   options: ParsedCliArgs['options'],
   deps: CliDependencies,
 ): Promise<number> {
-  let kind: 'checkout' | 'portal';
-  let plan: 'basic' | 'plus' | 'pro' | undefined;
-  if (args[0] === 'checkout' && args.length === 2) {
-    kind = 'checkout';
-    if (args[1] !== 'basic' && args[1] !== 'plus' && args[1] !== 'pro') throw new CliArgumentError('プランは basic、plus、pro のいずれかです。');
-    plan = args[1];
-  } else if (args[0] === 'portal' && args.length === 1) {
-    kind = 'portal';
-  } else {
-    throw new CliArgumentError();
+  const [kind, value] = parseBillingArguments(args);
+  if (kind === 'ai') {
+    const result = await service.setAiAddon(value === 'on');
+    writeData(deps.output, options.json, result, formatAiAddon(result.aiAddon));
+    return 0;
   }
-  const url = await service.getBillingUrl(kind, plan);
+  const url = options.ai
+    ? await service.getBillingUrl(kind, value, { aiAddon: true })
+    : await service.getBillingUrl(kind, value);
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -474,15 +489,54 @@ function formatRoots(roots: 'all' | string[]): string {
 }
 
 function formatAccount(account: AccountInfo): string {
-  const plan = account.plan ?? '未契約';
   const used = formatBytes(account.usage.bytesUsed);
-  const quota = formatBytes(account.usage.quotaBytes);
   return [
     `メール: ${account.email}`,
-    `プラン: ${plan}`,
-    `使用量: ${used} / ${quota}`,
+    ...formatPlanSummary(account),
+    `使用量: ${used} / ${formatBytes(account.usage.quotaBytes)}`,
     `サブスクリプション: ${account.subscriptionStatus}`,
   ].join('\n');
+}
+
+const PLAN_NAMES_JA: Record<PlanId, string> = {
+  free: 'フリー',
+  plus: 'プラス',
+  pro: 'プロ',
+  ultra: 'ウルトラ',
+};
+
+function accountPlanSummary(account: AccountInfo) {
+  const legacy = account.legacyPlan !== undefined;
+  const plan = account.legacyPlan === undefined ? account.plan : account.legacyPlan;
+  return {
+    plan,
+    planName: plan === null ? '未契約' : plan === 'basic' ? 'ベーシック' : PLAN_NAMES_JA[plan],
+    ...(legacy ? {} : { monthlyPriceJpy: account.plan === null ? 0 : PLAN_PRICE_JPY[account.plan] }),
+    quotaBytes: account.usage.quotaBytes,
+    monthlySyncLimit: account.limits.monthlySyncLimit,
+    syncsUsedThisMonth: account.limits.syncsUsedThisMonth,
+    aiAddon: account.limits.aiAddon,
+    aiAddonPriceJpy: AI_ADDON_PRICE_JPY,
+    llmEnabled: account.limits.llmEnabled,
+  };
+}
+
+function formatAiAddon(aiAddon: boolean): string {
+  return `AI 分類オプション: ${aiAddon ? '契約中' : '未契約'}（月 ¥${AI_ADDON_PRICE_JPY}・税込）`;
+}
+
+function formatPlanSummary(account: AccountInfo): string[] {
+  const summary = accountPlanSummary(account);
+  const syncUsage = summary.monthlySyncLimit === null
+    ? `${summary.syncsUsedThisMonth} 回（上限なし）`
+    : `${summary.syncsUsedThisMonth} / ${summary.monthlySyncLimit} 回`;
+  return [
+    `プラン: ${summary.planName}`,
+    ...(summary.monthlyPriceJpy === undefined ? [] : [`月額: ${summary.monthlyPriceJpy.toLocaleString('ja-JP')} 円`]),
+    formatAiAddon(summary.aiAddon),
+    `容量: ${formatBytes(summary.quotaBytes)}`,
+    ...(account.legacyPlan === undefined ? [`今月の同期: ${syncUsage}`] : []),
+  ];
 }
 
 function formatPlan(report: PlanReport): string {
@@ -523,8 +577,9 @@ function formatRestore(result: RestoreResult): string {
   return lines.join('\n');
 }
 
-function formatStatus(status: RunStatus): string {
+function formatStatus(status: RunStatus, account?: AccountInfo): string {
   const lines = [`実行状態: ${status.running ?? '待機中'}`];
+  if (account) lines.push(...formatPlanSummary(account));
   if (status.nextRunAt) lines.push(`次回実行: ${status.nextRunAt}`);
   if (status.lastBackup) lines.push(`最後のバックアップ: ${status.lastBackup.finishedAt}（${status.lastBackup.uploaded} 件、失敗 ${status.lastBackup.failed.length} 件）`);
   else lines.push('最後のバックアップ: なし');
@@ -591,7 +646,8 @@ function phaseLabel(phase: string): string {
   }
 }
 
-function reportError(error: unknown, deps: CliDependencies, options?: ParsedCliArgs['options'], forceJson = false): number {
+function reportError(error: unknown, deps: CliDependencies, parsed?: ParsedCliArgs, forceJson = false): number {
+  const options = parsed?.options;
   const json = options?.json ?? forceJson;
   if (error instanceof PromptInterruptedError) {
     deps.output.stderr.write(json ? `${JSON.stringify({ error: { code: 'cancelled', message: '処理を中断しました。' } })}\n` : '処理を中断しました。\n');
@@ -602,7 +658,10 @@ function reportError(error: unknown, deps: CliDependencies, options?: ParsedCliA
     return 2;
   }
   if (error instanceof VaultServiceError) {
-    const { message, next, exitCode } = serviceErrorText(error.code);
+    const { message, next: defaultNext, exitCode } = serviceErrorText(error.code);
+    const next = parsed?.command === 'billing' && parsed.positionals[0] === 'ai' && (error.code === 'network' || error.code === 'internal')
+      ? '変更が反映されている可能性があります。r2vault whoami で契約状態を確認してください。'
+      : defaultNext;
     if (json) deps.output.stderr.write(`${JSON.stringify({ error: { code: error.code, message, next } })}\n`);
     else deps.output.stderr.write(`${message}${next ? ` 次の操作: ${next}` : ''}\n`);
     return exitCode;
@@ -619,6 +678,9 @@ function serviceErrorText(code: VaultServiceError['code']): { message: string; n
     case 'bad_credentials': return { message: 'メールアドレスまたはパスワードを確認してください。', exitCode: 1 };
     case 'subscription_inactive': return { message: 'サブスクリプションが有効ではありません。', next: 'r2vault billing checkout <plan> を実行してください。', exitCode: 4 };
     case 'quota_exceeded': return { message: '保存容量を超えています。', next: '不要なファイルを除外するか、プランを変更してください。', exitCode: 4 };
+    case 'sync_limit_exceeded': return { message: 'Free は月1回まで。プランを上げるか来月まで待ってください。 r2vault billing checkout plus', exitCode: 4 };
+    case 'plan_not_allowed': return { message: AI_ADDON_GUIDANCE, next: 'r2vault billing ai on', exitCode: 4 };
+    case 'billing_unavailable': return { message: '支払いの受付を準備中です（サーバー側の課金設定が未完了）。', next: 'しばらくしてから再実行してください。', exitCode: 4 };
     case 'network': return { message: 'ネットワークに接続できませんでした。', next: '接続を確認してから再実行してください。', exitCode: 5 };
     case 'cancelled': return { message: '処理を中断しました。', exitCode: 130 };
     case 'busy': return { message: '別の処理が実行中です。', next: '完了してから再実行してください。', exitCode: 1 };

@@ -13,6 +13,7 @@
   let cancelled = false;
   let last = null;
   let usedBytes = 12.4 * 1024 ** 3;
+  let aiOn = new URLSearchParams(location.search).get('ai') === '1';
   let config = { apiUrl: 'https://example.invalid', retentionDays: 0, roots: 'all', exclude: [], include: [], schedule: { mode: 'daily', time: '03:00' } };
   const words = 'abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual'.split(' ');
   const err = (code, message) => Object.assign(new Error(message), { code });
@@ -40,7 +41,17 @@
     beginKeySetup: async () => { pending = Array.from({ length: 24 }, (_, i) => words[i % words.length]).join(' '); return { recoveryPhrase: pending }; },
     confirmRecoveryPhrase: async (p) => { if (p.trim().split(/\s+/).join(' ') !== pending) throw err('invalid_input', 'フレーズが一致しません。もう一度確認してください。'); hasKey = true; localStorage.setItem('mockKey', '1'); },
     restoreKeyFromPhrase: async (p) => { if (p.trim().split(/\s+/).length !== 24) throw err('invalid_input', '24個の英単語を入力してください。'); hasKey = true; localStorage.setItem('mockKey', '1'); },
-    getAccount: async () => ({ userId: 'u1', email: session.email, plan: 'plus', subscriptionStatus: 'active', usage: { bytesUsed: usedBytes, quotaBytes: 500 * 1024 ** 3 } }),
+    // ?ai=1 で AI オプション契約中の状態から始める
+    // ?plan=free|plus|pro|ultra で表示プランを切り替え、&syncs=1 で Free の今月同期を使い切った状態、&portal=1 で Free でも管理ポータルが使える状態にできる
+    getAccount: async () => {
+      const q = new URLSearchParams(location.search);
+      const plan = ['free', 'plus', 'pro', 'ultra'].includes(q.get('plan')) ? q.get('plan') : 'pro';
+      const G = 1024 ** 3;
+      const quota = { free: 5 * G, plus: 100 * G, pro: 500 * G, ultra: 2048 * G }[plan];
+      return { userId: 'u1', email: session.email, plan, subscriptionStatus: 'active', usage: { bytesUsed: Math.min(usedBytes, quota), quotaBytes: quota },
+        limits: { monthlySyncLimit: plan === 'free' ? 1 : null, syncsUsedThisMonth: Number(q.get('syncs') || 0), aiAddon: plan !== 'free' && aiOn, llmEnabled: plan !== 'free' && aiOn }, billing: { portalAvailable: q.get('portal') === '1' || plan !== 'free' } };
+    },
+    setAiAddon: async (enabled) => { await new Promise((r) => setTimeout(r, 300)); aiOn = !!enabled; return { aiAddon: aiOn }; },
     getBillingUrl: async () => 'https://example.invalid/pay',
     deleteAccount: async () => { session = null; hasKey = false; localStorage.removeItem('mockKey'); },
     plan: async () => { await simulate('plan', 15); return {

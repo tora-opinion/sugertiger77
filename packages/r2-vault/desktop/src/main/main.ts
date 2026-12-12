@@ -196,6 +196,7 @@ if (!hasSingleInstanceLock) {
       service = createVaultService({
         dataDir,
         secrets: createSafeStorageSecretStore({ dataDir, safeStorage }),
+        defaultApiUrl: process.env.R2VAULT_API_URL,
         platform: process.platform === 'darwin' ? 'darwin' : 'win32',
       });
     } catch {

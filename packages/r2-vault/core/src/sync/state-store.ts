@@ -8,12 +8,24 @@ import { TextDecoder } from 'node:util';
 // 署名は司令塔が固定済み（J4=同期エンジンがこの署名に依存している）。署名を変えず、中身だけ実装すること。
 
 export type StateRecoveryReason = 'invalid-json' | 'invalid-schema';
+/** First the data commit is unconfirmed, then the key is eligible for publication. A number records an attempted CAS. */
+export type UnpublishedUploadState = 'data-commit-pending' | null | number;
+
+export interface PendingManifest {
+  stagingKey: string;
+  baseVersion: number;
+  deletionEpoch?: number;
+  /** Local only. Absent for legacy journals and incomplete first backups. */
+  planFingerprint?: string;
+}
 
 export interface SyncState {
   version: 1;
   /** この端末が過去にアップロードまたは確認したパス（マニフェストのキーと同じ表記）。重複なし、辞書順。 */
   knownPaths: string[];
   updatedAt: string; // ISO8601
+  unpublishedUploads?: Array<[objectKey: string, state: UnpublishedUploadState]>;
+  pendingManifest?: PendingManifest;
   recovered?: true;
   recoveryReason?: StateRecoveryReason;
 }
@@ -62,7 +74,7 @@ function normalizeSyncState(state: unknown): SyncState {
     throw new TypeError('Invalid sync state');
   }
 
-  const { version, knownPaths, updatedAt } = state as Partial<Record<keyof SyncState, unknown>>;
+  const { version, knownPaths, updatedAt, unpublishedUploads, pendingManifest } = state as Partial<Record<keyof SyncState, unknown>>;
   if (version !== 1 || !Array.isArray(knownPaths)
     || typeof updatedAt !== 'string' || !isValidIso8601DateTime(updatedAt)) {
     throw new TypeError('Invalid sync state');
@@ -75,7 +87,41 @@ function normalizeSyncState(state: unknown): SyncState {
     }
     paths.add(path);
   }
-  return { version, knownPaths: [...paths].sort(), updatedAt };
+  const uploads = new Map<string, UnpublishedUploadState>();
+  if (unpublishedUploads !== undefined) {
+    if (!Array.isArray(unpublishedUploads)) throw new TypeError('Invalid unpublished uploads');
+    for (const upload of unpublishedUploads) {
+      if (!Array.isArray(upload) || upload.length !== 2) throw new TypeError('Invalid unpublished upload');
+      const [key, uploadState] = upload;
+      if (typeof key !== 'string' || uploads.has(key)
+        || (!/^[A-Za-z0-9_-]{43}$/.test(key) && !/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/.test(key))
+        || (uploadState !== null && uploadState !== 'data-commit-pending'
+          && (!Number.isSafeInteger(uploadState) || uploadState < 0))) {
+        throw new TypeError('Invalid unpublished upload');
+      }
+      uploads.set(key, uploadState);
+    }
+  }
+  let publication: PendingManifest | undefined;
+  if (pendingManifest !== undefined) {
+    if (typeof pendingManifest !== 'object' || pendingManifest === null || Array.isArray(pendingManifest)) {
+      throw new TypeError('Invalid pending manifest');
+    }
+    const { stagingKey, baseVersion, deletionEpoch, planFingerprint } = pendingManifest as Partial<PendingManifest>;
+    if (typeof stagingKey !== 'string' || !/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/.test(stagingKey)
+      || typeof baseVersion !== 'number' || !Number.isSafeInteger(baseVersion) || baseVersion < 0
+      || (deletionEpoch !== undefined && (!Number.isSafeInteger(deletionEpoch) || deletionEpoch < 0))) {
+      throw new TypeError('Invalid pending manifest');
+    }
+    publication = { stagingKey, baseVersion, deletionEpoch };
+    // An unverifiable plan still has a receipt to check and uploads to protect.
+    if (typeof planFingerprint === 'string' && /^[a-f0-9]{64}$/.test(planFingerprint)) {
+      publication.planFingerprint = planFingerprint;
+    }
+  }
+  return { version, knownPaths: [...paths].sort(), updatedAt,
+    ...(uploads.size ? { unpublishedUploads: [...uploads] } : {}),
+    ...(publication ? { pendingManifest: publication } : {}) };
 }
 
 let saveQueue = Promise.resolve();
@@ -91,7 +137,7 @@ export function createMemoryStateStore(initial?: SyncState): SyncStateStore {
   let state = initial === undefined ? emptySyncState() : normalizeSyncState(initial);
   return {
     async load() {
-      return { ...state, knownPaths: [...state.knownPaths] };
+      return normalizeSyncState(state);
     },
     async save(input) {
       state = normalizeSyncState(input);

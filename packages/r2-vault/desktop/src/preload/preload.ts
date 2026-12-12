@@ -1,11 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import { VaultServiceError } from 'r2-vault-client';
-import type { BackupResult, DesktopBridge, DesktopEvent, ProgressEvent, RunStatus } from 'r2-vault-client';
+import type { BackupResult, DesktopBridge, DesktopEvent, ProgressEvent, RunStatus, VaultErrorCode } from 'r2-vault-client';
 
 const CHANNEL_PREFIX = 'r2-vault:invoke:';
 const IPC_EVENT_CHANNEL = 'r2-vault:event';
 const ERROR_CODES = new Set([
   'not_signed_in', 'no_key', 'bad_credentials', 'subscription_inactive', 'quota_exceeded',
+  'sync_limit_exceeded', 'plan_not_allowed', 'billing_unavailable',
   'network', 'cancelled', 'busy', 'invalid_input', 'internal',
 ]);
 
@@ -13,6 +13,11 @@ interface IpcEnvelope {
   ok: boolean;
   value?: unknown;
   error?: { name?: unknown; code?: unknown; message?: unknown };
+}
+
+function bridgeError(code: VaultErrorCode, message: string) {
+  // Electron strips custom Error properties across contextBridge.
+  return { name: 'VaultServiceError', code, message };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -65,20 +70,20 @@ async function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
   try {
     response = await ipcRenderer.invoke(`${CHANNEL_PREFIX}${method}`, ...args);
   } catch {
-    throw new VaultServiceError('internal', 'Desktop request failed.');
+    throw bridgeError('internal', 'Desktop request failed.');
   }
-  if (!isRecord(response)) throw new VaultServiceError('internal', 'Desktop returned an invalid response.');
+  if (!isRecord(response)) throw bridgeError('internal', 'Desktop returned an invalid response.');
   const envelope = response as unknown as IpcEnvelope;
   if (envelope.ok === true) return envelope.value as T;
   if (envelope.ok !== false || !isRecord(envelope.error)) {
-    throw new VaultServiceError('internal', 'Desktop returned an invalid response.');
+    throw bridgeError('internal', 'Desktop returned an invalid response.');
   }
   const code = typeof envelope.error.code === 'string' && ERROR_CODES.has(envelope.error.code)
-    ? envelope.error.code as ConstructorParameters<typeof VaultServiceError>[0]
+    ? envelope.error.code as VaultErrorCode
     : 'internal';
   const message = typeof envelope.error.message === 'string' && envelope.error.message.length <= 1_000
     ? envelope.error.message : 'Desktop request failed.';
-  throw new VaultServiceError(code, message);
+  throw bridgeError(code, message);
 }
 
 const bridge: DesktopBridge = {
@@ -93,7 +98,8 @@ const bridge: DesktopBridge = {
   confirmRecoveryPhrase: (phrase) => invoke('confirmRecoveryPhrase', phrase),
   restoreKeyFromPhrase: (phrase) => invoke('restoreKeyFromPhrase', phrase),
   getAccount: () => invoke('getAccount'),
-  getBillingUrl: (kind, plan) => invoke('getBillingUrl', kind, plan),
+  getBillingUrl: (kind, plan, ...options) => invoke('getBillingUrl', kind, plan, ...options),
+  setAiAddon: (...args) => invoke('setAiAddon', ...args),
   deleteAccount: (password) => invoke('deleteAccount', password),
   plan: () => invoke('plan'),
   backup: () => invoke('backup'),

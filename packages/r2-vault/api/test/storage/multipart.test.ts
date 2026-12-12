@@ -5,21 +5,13 @@ import { bearer, executionContext, makeStorageEnv as makeEnv, TEST_PLAN_QUOTA_BY
 
 const TEST_PART_SIZE = 4;
 
-vi.mock('r2-vault-contracts', () => {
+vi.mock(import('r2-vault-contracts'), async (importOriginal) => {
   const partSize = (size: number) => Math.max(4, Math.ceil(size / 100) * 4);
   return {
-    MANIFEST_OBJECT_KEY: 'manifest.enc',
-    MANIFEST_QUOTA_ALLOWANCE_BYTES: 64 * 1024 ** 2,
-    MULTIPART_THRESHOLD_BYTES: 64 * 1024 ** 2,
+    ...await importOriginal(),
     MULTIPART_MAX_OBJECT_BYTES: 10_000 * 90 * 1024 ** 2,
     multipartPartSize: partSize,
     multipartPartCount: (size: number) => Math.ceil(size / partSize(size)),
-    PLAN_QUOTA_BYTES: {
-      basic: 100 * 1024 ** 3,
-      plus: 500 * 1024 ** 3,
-      pro: 2 * 1024 ** 4,
-    },
-    isSubscriptionUsable: (status: string) => status === 'active' || status === 'trialing',
   };
 });
 
@@ -39,9 +31,9 @@ async function tokenFor(secret: string, userId: string): Promise<string> {
   return `${input}.${btoa(binary).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_')}`;
 }
 
-async function postFor(setup: ReturnType<typeof makeEnv>, userId: string, path: string, body: unknown): Promise<Response | null> {
+async function postFor(setup: ReturnType<typeof makeEnv>, userId: string, path: string, body: unknown, origin = 'https://api.example.test'): Promise<Response | null> {
   const token = await tokenFor(setup.env.JWT_SECRET, userId);
-  return handleStorage(new Request(`https://api.example.test${path}`, {
+  return handleStorage(new Request(`${origin}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...bearer(token) },
     body: JSON.stringify(body),
@@ -72,6 +64,47 @@ function partLength(size: number, partSize: number, partCount: number, partNumbe
 }
 
 describe('multipart storage endpoints', () => {
+  it.each([
+    ['http://localhost:8787', 'http://localhost:8787', 'worker'],
+    ['http://127.0.0.1:8787', 'http://127.0.0.1:8787', 'worker'],
+    ['http://[::1]:8787', 'http://[::1]:8787', 'worker'],
+    ['https://localhost:8787', 'https://localhost:8787', 'worker'],
+    ['http://localhost.example.test:8787', 'https://localhost.example.test:8787', 'worker'],
+    // 本番（presigned）では Host が localhost を名乗っても https に固定する
+    ['http://localhost:8787', 'https://localhost:8787', 'presigned'],
+    ['http://127.0.0.1:8787', 'https://127.0.0.1:8787', undefined],
+  ])('generates multipart part URLs from %s with origin %s (DOWNLOAD_MODE=%s)', async (requestOrigin, expectedOrigin, mode) => {
+    const setup = makeEnv();
+    setup.env.DOWNLOAD_MODE = mode;
+    const user = setup.db.addUser();
+    const objectKey = 'large.enc';
+    const { uploadId } = await createUpload(setup, user.id, objectKey);
+    const response = await postFor(setup, user.id, '/v1/storage/multipart/part-urls', {
+      objectKey, uploadId, partNumbers: [1],
+    }, requestOrigin);
+    expect(response?.status).toBe(200);
+    const { urls } = await response!.json() as { urls: { url: string }[] };
+    expect(new URL(urls[0]!.url).origin).toBe(expectedOrigin);
+    expect((await putPart(setup, urls[0]!.url, String(TEST_PART_SIZE)))?.status).toBe(200);
+  });
+
+  it('rejects an exhausted Free plan before creating an R2 multipart upload', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser({ plan: 'free' });
+    setup.db.recordSync(user.id);
+    const create = vi.spyOn(setup.bucket, 'createMultipartUpload');
+
+    const response = await postFor(setup, user.id, '/v1/storage/multipart/create', {
+      objectKey: 'blocked-large.enc', size: 10,
+    });
+
+    expect(response?.status).toBe(403);
+    expect(await response!.json()).toMatchObject({ error: { code: 'sync_limit_exceeded' } });
+    expect(create).not.toHaveBeenCalled();
+    expect(setup.db.multipartUploads.size).toBe(0);
+    expect(setup.bucket.multipartUploads.size).toBe(0);
+  });
+
   it('uploads one and multiple parts, completes, then commits HEAD sizes including a short final part', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser();
@@ -130,7 +163,7 @@ describe('multipart storage endpoints', () => {
       expect(commit?.status).toBe(200);
       committedBytes += scenario.size;
       expect(await commit!.json()).toEqual({
-        usage: { bytesUsed: committedBytes, quotaBytes: TEST_PLAN_QUOTA_BYTES.basic },
+        usage: { bytesUsed: committedBytes, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
         missingObjectKeys: [],
       });
     }
@@ -438,7 +471,7 @@ describe('multipart storage endpoints', () => {
 
   it('reserves recent pending capacity, caps pending uploads at ten, and ignores expired reservations', async () => {
     const setup = makeEnv();
-    const nearQuota = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic - 10 });
+    const nearQuota = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.plus - 10 });
     await createUpload(setup, nearQuota.id, 'reserve-a.enc', 6);
     const overReserved = await postFor(setup, nearQuota.id, '/v1/storage/multipart/create', { objectKey: 'reserve-b.enc', size: 5 });
     expect(overReserved?.status).toBe(413);
@@ -450,7 +483,7 @@ describe('multipart storage endpoints', () => {
     expect(eleventh?.status).toBe(429);
     expect(await eleventh!.json()).toMatchObject({ error: { code: 'rate_limited' } });
 
-    const expired = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.basic - 2 });
+    const expired = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.plus - 2 });
     const staleCreatedAt = new Date(Date.now() - 24 * 60 * 60 * 1000 - 1000).toISOString();
     for (let index = 0; index < 10; index += 1) {
       const oldId = `old-pending-upload-${index}`;

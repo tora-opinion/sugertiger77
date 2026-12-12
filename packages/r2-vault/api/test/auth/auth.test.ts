@@ -1,23 +1,29 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cancelStripeSubscriptionsForAccount } from '../../src/billing/index.js';
 import { authenticate, createAuthHandler, createSubscriptionStore, handleAuth } from '../../src/auth/index.js';
+import { handleStorage } from '../../src/storage/index.js';
 import {
   bearer,
   executionContext,
   makeEnv,
   registerUser,
   TEST_PLAN_QUOTA_BYTES,
+  type FakeD1,
 } from './helpers.js';
-
-vi.mock('r2-vault-contracts', () => ({
-  PLAN_QUOTA_BYTES: {
-    basic: 100 * 1024 ** 3,
-    plus: 500 * 1024 ** 3,
-    pro: 2 * 1024 ** 4,
-  },
-}));
+import { createSqliteD1 } from './sqlite.js';
 
 const PASSWORD = 'correct horse battery';
+
+function seedLlmUsage(db: FakeD1, userId: string, month: string): string {
+  const key = `${userId}\0${month}`;
+  db.llmUsage.set(key, {
+    monthly_cost_microusd: 100,
+    minute_key: `${month}-01T00:00`,
+    minute_count: 1,
+    updated_at: 1,
+  });
+  return key;
+}
 
 function authRequest(path: string, init: RequestInit = {}): Request {
   return new Request(`https://api.example.test${path}`, init);
@@ -65,6 +71,9 @@ describe('auth endpoints', () => {
     expect(response?.status).toBe(201);
     const body = await response!.json() as { userId: string; token: string };
     const row = setup.db.users.get(body.userId)!;
+    expect(row.plan).toBe('free');
+    expect(row.ai_addon).toBe(0);
+    expect(row.subscription_status).toBe('active');
     expect(row.email).toBe('user@example.test');
     expect(row.password_salt).toMatch(/^[0-9a-f]{32}$/);
     expect(row.password_hash).toMatch(/^pbkdf2-sha256\$100000\$[0-9a-f]{32}\$[0-9a-f]{64}$/);
@@ -80,6 +89,12 @@ describe('auth endpoints', () => {
     const tokenPayload = JSON.parse(atob(payloadPart + '='.repeat((4 - payloadPart.length % 4) % 4))) as { iat: number; exp: number };
     expect(tokenPayload.exp - tokenPayload.iat).toBe(7 * 24 * 60 * 60);
     expect(await authenticate(authRequest('/v1/me', { headers: bearer(body.token) }), setup.env)).toEqual({ userId: body.userId });
+    const profile = await handleAuth(authRequest('/v1/me', { headers: bearer(body.token) }), setup.env, executionContext());
+    expect(await profile!.json()).toMatchObject({
+      plan: 'free',
+      usage: { bytesUsed: 0, quotaBytes: 5 * 1024 ** 3 },
+      limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 0, aiAddon: false, llmEnabled: false },
+    });
 
     const duplicate = await postAuth(setup.env, '/v1/auth/register', { email: 'USER@example.test', password: PASSWORD });
     expect(duplicate?.status).toBe(400);
@@ -99,6 +114,39 @@ describe('auth endpoints', () => {
     expect(await unknown!.json()).toEqual(await wrong!.json());
   });
 
+  it('limits successful registrations per IP over a rolling 24 hours, including concurrent requests', async () => {
+    const { binding, sqlite } = createSqliteD1();
+    const env = { ...setup.env, DB: binding };
+    const ip = { 'CF-Connecting-IP': '2001:db8::1' };
+    const register = (name: string, headers = ip) =>
+      postAuth(env, '/v1/auth/register', { email: `${name}@example.test`, password: PASSWORD }, headers);
+    const start = Date.UTC(2027, 0, 1);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(start);
+    try {
+      expect((await register('first'))?.status).toBe(201);
+      expect((await register('first'))?.status).toBe(400);
+      vi.setSystemTime(start + 16 * 60_000);
+      expect((await postAuth(env, '/v1/auth/login', { email: 'first@example.test', password: PASSWORD }, ip))?.status).toBe(200);
+
+      const concurrent = await Promise.all(Array.from({ length: 5 }, (_, index) => register(`candidate-${index}`)));
+      expect(concurrent.map((response) => response?.status).sort()).toEqual([201, 201, 429, 429, 429]);
+      const denied = concurrent.find((response) => response?.status === 429)!;
+      expect(await denied.json()).toMatchObject({ error: { code: 'rate_limited' } });
+      expect(sqlite.prepare("SELECT COUNT(*) AS count FROM users WHERE plan = 'free'").get()).toEqual({ count: 3 });
+      expect((await register('another-ip', { 'CF-Connecting-IP': '2001:db8::1:2' }))?.status).toBe(201);
+
+      vi.setSystemTime(start + 24 * 60 * 60_000 - 1_000);
+      expect((await register('too-early'))?.status).toBe(429);
+      vi.setSystemTime(start + 24 * 60 * 60_000);
+      expect((await register('one-slot-reopened'))?.status).toBe(201);
+      expect((await register('still-limited'))?.status).toBe(429);
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
+  });
+
   it('limits after five failed attempts, resets on success, and starts a new window after expiry', async () => {
     await registerUser(setup.env, 'limit@example.test', PASSWORD);
     const headers = { 'CF-Connecting-IP': '203.0.113.14' };
@@ -108,7 +156,7 @@ describe('auth endpoints', () => {
     }
     const sixth = await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: 'wrong password' }, headers);
     expect(sixth?.status).toBe(429);
-    expect(setup.db.attempts.values().next().value?.count).toBe(5);
+    expect(setup.db.attempts.get('email:limit@example.test')?.count).toBe(5);
     const correctSixth = await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: PASSWORD }, headers);
     expect(correctSixth?.status).toBe(429);
 
@@ -116,7 +164,8 @@ describe('auth endpoints', () => {
     expect((await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: 'wrong password' }, differentIp))?.status).toBe(401);
     const success = await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: PASSWORD }, differentIp);
     expect(success?.status).toBe(200);
-    expect(setup.db.attempts.size).toBe(4); // email and IP counters remain; success resets only its pair counter
+    const loginKeys = [...setup.db.attempts.keys()].filter((key) => !key.startsWith('register:'));
+    expect(loginKeys).toHaveLength(4); // success resets only its pair counter
 
     const staleStartedAt = Math.floor(Date.now() / 1000) - 901;
     const key = JSON.stringify(['limit@example.test', '203.0.113.14']);
@@ -189,6 +238,7 @@ describe('auth endpoints', () => {
 
   it('returns the user profile and quota', async () => {
     const user = setup.db.addUser({ plan: 'plus', bytes_used: 1234, subscription_status: 'trialing' });
+    setup.db.recordSync(user.id);
     const registeredToken = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256', typ: 'JWT' }, {
       sub: user.id,
       iat: Math.floor(Date.now() / 1000),
@@ -202,11 +252,91 @@ describe('auth endpoints', () => {
       plan: 'plus',
       subscriptionStatus: 'trialing',
       usage: { bytesUsed: 1234, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
+      billing: { portalAvailable: false },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, aiAddon: false, llmEnabled: false },
+    });
+
+    user.plan = 'pro';
+    user.ai_addon = 1;
+    const proProfile = await handleAuth(authRequest('/v1/me', { headers: bearer(registeredToken) }), setup.env, executionContext());
+    expect(await proProfile!.json()).toMatchObject({
+      usage: { quotaBytes: TEST_PLAN_QUOTA_BYTES.pro },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, aiAddon: true, llmEnabled: true },
+    });
+
+    user.subscription_status = 'past_due';
+    const pastDue = await handleAuth(authRequest('/v1/me', { headers: bearer(registeredToken) }), setup.env, executionContext());
+    expect(await pastDue!.json()).toMatchObject({
+      subscriptionStatus: 'past_due',
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, aiAddon: true, llmEnabled: false },
     });
 
     user.plan = null;
+    user.ai_addon = 0;
     const noPlan = await handleAuth(authRequest('/v1/me', { headers: bearer(registeredToken) }), setup.env, executionContext());
-    expect((await noPlan!.json() as { usage: { quotaBytes: number } }).usage.quotaBytes).toBe(0);
+    expect(await noPlan!.json()).toMatchObject({
+      plan: null,
+      usage: { quotaBytes: 0 },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, aiAddon: false, llmEnabled: false },
+    });
+  });
+
+  it('reports whether the billing portal is available from the linked Stripe customer', async () => {
+    const { userId, token } = await registerUser(setup.env, 'portal-availability@example.test', PASSWORD);
+    const user = setup.db.users.get(userId)!;
+    const portalAvailable = async () => {
+      const response = await handleAuth(authRequest('/v1/me', { headers: bearer(token) }), setup.env, executionContext());
+      const body = await response!.json() as { billing?: { portalAvailable?: boolean } };
+      return body.billing?.portalAvailable;
+    };
+
+    expect(await portalAvailable()).toBe(false);
+    user.stripe_customer_id = 'cus_linked';
+    expect(await portalAvailable()).toBe(true);
+    user.stripe_customer_id = '';
+    expect(await portalAvailable()).toBe(false);
+  });
+
+  it('blocks new uploads above the Free cap after cancellation and still lets the user download and delete', async () => {
+    const { binding, sqlite } = createSqliteD1();
+    const env = { ...setup.env, DB: binding };
+    try {
+      const { userId, token } = await registerUser(env, 'return-to-free@example.test', PASSWORD);
+      const bytes = 6 * 1024 ** 3;
+      const objectKey = 'existing.enc';
+      const bucketKey = `u/${userId}/${objectKey}`;
+      sqlite.prepare("UPDATE users SET plan = 'pro', ai_addon = 1, stripe_subscription_id = 'sub_ended', bytes_used = ? WHERE id = ?")
+        .run(bytes, userId);
+      sqlite.prepare('INSERT INTO object_usage (user_id, object_key, size, updated_at) VALUES (?, ?, ?, ?)')
+        .run(userId, objectKey, bytes, '2026-12-01');
+      setup.bucket.objects.set(bucketKey, { size: bytes });
+
+      await createSubscriptionStore(env).applyStripeSubscription(userId, 'sub_ended', {
+        status: 'canceled', aiAddon: true, currentPeriodEnd: null, stripeCustomerId: null,
+      }, 'sub_ended');
+      const profile = await handleAuth(authRequest('/v1/me', { headers: bearer(token) }), env, executionContext());
+      expect(await profile!.json()).toMatchObject({
+        plan: 'free', subscriptionStatus: 'active', limits: { aiAddon: false, llmEnabled: false },
+      });
+      const storage = (path: string, body: unknown) => handleStorage(authRequest(`/v1/storage/${path}`, {
+        method: 'POST',
+        headers: { ...bearer(token), 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }), env, executionContext());
+      const upload = await storage('upload-urls', { objects: [{ objectKey: 'new.enc', size: 1 }] });
+      expect(upload?.status).toBe(413);
+      expect(await upload!.json()).toMatchObject({ error: { code: 'quota_exceeded' } });
+      expect(setup.bucket.objects.has(bucketKey)).toBe(true);
+      const download = await storage('download-urls', { objectKeys: [objectKey] });
+      expect(download?.status).toBe(200);
+      expect(await download!.json()).toMatchObject({ urls: [{ objectKey, url: expect.any(String) }] });
+      const deletion = await storage('commit', { uploaded: [], deleted: [objectKey] });
+      expect(deletion?.status).toBe(200);
+      expect(await deletion!.json()).toMatchObject({ usage: { bytesUsed: 0, quotaBytes: 5 * 1024 ** 3 } });
+      expect(setup.bucket.objects.has(bucketKey)).toBe(false);
+    } finally {
+      sqlite.close();
+    }
   });
 
   it('strictly validates JWT signature, expiry, algorithm, claims, and revocation', async () => {
@@ -342,8 +472,9 @@ describe('auth endpoints', () => {
     const ownEmailPairKey = JSON.stringify([own.email, '192.0.2.99']);
     setup.db.seedAttempt(ownEmailPairKey, 2, Math.floor(Date.now() / 1000));
     setup.db.attempts.set(`email:${own.email}`, { count: 2, window_started_at: Math.floor(Date.now() / 1000) });
-    setup.db.llmUsage.set(own.id, { month_count: 3, monthly_input_chars: 100 });
-    setup.db.llmUsage.set(other.id, { month_count: 1, monthly_input_chars: 20 });
+    seedLlmUsage(setup.db, own.id, '2026-11');
+    seedLlmUsage(setup.db, own.id, '2026-12');
+    const otherUsageKey = seedLlmUsage(setup.db, other.id, '2026-12');
     setup.db.llmCache.add(`u:${own.id}:deadbeef`);
     setup.db.llmCache.add(`u:${other.id}:deadbeef`);
 
@@ -359,8 +490,7 @@ describe('auth endpoints', () => {
     expect(setup.bucket.listPrefixes).toEqual([`u/${own.id}/`, `u/${own.id}/`]);
     expect(setup.bucket.abortedUploadIds).toEqual([pending.uploadId]);
     expect(setup.db.multipartUploads.size).toBe(0);
-    expect(setup.db.llmUsage.has(own.id)).toBe(false);
-    expect(setup.db.llmUsage.has(other.id)).toBe(true);
+    expect([...setup.db.llmUsage.keys()]).toEqual([otherUsageKey]);
     expect([...setup.db.llmCache]).toEqual([`u:${other.id}:deadbeef`]);
     expect(setup.db.attempts.has(ownEmailPairKey)).toBe(false);
     expect(setup.db.attempts.has(`email:${own.email}`)).toBe(false);
@@ -370,7 +500,7 @@ describe('auth endpoints', () => {
     const { userId, token } = await registerUser(setup.env, 'stripe@example.test', PASSWORD);
     const own = setup.db.users.get(userId)!;
     setup.bucket.objects.set(`u/${own.id}/keep`, { size: 7 });
-    setup.db.llmUsage.set(own.id, { month_count: 1, monthly_input_chars: 10 });
+    seedLlmUsage(setup.db, own.id, '2026-12');
 
     let cancellationCalled = false;
     const successfulHandler = createAuthHandler({
@@ -392,7 +522,7 @@ describe('auth endpoints', () => {
     const preserved = setup.db.users.get(registered.userId)!;
     const preservedToken = registered.token;
     setup.bucket.objects.set(`u/${preserved.id}/keep`, { size: 9 });
-    setup.db.llmUsage.set(preserved.id, { month_count: 2, monthly_input_chars: 20 });
+    const preservedUsageKey = seedLlmUsage(setup.db, preserved.id, '2026-12');
     const ip = '192.0.2.53';
     const pair = JSON.stringify([preserved.email, ip]);
     setup.db.seedAttempt(pair, 1, Math.floor(Date.now() / 1000));
@@ -407,7 +537,7 @@ describe('auth endpoints', () => {
     expect(preserved.deletion_started_at).not.toBeNull();
     expect(preserved.tokens_valid_after).toBe(Math.floor(Date.parse(preserved.deletion_started_at!) / 1000) + 1);
     expect(setup.db.attempts.has(pair)).toBe(false);
-    expect(setup.db.llmUsage.has(preserved.id)).toBe(true);
+    expect(setup.db.llmUsage.has(preservedUsageKey)).toBe(true);
     expect(setup.bucket.objects.has(`u/${preserved.id}/keep`)).toBe(true);
     expect(setup.bucket.listPrefixes).not.toContain(`u/${preserved.id}/`);
     const oldMe = await handleAuth(authRequest('/v1/me', { headers: bearer(preservedToken) }), setup.env, executionContext());
@@ -481,7 +611,7 @@ describe('auth endpoints', () => {
 
   it('implements SubscriptionStore get, lookup, partial whitelisted update, and email lookup', async () => {
     const user = setup.db.addUser({
-      plan: 'basic',
+      plan: 'plus',
       stripe_customer_id: 'cus_test',
       current_period_end: null,
       subscription_status: 'past_due',
@@ -489,10 +619,12 @@ describe('auth endpoints', () => {
     const store = createSubscriptionStore(setup.env);
     expect(await store.get(user.id)).toEqual({
       userId: user.id,
-      plan: 'basic',
+      plan: 'plus',
+      aiAddon: false,
       status: 'past_due',
       stripeCustomerId: 'cus_test',
       currentPeriodEnd: null,
+      stripeSubscriptionId: null,
     });
     expect(await store.findByStripeCustomerId('cus_test')).toMatchObject({ userId: user.id });
     expect(await store.findByStripeCustomerId('missing')).toBeNull();
@@ -500,6 +632,7 @@ describe('auth endpoints', () => {
 
     await store.update(user.id, {
       plan: 'pro',
+      aiAddon: true,
       status: 'active',
       stripeCustomerId: 'cus_updated',
       currentPeriodEnd: '2027-01-01T00:00:00.000Z',
@@ -508,12 +641,45 @@ describe('auth endpoints', () => {
     expect(await store.get(user.id)).toEqual({
       userId: user.id,
       plan: 'pro',
+      aiAddon: true,
       status: 'active',
       stripeCustomerId: 'cus_updated',
       currentPeriodEnd: '2027-01-01T00:00:00.000Z',
+      stripeSubscriptionId: null,
     });
     expect(setup.db.executed.at(-1)?.sql).toContain('current_period_end');
     expect(setup.db.executed.at(-1)?.values.at(-1)).toBe(user.id);
     await expect(store.update('missing-user', { plan: 'plus' })).rejects.toThrow('user does not exist');
+  });
+
+  it.each(['SQLite', 'fake D1'])('guards the add-on with the same subscription ID as the plan and status in %s', async (db) => {
+    const local = db === 'SQLite' ? createSqliteD1() : null;
+    const env = { ...setup.env, DB: local?.binding ?? setup.env.DB };
+    try {
+      const { userId, token } = await registerUser(env, 'addon@example.test', PASSWORD);
+      const store = createSubscriptionStore(env);
+      const state = { status: 'active', stripeCustomerId: 'cus_current', currentPeriodEnd: null } as const;
+      expect(await store.applyStripeSubscription(userId, 'sub_current', {
+        ...state, plan: 'plus', aiAddon: true,
+      }, null)).toBe(true);
+      const profile = await handleAuth(authRequest('/v1/me', { headers: bearer(token) }), env, executionContext());
+      expect(await profile!.json()).toMatchObject({ plan: 'plus', limits: { aiAddon: true, llmEnabled: true } });
+
+      expect(await store.applyStripeSubscription(userId, 'sub_old', {
+        ...state, plan: 'pro', status: 'past_due', aiAddon: false,
+      }, 'sub_old')).toBe(false);
+      expect(await store.findByStripeCustomerId('cus_current')).toMatchObject({
+        plan: 'plus', status: 'active', stripeSubscriptionId: 'sub_current', aiAddon: true,
+      });
+
+      expect(await store.applyStripeSubscription(userId, 'sub_current', {
+        ...state, status: 'trialing',
+      }, 'sub_current')).toBe(true);
+      expect(await store.get(userId)).toMatchObject({ plan: 'plus', status: 'trialing', aiAddon: true });
+      await store.update(userId, { aiAddon: false });
+      expect(await store.get(userId)).toMatchObject({ plan: 'plus', status: 'trialing', aiAddon: false });
+    } finally {
+      local?.sqlite.close();
+    }
   });
 });

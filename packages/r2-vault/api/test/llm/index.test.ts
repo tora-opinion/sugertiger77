@@ -1,9 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-
-vi.mock('r2-vault-contracts', () => ({
-  PLAN_QUOTA_BYTES: { basic: 1, plus: 1, pro: 1 },
-  isSubscriptionUsable: (status: string) => status === 'active' || status === 'trialing',
-}));
+import { AI_ADDON_MONTHLY_BUDGET_MICROUSD, llmMonthlyBudgetMicroUsd } from 'r2-vault-contracts';
 
 import type {
   SubscriptionRecord,
@@ -11,12 +7,16 @@ import type {
   SubscriptionStore,
 } from 'r2-vault-contracts';
 import type { Env } from '../../src/env.js';
+import { createSubscriptionStore } from '../../src/auth/index.js';
+import { isAccountUnavailable } from '../../src/auth/account-state.js';
+import { createSqliteD1 } from '../auth/sqlite.js';
 import {
   createLlmHandler,
+  D1LlmUsageStore,
   LLM_PROMPT_VERSION,
   MAX_REQUEST_BODY_BYTES,
   MAX_REQUEST_INPUT_CHARS,
-  MONTHLY_INPUT_CHAR_BUDGET,
+  estimateMaximumRequestCostMicroUsd,
   type LlmCacheEntry,
   type LlmCacheStore,
   type LlmHandlerDeps,
@@ -37,8 +37,9 @@ interface FetchCall {
 }
 
 interface MonthUsage {
-  count: number;
-  inputChars: number;
+  costMicroUsd: number;
+  minuteKey?: string;
+  minuteCount?: number;
 }
 
 class MemoryCacheStore implements LlmCacheStore {
@@ -60,19 +61,20 @@ class MemoryCacheStore implements LlmCacheStore {
 
 class MemoryUsageStore implements LlmUsageStore {
   readonly months = new Map<string, MonthUsage>();
-  readonly minutes = new Map<string, number>();
   reserveCalls = 0;
+  settlementCalls = 0;
 
-  seedMonth(userId: string, monthKey: string, count: number, inputChars = 0): void {
-    this.months.set(this.monthId(userId, monthKey), { count, inputChars });
+  seedMonth(userId: string, monthKey: string, costMicroUsd: number): void {
+    this.months.set(this.monthId(userId, monthKey), { ...this.months.get(this.monthId(userId, monthKey)), costMicroUsd });
   }
 
   seedMinute(userId: string, monthKey: string, minuteKey: string, count: number): void {
-    this.minutes.set(this.minuteId(userId, monthKey, minuteKey), count);
+    const id = this.monthId(userId, monthKey);
+    this.months.set(id, { costMicroUsd: 0, ...this.months.get(id), minuteKey, minuteCount: count });
   }
 
   monthUsage(userId = 'user-1', monthKey = MONTH_KEY): MonthUsage {
-    return this.months.get(this.monthId(userId, monthKey)) ?? { count: 0, inputChars: 0 };
+    return { costMicroUsd: this.months.get(this.monthId(userId, monthKey))?.costMicroUsd ?? 0 };
   }
 
   minuteUsage(
@@ -80,54 +82,63 @@ class MemoryUsageStore implements LlmUsageStore {
     monthKey = MONTH_KEY,
     minuteKey = MINUTE_KEY,
   ): number {
-    return this.minutes.get(this.minuteId(userId, monthKey, minuteKey)) ?? 0;
+    const month = this.months.get(this.monthId(userId, monthKey));
+    return month?.minuteKey === minuteKey ? month.minuteCount ?? 0 : 0;
   }
 
-  async reserve(input: {
-    userId: string;
-    monthKey: string;
-    minuteKey: string;
-    monthlyLimit: number;
-    inputChars: number;
-    monthlyInputBudget: number;
-    minuteLimit: number;
-    now: number;
-  }): Promise<UsageReservation> {
+  async reserve(input: Parameters<LlmUsageStore['reserve']>[0]): Promise<UsageReservation> {
     this.reserveCalls += 1;
     const monthId = this.monthId(input.userId, input.monthKey);
-    const minuteId = this.minuteId(input.userId, input.monthKey, input.minuteKey);
-    const month = this.months.get(monthId) ?? { count: 0, inputChars: 0 };
-    const minuteCount = this.minutes.get(minuteId) ?? 0;
+    const month = this.months.get(monthId) ?? { costMicroUsd: 0 };
+    const minuteCount = this.minuteUsage(input.userId, input.monthKey, input.minuteKey);
 
-    if (month.count >= input.monthlyLimit) return 'monthly';
-    if (month.inputChars + input.inputChars > input.monthlyInputBudget) return 'input_budget';
-    if (minuteCount >= input.minuteLimit) return 'minute';
+    const budget = llmMonthlyBudgetMicroUsd(input.plan, input.aiAddon);
+    if (budget <= 0) return 'plan';
+    if (month.costMicroUsd + input.reservationCostMicroUsd > budget) return 'budget';
+    if (minuteCount >= input.minuteLimit || (month.minuteKey && month.minuteKey > input.minuteKey)) return 'minute';
+    if ([...this.months.keys()].some((key) => key.startsWith(`${input.userId}\u0000`) && key > monthId)) return 'minute';
 
     this.months.set(monthId, {
-      count: month.count + 1,
-      inputChars: month.inputChars + input.inputChars,
+      costMicroUsd: month.costMicroUsd + input.reservationCostMicroUsd,
+      minuteKey: input.minuteKey,
+      minuteCount: minuteCount + 1,
     });
-    this.minutes.set(minuteId, minuteCount + 1);
     return 'ok';
+  }
+
+  async settle(input: Parameters<LlmUsageStore['settle']>[0]): Promise<void> {
+    this.settlementCalls += 1;
+    if (
+      !Number.isSafeInteger(input.reservedCostMicroUsd) || input.reservedCostMicroUsd < 0 ||
+      !Number.isSafeInteger(input.actualCostMicroUsd) || input.actualCostMicroUsd <= 0 ||
+      input.actualCostMicroUsd > input.reservedCostMicroUsd
+    ) {
+      throw new RangeError('invalid LLM cost settlement');
+    }
+    const monthId = this.monthId(input.userId, input.monthKey);
+    const month = this.months.get(monthId);
+    if (!month || month.costMicroUsd < input.reservedCostMicroUsd) throw new Error('missing reservation');
+    this.months.set(monthId, {
+      ...month,
+      costMicroUsd: month.costMicroUsd - input.reservedCostMicroUsd + input.actualCostMicroUsd,
+    });
   }
 
   private monthId(userId: string, monthKey: string): string {
     return `${userId}\u0000${monthKey}`;
   }
-
-  private minuteId(userId: string, monthKey: string, minuteKey: string): string {
-    return `${userId}\u0000${monthKey}\u0000${minuteKey}`;
-  }
 }
 
 function makeSubscriptionStore(
   status: SubscriptionStatus = 'active',
-  plan: SubscriptionRecord['plan'] = 'basic',
+  plan: SubscriptionRecord['plan'] = 'pro',
   userId = 'user-1',
+  aiAddon = true,
 ): SubscriptionStore {
   const record: SubscriptionRecord = {
     userId,
     plan,
+    aiAddon,
     status,
     stripeCustomerId: null,
     currentPeriodEnd: null,
@@ -140,7 +151,7 @@ function makeSubscriptionStore(
   };
 }
 
-function makeEnv(monthlyLimit = '10'): Env {
+function makeEnv(): Env {
   return {
     DB: {} as D1Database,
     BUCKET: {} as R2Bucket,
@@ -154,10 +165,9 @@ function makeEnv(monthlyLimit = '10'): Env {
     R2_BUCKET_NAME: 'test-placeholder',
     APP_URL: 'https://example.invalid',
     LLM_MODEL: 'test-model',
-    LLM_MONTHLY_CALL_LIMIT: monthlyLimit,
-    STRIPE_PRICE_BASIC: 'test-placeholder',
     STRIPE_PRICE_PLUS: 'test-placeholder',
     STRIPE_PRICE_PRO: 'test-placeholder',
+    STRIPE_PRICE_ULTRA: 'test-placeholder',
   };
 }
 
@@ -177,25 +187,30 @@ function responseWithBody(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status });
 }
 
-function openaiResponse(results: unknown[] = [CLASSIFICATION], status = 200): Response {
+function openaiResponse(
+  results: unknown[] = [CLASSIFICATION],
+  status = 200,
+  usage?: { input_tokens: number; output_tokens: number; total_tokens?: number },
+): Response {
   return responseWithBody({
     status: 'completed',
     output: [{
       type: 'message',
       content: [{ type: 'output_text', text: JSON.stringify({ results }) }],
     }],
+    ...(usage ? { usage: { total_tokens: usage.input_tokens + usage.output_tokens, ...usage } } : {}),
   }, status);
 }
 
 function makeHandler(options: {
   status?: SubscriptionStatus;
-  monthlyLimit?: string;
   usage?: MemoryUsageStore;
   cache?: MemoryCacheStore;
   fetch?: typeof fetch;
   authenticate?: LlmHandlerDeps['authenticate'];
   minuteLimit?: number;
   plan?: SubscriptionRecord['plan'];
+  aiAddon?: boolean;
   hash?: LlmHandlerDeps['hash'];
   isAccountUnavailable?: LlmHandlerDeps['isAccountUnavailable'];
   userId?: string;
@@ -209,8 +224,9 @@ function makeHandler(options: {
     authenticate: options.authenticate ?? (async () => ({ userId })),
     subscriptionStore: makeSubscriptionStore(
       options.status ?? 'active',
-      options.plan === undefined ? 'basic' : options.plan,
+      options.plan === undefined ? 'pro' : options.plan,
       userId,
+      options.aiAddon,
     ),
     fetch,
     clock: () => options.now ?? NOW,
@@ -267,6 +283,45 @@ async function responseJson(response: Response): Promise<unknown> {
 
 function item(parentDir = 'safe/folder', ext = '.txt', size = 1) {
   return { ext, size, parentDir };
+}
+
+async function estimateCostForRequest(body: unknown = { items: [VALID_ITEM] }): Promise<number> {
+  const upstream = makeFetch(() => openaiResponse([]));
+  const { handler } = makeHandler({ fetch: upstream.fetch });
+  const response = await invoke(handler, body);
+  expect(response.status).toBe(200);
+  return estimateMaximumRequestCostMicroUsd(String(upstream.calls[0].init?.body));
+}
+
+const DB_USER = '00000000-0000-4000-8000-000000000001';
+
+function sqliteLlm(options: Partial<Pick<LlmHandlerDeps, 'clock' | 'cacheStore' | 'fetch' | 'minuteLimit'>> = {}) {
+  const { sqlite, binding } = createSqliteD1();
+  const env = { ...makeEnv(), DB: binding };
+  sqlite.prepare(
+    `INSERT INTO users (id, email, password_hash, password_salt, created_at, plan, subscription_status, ai_addon)
+     VALUES (?, 'llm@example.test', 'hash-placeholder', 'salt-placeholder', '2026-12-01', 'pro', 'active', 1)`,
+  ).run(DB_USER);
+  const usageStore = new D1LlmUsageStore(binding);
+  const seed = (cost: number) => sqlite.prepare(
+    `INSERT INTO llm_usage (user_id, month_key, monthly_cost_microusd, minute_key, minute_count, updated_at)
+     VALUES (?, ?, ?, ?, 1, ?)`,
+  ).run(DB_USER, MONTH_KEY, cost, MINUTE_KEY, NOW);
+  const readUsage = () => sqlite.prepare(
+    'SELECT month_key, monthly_cost_microusd, minute_key, minute_count FROM llm_usage ORDER BY month_key',
+  ).all();
+  const handler = createLlmHandler({
+    authenticate: async () => ({ userId: DB_USER }),
+    subscriptionStore: createSubscriptionStore(env),
+    clock: () => NOW,
+    usageStore,
+    cacheStore: new MemoryCacheStore(),
+    fetch: makeFetch(() => openaiResponse([])).fetch,
+    isAccountUnavailable,
+    ...options,
+  });
+  const classify = () => invoke(handler, { items: [VALID_ITEM] }, undefined, undefined, env);
+  return { sqlite, usageStore, seed, readUsage, classify };
 }
 
 describe('LLM proxy contract and validation', () => {
@@ -336,9 +391,44 @@ describe('LLM proxy contract and validation', () => {
   it.each([
     ['null', null],
     ['unknown', 'enterprise'],
-  ])('returns 402 for an active subscription with a %s plan', async (_label, plan) => {
-    const { handler } = makeHandler({ plan: plan as SubscriptionRecord['plan'] });
-    expect((await invoke(handler, { items: [] })).status).toBe(402);
+  ])('returns 403 for an active subscription with a %s plan', async (_label, plan) => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { handler, usage } = makeHandler({
+      plan: plan as SubscriptionRecord['plan'],
+      fetch: upstream.fetch,
+    });
+    const response = await invoke(handler, { items: [VALID_ITEM] });
+    expect(response.status).toBe(403);
+    expect(await responseJson(response)).toEqual({
+      error: { code: 'plan_not_allowed', message: 'Plan does not allow AI classification' },
+    });
+    expect(usage.reserveCalls).toBe(0);
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it.each([
+    ['free', false], ['free', true], ['plus', false], ['pro', false], ['ultra', false],
+  ] as const)(
+    'denies %s with aiAddon=%s before cache lookups, reservations or OpenAI', async (plan, aiAddon) => {
+      const upstream = makeFetch(() => openaiResponse([]));
+      const { handler, usage, cache } = makeHandler({ plan, aiAddon, fetch: upstream.fetch });
+      const response = await invoke(handler, { items: [VALID_ITEM] });
+      expect(response.status).toBe(403);
+      expect(await responseJson(response)).toEqual({
+        error: { code: 'plan_not_allowed', message: 'Plan does not allow AI classification' },
+      });
+      expect(cache.getCalls).toBe(0);
+      expect(usage.reserveCalls).toBe(0);
+      expect(upstream.calls).toHaveLength(0);
+    },
+  );
+
+  it.each(['plus', 'pro', 'ultra'] as const)('allows %s with the AI add-on', async (plan) => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { handler, usage } = makeHandler({ plan, aiAddon: true, fetch: upstream.fetch });
+    expect((await invoke(handler, { items: [VALID_ITEM] })).status).toBe(200);
+    expect(usage.monthUsage().costMicroUsd).toBeGreaterThan(0);
+    expect(upstream.calls).toHaveLength(1);
   });
 
   it('rejects malformed JSON with 400', async () => {
@@ -475,7 +565,7 @@ describe('LLM proxy contract and validation', () => {
     const exactLengthItem = item('x'.repeat(596), '.txt');
     const response = await invoke(handler, { items: new Array(100).fill(exactLengthItem) });
     expect(response.status).toBe(200);
-    expect(usage.monthUsage().inputChars).toBe(MAX_REQUEST_INPUT_CHARS);
+    expect(usage.monthUsage().costMicroUsd).toBeGreaterThan(0);
     expect(upstream.calls).toHaveLength(1);
   });
 
@@ -511,32 +601,47 @@ describe('LLM proxy contract and validation', () => {
 });
 
 describe('LLM usage budgets', () => {
-  it('rejects exhausted monthly invocation budget before upstream fetch', async () => {
+  it.each(['plus', 'pro', 'ultra'] as const)('allows a %s reservation that lands exactly on the AI add-on budget', async (plan) => {
+    const budget = AI_ADDON_MONTHLY_BUDGET_MICROUSD;
+    const cost = await estimateCostForRequest();
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
-    usage.seedMonth('user-1', MONTH_KEY, 1);
-    const { handler } = makeHandler({ fetch: upstream.fetch, usage });
-    const response = await invoke(handler, { items: [VALID_ITEM] }, undefined, undefined, makeEnv('1'));
-    expect(response.status).toBe(429);
-    expect(await responseJson(response)).toEqual({
-      error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' },
-    });
-    expect(upstream.calls).toHaveLength(0);
+    usage.seedMonth('user-1', MONTH_KEY, budget - cost);
+    const { handler } = makeHandler({ fetch: upstream.fetch, usage, plan });
+    const response = await invoke(handler, { items: [VALID_ITEM] });
+    expect(response.status).toBe(200);
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: budget });
+    expect(upstream.calls).toHaveLength(1);
   });
 
-  it('rejects the monthly input character budget without consuming either reservation', async () => {
+  it('rejects a reservation that would exceed the monthly dollar budget', async () => {
+    const cost = await estimateCostForRequest();
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
-    usage.seedMonth('user-1', MONTH_KEY, 0, MONTHLY_INPUT_CHAR_BUDGET - 1);
+    usage.seedMonth('user-1', MONTH_KEY, AI_ADDON_MONTHLY_BUDGET_MICROUSD - cost + 1);
     const { handler } = makeHandler({ fetch: upstream.fetch, usage });
     const response = await invoke(handler, { items: [VALID_ITEM] });
     expect(response.status).toBe(429);
     expect(await responseJson(response)).toEqual({
       error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' },
     });
-    expect(usage.monthUsage()).toEqual({ count: 0, inputChars: MONTHLY_INPUT_CHAR_BUDGET - 1 });
     expect(usage.minuteUsage()).toBe(0);
     expect(upstream.calls).toHaveLength(0);
+  });
+
+  it('does not let concurrent reservations exceed the AI add-on budget', async () => {
+    const cost = await estimateCostForRequest();
+    const upstream = makeFetch(() => openaiResponse([]));
+    const usage = new MemoryUsageStore();
+    usage.seedMonth('user-1', MONTH_KEY, AI_ADDON_MONTHLY_BUDGET_MICROUSD - cost);
+    const { handler } = makeHandler({ fetch: upstream.fetch, usage });
+    const responses = await Promise.all([
+      invoke(handler, { items: [VALID_ITEM] }),
+      invoke(handler, { items: [VALID_ITEM] }),
+    ]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 429]);
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: AI_ADDON_MONTHLY_BUDGET_MICROUSD });
+    expect(upstream.calls).toHaveLength(1);
   });
 
   it('rejects a full per-minute bucket before upstream fetch', async () => {
@@ -552,38 +657,267 @@ describe('LLM usage budgets', () => {
     expect(upstream.calls).toHaveLength(0);
   });
 
-  it('does not consume minute usage when monthly invocation reservation is rejected', async () => {
-    const upstream = makeFetch(() => openaiResponse([]));
-    const usage = new MemoryUsageStore();
-    usage.seedMonth('user-1', MONTH_KEY, 1);
-    const { handler } = makeHandler({ fetch: upstream.fetch, usage });
-    const response = await invoke(handler, { items: [VALID_ITEM] }, undefined, undefined, makeEnv('1'));
-    expect(response.status).toBe(429);
-    expect(usage.monthUsage()).toEqual({ count: 1, inputChars: 0 });
-    expect(usage.minuteUsage()).toBe(0);
-  });
-
-  it('does not consume monthly usage when minute reservation is rejected', async () => {
+  it('does not reserve monthly cost when minute reservation is rejected', async () => {
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
     usage.seedMinute('user-1', MONTH_KEY, MINUTE_KEY, 1);
     const { handler } = makeHandler({ fetch: upstream.fetch, usage, minuteLimit: 1 });
     const response = await invoke(handler, { items: [VALID_ITEM] });
     expect(response.status).toBe(429);
-    expect(usage.monthUsage()).toEqual({ count: 0, inputChars: 0 });
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: 0 });
     expect(usage.minuteUsage()).toBe(1);
   });
 
-  it('keeps month usage while opening a new minute bucket', async () => {
+  it('keeps monthly cost while opening a new minute bucket', async () => {
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
     const first = makeHandler({ fetch: upstream.fetch, usage, minuteLimit: 1, now: NOW });
     const nextMinute = makeHandler({ fetch: upstream.fetch, usage, minuteLimit: 1, now: NOW + 60_000 });
     expect((await invoke(first.handler, { items: [item('one')] })).status).toBe(200);
     expect((await invoke(nextMinute.handler, { items: [item('two')] })).status).toBe(200);
-    expect(usage.monthUsage()).toEqual({ count: 2, inputChars: 14 });
-    expect(usage.minuteUsage()).toBe(1);
+    expect(usage.monthUsage().costMicroUsd).toBeGreaterThan(0);
+    expect(usage.minuteUsage()).toBe(0);
     expect(usage.minuteUsage('user-1', MONTH_KEY, '2026-12-10T12:35Z')).toBe(1);
+  });
+
+  it('settles from actual usage and returns the unused reservation', async () => {
+    const upstream = makeFetch(() => openaiResponse([CLASSIFICATION], 200, {
+      input_tokens: 123,
+      output_tokens: 45,
+    }));
+    const { handler, usage } = makeHandler({ fetch: upstream.fetch });
+    const response = await invoke(handler, { items: [VALID_ITEM] });
+    expect(response.status).toBe(200);
+    expect(usage.settlementCalls).toBe(1);
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: 35 });
+  });
+
+  it('keeps the maximum estimate when the upstream response has no usage', async () => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { handler, usage } = makeHandler({ fetch: upstream.fetch });
+    expect((await invoke(handler, { items: [VALID_ITEM] })).status).toBe(200);
+    const reserved = estimateMaximumRequestCostMicroUsd(String(upstream.calls[0].init?.body));
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: reserved });
+    expect(usage.settlementCalls).toBe(0);
+  });
+
+  it('resets the dollar budget at the UTC calendar month boundary', async () => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const usage = new MemoryUsageStore();
+    const december = makeHandler({ fetch: upstream.fetch, usage, now: Date.UTC(2026, 11, 31, 23, 59) });
+    const january = makeHandler({ fetch: upstream.fetch, usage, now: Date.UTC(2027, 0, 1, 0, 0) });
+    expect((await invoke(december.handler, { items: [item('december')] })).status).toBe(200);
+    const decemberCost = usage.monthUsage('user-1', '2026-12').costMicroUsd;
+    expect((await invoke(january.handler, { items: [item('january')] })).status).toBe(200);
+    expect(usage.monthUsage('user-1', '2027-01').costMicroUsd).toBeGreaterThan(0);
+    expect(usage.monthUsage('user-1', '2026-12').costMicroUsd).toBe(decemberCost);
+  });
+});
+
+describe('D1 LLM reservation and settlement', () => {
+  it('admits a single concurrent reservation when only one fits the AI add-on budget', async () => {
+    const upstream = makeFetch(() => openaiResponse([], 200, { input_tokens: 123, output_tokens: 45 }));
+    const { sqlite, seed, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
+    try {
+      const reserved = await estimateCostForRequest();
+      seed(AI_ADDON_MONTHLY_BUDGET_MICROUSD - reserved);
+      const responses = await Promise.all([classify(), classify()]);
+      expect(responses.map(({ status }) => status).sort()).toEqual([200, 429]);
+      expect(await responseJson(responses.find(({ status }) => status === 429)!)).toMatchObject({
+        error: { code: 'llm_budget_exceeded' },
+      });
+      expect(upstream.calls).toHaveLength(1);
+      expect(readUsage()).toEqual([{
+        month_key: MONTH_KEY, monthly_cost_microusd: AI_ADDON_MONTHLY_BUDGET_MICROUSD - reserved + 35,
+        minute_key: MINUTE_KEY, minute_count: 2,
+      }]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it.each([
+    ['ai_addon = 0', false, 403, 'plan_not_allowed'],
+    ['ai_addon = 0', true, 403, 'plan_not_allowed'],
+    ["plan = 'free', ai_addon = 0", true, 403, 'plan_not_allowed'],
+    ["plan = 'plus'", false, 403, 'plan_not_allowed'],
+    ["subscription_status = 'canceled'", true, 402, 'subscription_inactive'],
+    ["deletion_started_at = '2026-12-10T12:34:56Z'", true, 402, 'subscription_inactive'],
+    ["plan = 'ultra'", true, 403, 'plan_not_allowed'],
+  ] as const)('rechecks %s at reservation time with existing usage=%s', async (change, existing, status, code) => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const cache = new MemoryCacheStore();
+    const { sqlite, seed, readUsage, classify } = sqliteLlm({ cacheStore: cache, fetch: upstream.fetch });
+    try {
+      if (existing) seed(100);
+      const initial = readUsage();
+      vi.spyOn(cache, 'get').mockImplementation(async () => {
+        sqlite.exec(`UPDATE users SET ${change}`);
+        return null;
+      });
+      const response = await classify();
+      expect(response.status).toBe(status);
+      expect(await responseJson(response)).toMatchObject({ error: { code } });
+      expect(upstream.calls).toHaveLength(0);
+      expect(readUsage()).toEqual(initial);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it.each([
+    { input_tokens: 0, output_tokens: 0, total_tokens: 2_000 },
+    { input_tokens: -1, output_tokens: 2, total_tokens: 1 },
+    { input_tokens: 0.5, output_tokens: 0.5, total_tokens: 1 },
+    { input_tokens: 1, output_tokens: 8_001, total_tokens: 8_002 },
+    { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1, total_tokens: Number.MAX_SAFE_INTEGER + 1 },
+    { input_tokens: Number.MAX_SAFE_INTEGER - 1, output_tokens: 1, total_tokens: Number.MAX_SAFE_INTEGER },
+  ])('holds the reservation for inconsistent or unsafe usage %j', async (usage) => {
+    const upstream = makeFetch(() => openaiResponse([CLASSIFICATION], 200, usage));
+    const { sqlite, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
+    try {
+      expect((await classify()).status).toBe(200);
+      const cost = estimateMaximumRequestCostMicroUsd(String(upstream.calls[0].init?.body));
+      expect(readUsage()).toEqual([{
+        month_key: MONTH_KEY, monthly_cost_microusd: cost, minute_key: MINUTE_KEY, minute_count: 1,
+      }]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it.each([
+    { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+    { input_tokens: 50_000, output_tokens: 5_000, total_tokens: 55_000 },
+  ])('keeps the Pro reservation near the monthly cap for anomalous usage %j', async (usage) => {
+    const upstream = makeFetch(() => openaiResponse([CLASSIFICATION], 200, usage));
+    const { sqlite, seed, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const initialCost = AI_ADDON_MONTHLY_BUDGET_MICROUSD - 4_500;
+    try {
+      seed(initialCost);
+      const response = await classify();
+      expect(response.status).toBe(200);
+      expect(await responseJson(response)).toEqual({ results: [CLASSIFICATION] });
+      const reserved = estimateMaximumRequestCostMicroUsd(String(upstream.calls[0].init?.body));
+      expect(readUsage()).toEqual([{
+        month_key: MONTH_KEY, monthly_cost_microusd: initialCost + reserved, minute_key: MINUTE_KEY, minute_count: 2,
+      }]);
+      expect(warning.mock.calls).toEqual([['llm_upstream_invalid_usage']]);
+    } finally {
+      warning.mockRestore();
+      sqlite.close();
+    }
+  });
+
+  it('keeps one AI budget when a Pro reservation is settled after a switch to Ultra', async () => {
+    const reservations: UsageReservation[] = [];
+    const { sqlite, usageStore, seed, classify, readUsage } = sqliteLlm({
+      fetch: async () => {
+        sqlite.exec("UPDATE users SET plan = 'ultra'");
+        const next = {
+          userId: DB_USER, monthKey: MONTH_KEY, minuteKey: MINUTE_KEY,
+          plan: 'ultra', aiAddon: true, minuteLimit: 10, now: NOW,
+        } as const;
+        reservations.push(await usageStore.reserve({ ...next, reservationCostMicroUsd: 10_000 }));
+        reservations.push(await usageStore.reserve({ ...next, reservationCostMicroUsd: 1 }));
+        return openaiResponse([CLASSIFICATION], 200, { input_tokens: 123, output_tokens: 45 });
+      },
+    });
+    try {
+      const reserved = await estimateCostForRequest();
+      seed(AI_ADDON_MONTHLY_BUDGET_MICROUSD - reserved - 10_000);
+      expect((await classify()).status).toBe(200);
+      expect(reservations).toEqual(['ok', 'budget']);
+      expect(readUsage()).toEqual([{
+        month_key: MONTH_KEY, monthly_cost_microusd: AI_ADDON_MONTHLY_BUDGET_MICROUSD - reserved + 35,
+        minute_key: MINUTE_KEY, minute_count: 3,
+      }]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('does not reset the monthly AI budget when the add-on is removed and re-enabled', async () => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { sqlite, seed, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
+    try {
+      seed(AI_ADDON_MONTHLY_BUDGET_MICROUSD);
+      const initial = readUsage();
+      sqlite.exec('UPDATE users SET ai_addon = 0');
+      expect((await classify()).status).toBe(403);
+      sqlite.exec('UPDATE users SET ai_addon = 1');
+      const response = await classify();
+      expect(response.status).toBe(429);
+      expect(await responseJson(response)).toMatchObject({ error: { code: 'llm_budget_exceeded' } });
+      expect(readUsage()).toEqual(initial);
+      expect(upstream.calls).toHaveLength(0);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('warns without identifiers when settlement changes zero rows', async () => {
+    const { sqlite, classify, readUsage } = sqliteLlm({
+      fetch: async () => {
+        sqlite.exec('DELETE FROM llm_usage');
+        return openaiResponse([CLASSIFICATION], 200, { input_tokens: 123, output_tokens: 45 });
+      },
+    });
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect((await classify()).status).toBe(200);
+      expect(readUsage()).toEqual([]);
+      expect(warning.mock.calls).toEqual([['llm_usage_settlement_failed']]);
+    } finally {
+      warning.mockRestore();
+      sqlite.close();
+    }
+  });
+
+  it('uses the UTC month at reservation and settles that month even after another rollover', async () => {
+    let now = Date.UTC(2026, 11, 31, 23, 59, 59);
+    const cache = new MemoryCacheStore();
+    vi.spyOn(cache, 'get').mockImplementation(async () => {
+      now = Date.UTC(2027, 0, 1, 0, 0, 1);
+      return null;
+    });
+    const { sqlite, classify, readUsage } = sqliteLlm({
+      clock: () => now,
+      cacheStore: cache,
+      fetch: async () => {
+        now = Date.UTC(2027, 1, 1, 0, 0, 1);
+        return openaiResponse([CLASSIFICATION], 200, { input_tokens: 123, output_tokens: 45 });
+      },
+    });
+    try {
+      expect((await classify()).status).toBe(200);
+      expect(readUsage()).toEqual([{
+        month_key: '2027-01', monthly_cost_microusd: 35, minute_key: '2027-01-01T00:00Z', minute_count: 1,
+      }]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('rejects a late earlier-minute request without reopening the current minute bucket', async () => {
+    let now = NOW;
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { sqlite, classify, readUsage } = sqliteLlm({ clock: () => now, fetch: upstream.fetch, minuteLimit: 1 });
+    try {
+      expect((await classify()).status).toBe(200);
+      const current = readUsage();
+      now -= 60_000;
+      const earlier = await classify();
+      expect(earlier.status).toBe(429);
+      expect(await responseJson(earlier)).toMatchObject({ error: { code: 'rate_limited' } });
+      now = NOW;
+      expect((await classify()).status).toBe(429);
+      expect(upstream.calls).toHaveLength(1);
+      expect(readUsage()).toEqual(current);
+    } finally {
+      sqlite.close();
+    }
   });
 });
 
@@ -606,6 +940,18 @@ describe('LLM caching', () => {
     expect(usage.reserveCalls).toBe(2);
     expect([...cache.rows.keys()].some((key) => key.startsWith('u:user-1:'))).toBe(true);
     expect([...cache.rows.keys()].some((key) => key.startsWith('u:user-2:'))).toBe(true);
+  });
+
+  it('does not reserve or charge again on a cache hit', async () => {
+    const upstream = makeFetch(() => openaiResponse([CLASSIFICATION]));
+    const usage = new MemoryUsageStore();
+    const { handler } = makeHandler({ fetch: upstream.fetch, usage });
+    await invoke(handler, { items: [VALID_ITEM] });
+    const firstCharge = usage.monthUsage().costMicroUsd;
+    await invoke(handler, { items: [VALID_ITEM] });
+    expect(usage.reserveCalls).toBe(1);
+    expect(usage.monthUsage().costMicroUsd).toBe(firstCharge);
+    expect(upstream.calls).toHaveLength(1);
   });
 
   it('expires cache entries after 30 days', async () => {
@@ -1029,18 +1375,9 @@ describe('LLM upstream failure handling', () => {
   });
 });
 
-describe('LLM monthly limit configuration', () => {
-  it.each(['invalid', '0', '-1', '1.5', '9007199254740992', '']) (
-    'fails closed for invalid monthly limit %j before reservation or upstream fetch', async (limit) => {
-      const upstream = makeFetch(() => openaiResponse([]));
-      const { handler, usage } = makeHandler({ fetch: upstream.fetch });
-      const response = await invoke(handler, { items: [VALID_ITEM] }, undefined, undefined, makeEnv(limit));
-      expect(response.status).toBe(429);
-      expect(await responseJson(response)).toEqual({
-        error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' },
-      });
-      expect(usage.reserveCalls).toBe(0);
-      expect(upstream.calls).toHaveLength(0);
-    },
-  );
+describe('LLM dollar price estimation', () => {
+  it('rounds estimated input token counts and microUSD cost upward', () => {
+    // Two UTF-8 bytes are charged as two input tokens; output reserves all 8,000 tokens.
+    expect(estimateMaximumRequestCostMicroUsd('é')).toBe(4_001);
+  });
 });

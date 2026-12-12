@@ -22,9 +22,14 @@ bucket_name = "r2-vault-data"
 [vars]
 R2_ACCOUNT_ID = "512ccceb61c39a4a475bc22f6c0c3792"
 R2_BUCKET_NAME = "r2-vault-data"
+DOWNLOAD_MODE = "presigned"
 APP_URL = "http://localhost:8787"
 LLM_MODEL = "gpt-6-luna"
-LLM_MONTHLY_CALL_LIMIT = "2000"
-STRIPE_PRICE_BASIC = ""
 STRIPE_PRICE_PLUS = ""
 STRIPE_PRICE_PRO = ""
+STRIPE_PRICE_ULTRA = ""
+# Optional monthly AI classification add-on (separate subscription item).
+STRIPE_PRICE_AI = ""
+# Optional reverse lookup for existing subscriptions, as a JSON object of Price IDs to paid plan IDs.
+STRIPE_LEGACY_PRICE_MAP = "{}"
+STRIPE_LEGACY_PRICE_AI = ""

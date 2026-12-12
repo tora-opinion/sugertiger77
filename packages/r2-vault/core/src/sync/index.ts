@@ -47,7 +47,7 @@ import type {
   UploadUrlsResponse,
 } from 'r2-vault-contracts';
 import { batchLlmItems, isSafeLlmClassifyRequest, projectLlmClassifyItem } from '../classify/llm-metadata.js';
-import { createMemoryStateStore, type SyncStateStore } from './state-store.js';
+import { createMemoryStateStore, type PendingManifest, type SyncState, type SyncStateStore, type UnpublishedUploadState } from './state-store.js';
 import {
   iso8601TimestampMs,
   newVersionObjectKey,
@@ -67,11 +67,17 @@ const MAX_PENDING_DELETED = 5_000;
 const UPLOAD_COMMIT_DELAY_MS = 60_000;
 const MAX_RETRIES = 3;
 const MAX_MANIFEST_CONFLICT_ATTEMPTS = 5;
+const MAX_LLM_SPLIT_DEPTH = 7;
+const MAX_LLM_CLASSIFY_REQUESTS_PER_CALL = 64;
+// 分類器は classify() 全体を 30 秒で打ち切り、結果を捨てる。その手前で新しい問い合わせを止め、
+// 取れた分だけ返すことで、使われない分類に月間予算を使わない。
+const LLM_CLASSIFY_DEADLINE_MS = 25_000;
 
-export type DownloadUrlMap = Map<string, string> & { manifestVersion: number };
-export type ManifestCommitRequest = NonNullable<CommitRequest['manifest']>;
+export type DownloadUrlMap = Map<string, string> & { manifestVersion: number; manifestDeletionEpoch?: number };
+export type ManifestCommitRequest = NonNullable<CommitRequest['manifest']> & Pick<PendingManifest, 'deletionEpoch'>;
 interface DownloadApiResponse extends DownloadUrlsResponse {
   manifestVersion: number;
+  manifestDeletionEpoch?: number;
 }
 
 /** APIエラーを契約コードとHTTPステータス付きで表す。 */
@@ -91,7 +97,7 @@ export class VaultApiError extends Error {
 export interface VaultApiClient extends LlmClient {
   uploadUrls(objects: Array<{ objectKey: string; size: number }>): Promise<Map<string, string>>;
   downloadUrls(objectKeys: string[]): Promise<DownloadUrlMap>;
-  commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest): Promise<CommitResponse>;
+  commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest, deleteBaseVersion?: number): Promise<CommitResponse>;
   multipartCreate(objectKey: string, size: number): Promise<MultipartCreateResponse>;
   multipartPartUrls(objectKey: string, uploadId: string, partNumbers: number[]): Promise<Map<number, string>>;
   multipartComplete(objectKey: string, uploadId: string, parts: MultipartCompleteRequest['parts']): Promise<MultipartCompleteResponse>;
@@ -110,8 +116,11 @@ const API_ERROR_CODES: readonly ApiErrorCode[] = [
   'invalid_request',
   'subscription_inactive',
   'quota_exceeded',
+  'sync_limit_exceeded',
+  'plan_not_allowed',
   'rate_limited',
   'llm_budget_exceeded',
+  'billing_unavailable',
   'not_found',
   'internal',
 ];
@@ -251,11 +260,14 @@ export function createApiClient(opts: {
   platform?: NodeJS.Platform;
   /** テストで再試行待ちを即時化する */
   sleep?: Sleep;
+  /** テストで分類の締め切りを検証する（ミリ秒の現在時刻） */
+  nowMs?: () => number;
 }): VaultApiClient {
   const fetchImpl: FetchLike = opts.fetch ?? globalThis.fetch;
   const sleep = opts.sleep ?? defaultSleep;
   const platform = opts.platform ?? process.platform;
   const baseUrl = opts.baseUrl.replace(/\/+$/, '');
+  let llmBudgetExceeded = false;
 
   async function requestJson(urlPath: string, body: unknown, allowEmpty = false, allowPartialRejection = false): Promise<unknown> {
     const url = `${baseUrl}${urlPath}`;
@@ -302,7 +314,9 @@ export function createApiClient(opts: {
         return errorPayload;
       }
       const apiError = apiErrorFrom(response.status, errorPayload);
-      const neverRetry = apiError.code === 'subscription_inactive' || apiError.code === 'quota_exceeded';
+      const neverRetry = apiError.code === 'subscription_inactive' || apiError.code === 'quota_exceeded'
+        || apiError.code === 'sync_limit_exceeded' || apiError.code === 'plan_not_allowed'
+        || apiError.code === 'llm_budget_exceeded';
       const retryableStatus = response.status === 429 || response.status >= 500;
       if (!neverRetry && retryableStatus && attempt < MAX_RETRIES) {
         await sleep(100 * (2 ** attempt));
@@ -339,36 +353,45 @@ export function createApiClient(opts: {
     }
     const merged = new Map<string, string>();
     let manifestVersion = 0;
+    let manifestDeletionEpoch: number | undefined;
     for (let start = 0; start < objectKeys.length; start += API_URL_CHUNK_SIZE) {
       const request: DownloadUrlsRequest = { objectKeys: objectKeys.slice(start, start + API_URL_CHUNK_SIZE) };
       const raw = await requestJson('/v1/storage/download-urls', request);
       const response = assertApiResponse<DownloadApiResponse>(raw, 'download-urls');
-      if (!Number.isSafeInteger(response.manifestVersion) || response.manifestVersion < 0) {
+      if (!Number.isSafeInteger(response.manifestVersion) || response.manifestVersion < 0
+        || (response.manifestDeletionEpoch !== undefined
+          && (!Number.isSafeInteger(response.manifestDeletionEpoch) || response.manifestDeletionEpoch < 0))) {
         throw new VaultApiError('internal', 'Malformed download-urls response');
       }
       manifestVersion = response.manifestVersion;
+      manifestDeletionEpoch = response.manifestDeletionEpoch;
       for (const result of validateUrlResponse(response, 'download-urls')) merged.set(result.objectKey, result.url);
     }
     const result = merged as DownloadUrlMap;
     result.manifestVersion = manifestVersion;
+    result.manifestDeletionEpoch = manifestDeletionEpoch;
     return result;
   }
 
-  async function commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest): Promise<CommitResponse> {
+  async function commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest, deleteBaseVersion?: number): Promise<CommitResponse> {
     if (!Array.isArray(uploaded)
       || !Array.isArray(deleted)
       || uploaded.length > API_URL_CHUNK_SIZE
       || deleted.length > API_URL_CHUNK_SIZE
       || uploaded.some((objectKey) => !validObjectKey(objectKey) || objectKey === MANIFEST_OBJECT_KEY || isManifestStagingKey(objectKey))
-      || deleted.some((objectKey) => !validObjectKey(objectKey) || objectKey === MANIFEST_OBJECT_KEY || isManifestStagingKey(objectKey))
+      || deleted.some((objectKey) => !validObjectKey(objectKey) || objectKey === MANIFEST_OBJECT_KEY
+        || (isManifestStagingKey(objectKey) && deleteBaseVersion === undefined))
       || (manifest !== undefined && (!isRecord(manifest)
         || typeof manifest.stagingKey !== 'string'
         || !isManifestStagingKey(manifest.stagingKey)
         || !Number.isSafeInteger(manifest.baseVersion)
-        || manifest.baseVersion < 0))) {
+        || manifest.baseVersion < 0
+        || (manifest.deletionEpoch !== undefined && (!Number.isSafeInteger(manifest.deletionEpoch) || manifest.deletionEpoch < 0))))
+      || (deleteBaseVersion !== undefined && (!Number.isSafeInteger(deleteBaseVersion) || deleteBaseVersion < 0
+        || uploaded.length > 0 || manifest !== undefined))) {
       throw new VaultApiError('invalid_request', 'Invalid commit request');
     }
-    const request: CommitRequest = manifest === undefined ? { uploaded, deleted } : { uploaded, deleted, manifest };
+    const request = { uploaded, deleted, manifest, deleteBaseVersion };
     const raw = await requestJson('/v1/storage/commit', request, false, true);
     const response = assertApiResponse<CommitResponse>(raw, 'commit');
     if (!isRecord(response.usage)
@@ -467,6 +490,7 @@ export function createApiClient(opts: {
     if (!isRecord(req) || !Array.isArray(req.items)) {
       throw new VaultApiError('invalid_request', 'Invalid classify request');
     }
+    if (llmBudgetExceeded) return { results: [] };
     const sourceItems: LlmClassifyItem[] = [];
     for (const item of req.items) {
       if (!isRecord(item)
@@ -480,17 +504,44 @@ export function createApiClient(opts: {
       sourceItems.push(projectLlmClassifyItem({ ext: item.ext, size: item.size, parentDir: item.parentDir }, opts.homeDir, platform));
     }
     const results: LlmClassifyResponse['results'] = [];
-    let start = 0;
-    for (const sourceChunk of batchLlmItems(sourceItems, (item) => item)) {
+    let requestCount = 0;
+    const nowMs = opts.nowMs ?? Date.now;
+    const deadline = nowMs() + LLM_CLASSIFY_DEADLINE_MS;
+    const stopped = (): boolean =>
+      llmBudgetExceeded || requestCount >= MAX_LLM_CLASSIFY_REQUESTS_PER_CALL || nowMs() >= deadline;
+
+    async function classifyChunk(sourceChunk: LlmClassifyItem[], start: number, depth: number): Promise<void> {
+      if (sourceChunk.length === 0 || stopped()) return;
       const request: LlmClassifyRequest = { items: sourceChunk };
       if (!isSafeLlmClassifyRequest(request, platform)) {
         throw new VaultApiError('invalid_request', 'Invalid classify request');
       }
-      const raw = await requestJson('/v1/llm/classify', request);
+      requestCount += 1;
+      let raw: unknown;
+      try {
+        raw = await requestJson('/v1/llm/classify', request);
+      } catch (error) {
+        if (!(error instanceof VaultApiError) || error.code !== 'llm_budget_exceeded') throw error;
+        if (sourceChunk.length === 1) {
+          llmBudgetExceeded = true;
+          return;
+        }
+        if (depth >= MAX_LLM_SPLIT_DEPTH) return;
+        const midpoint = Math.ceil(sourceChunk.length / 2);
+        await classifyChunk(sourceChunk.slice(0, midpoint), start, depth + 1);
+        await classifyChunk(sourceChunk.slice(midpoint), start + midpoint, depth + 1);
+        return;
+      }
       const response = validateLlmResponse(raw);
       results.push(...response.results
         .filter((result) => result.index >= 0 && result.index < sourceChunk.length)
         .map((result) => ({ ...result, index: result.index + start })));
+    }
+
+    let start = 0;
+    for (const sourceChunk of batchLlmItems(sourceItems, (item) => item)) {
+      if (stopped()) break;
+      await classifyChunk(sourceChunk, start, 0);
       start += sourceChunk.length;
     }
     return { results };
@@ -538,7 +589,7 @@ type FileSnapshot = { size: number; mtimeMs: number; ctimeMs: number; ino: numbe
 type HashedFile = { sha256: string; size: number; mtimeMs: number; cipherSize: number; snapshot: FileSnapshot };
 type InternalPlan = { items: SyncPlanItem[]; hashes: Map<string, HashedFile>; hashErrors: Map<string, string> };
 type SyncFailure = { path: string; error: string };
-type LoadedManifest = { manifest: Manifest; version: number };
+type LoadedManifest = { manifest: Manifest; version: number; deletionEpoch?: number };
 type ManifestUpdate = { manifest: Manifest; changed: boolean; deferred: boolean; backlogBlocked?: true };
 export type RunResult = {
   manifest: Manifest;
@@ -722,6 +773,19 @@ function targetCandidates(candidates: Candidate[]): Map<string, FileEntry> {
   return targets;
 }
 
+// On an empty vault the entire plan consists of new files. Hash the effective
+// selection (keep + review) in stable order, including the bytes we actually read.
+function initialPlanFingerprint(plan: InternalPlan, retention: RetentionDays, scope?: SyncScope): string | undefined {
+  if (plan.hashErrors.size || plan.hashes.size !== plan.items.length) return undefined;
+  const hash = createHash('sha256');
+  hash.update(JSON.stringify([retention, scope?.scannedRoots.slice().sort(), scope?.unreadable.slice().sort()]));
+  for (const filePath of [...plan.hashes.keys()].sort()) {
+    const { size, mtimeMs, sha256 } = plan.hashes.get(filePath)!;
+    hash.update(JSON.stringify([filePath, size, mtimeMs, sha256]));
+  }
+  return hash.digest('hex');
+}
+
 function pathForRestore(sourcePath: string, destRoot: string): string | undefined {
   if (sourcePath.includes('\0')) throw new Error('Path contains a NUL byte');
   if (sourcePath.startsWith('\\\\')) throw new Error('Path uses a device or UNC namespace');
@@ -772,6 +836,8 @@ export interface SyncEngine {
     onProgress?: (done: number, total: number, path: string) => void,
     options?: SyncOperationOptions,
   ): Promise<RunResult>;
+  /** Retry removal of unpublished uploads without scanning or writing a manifest. */
+  cleanupPendingUploads(): Promise<void>;
   /** 復元。destDir 配下に元のパス構造（ドライブ文字は先頭ディレクトリ化）で書き出す */
   restore(destDir: string, filter?: RestoreFilter | RestoreOptions, asOf?: string | Date): Promise<RestoreResult>;
 }
@@ -797,10 +863,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   const multipartSleep = opts.multipartSleep ?? defaultSleep;
   let multipartProducerLocked = false;
   const multipartProducerWaiters: Array<() => void> = [];
-  // This queue lives for the engine's lifetime. Process loss requires a
-  // separate recovery mechanism for committed objects without a manifest reference.
-  // A null value means the key has never been sent in a manifest CAS.
-  const unpublished = new Map<string, number | null>();
   let previousRun = Promise.resolve();
 
   async function acquireMultipartProducer(): Promise<void> {
@@ -814,13 +876,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     else multipartProducerLocked = false;
   }
 
-  async function flushDeleted(keys: string[], manifest: Manifest, failures: SyncFailure[]): Promise<Set<string>> {
+  async function flushDeleted(keys: string[], snapshot: LoadedManifest, failures: SyncFailure[]): Promise<Set<string>> {
     const acknowledged = new Set<string>();
     if (keys.length === 0) return acknowledged;
-    const references = referencedKeys(manifest);
+    const references = referencedKeys(snapshot.manifest);
     for (const batch of chunk(keys.filter((key) => !references.has(key)), API_URL_CHUNK_SIZE)) {
       try {
-        await opts.api.commit([], batch);
+        await opts.api.commit([], batch, undefined, snapshot.deletionEpoch === undefined ? undefined : snapshot.version);
         for (const key of batch) acknowledged.add(key);
       } catch (error) {
         const message = `Delete commit failed: ${errorText(error)}`;
@@ -833,12 +895,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   async function readManifest(): Promise<LoadedManifest> {
     const download = await opts.api.downloadUrls([MANIFEST_OBJECT_KEY]);
     const manifestVersion = download.manifestVersion;
+    const deletionEpoch = download.manifestDeletionEpoch;
     if (!Number.isSafeInteger(manifestVersion) || manifestVersion < 0) {
       throw new Error('Invalid remote manifest version');
     }
     const url = download.get(MANIFEST_OBJECT_KEY);
     if (url === undefined) {
-      if (manifestVersion === 0) return { manifest: emptyManifest(now()), version: 0 };
+      if (manifestVersion === 0) return { manifest: emptyManifest(now()), version: 0, deletionEpoch };
       throw new Error('Remote manifest download URL is missing');
     }
     if (typeof url !== 'string' || url.trim().length === 0) throw new Error('Invalid remote manifest download URL');
@@ -847,7 +910,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const encrypted = new Uint8Array(await response.arrayBuffer());
     const decrypted = await opts.crypto.decryptJson<unknown>(opts.key, encrypted);
     const manifest = validateManifest(decrypted);
-    return { manifest, version: manifestVersion };
+    return { manifest, version: manifestVersion, deletionEpoch };
   }
 
   function referencedKeys(manifest: Manifest): Set<string> {
@@ -859,17 +922,69 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return references;
   }
 
-  async function cleanupUnpublished(keys: string[], { manifest, version }: LoadedManifest, failures: SyncFailure[]): Promise<void> {
-    const references = referencedKeys(manifest);
-    const unreferenced = keys.filter((key) => {
-      const baseVersion = unpublished.get(key);
-      if (baseVersion === undefined || (baseVersion !== null && version <= baseVersion)) return false;
-      if (!references.has(key)) return true;
-      unpublished.delete(key);
-      return false;
-    });
-    const acknowledged = await flushDeleted(unreferenced, manifest, failures);
+  async function cleanupUnpublished(
+    unpublished: Map<string, UnpublishedUploadState>,
+    keys: Iterable<string>,
+    snapshot: LoadedManifest,
+    failures: SyncFailure[],
+  ): Promise<void> {
+    const references = referencedKeys(snapshot.manifest);
+    const unreferenced: string[] = [];
+    const unconfirmed: string[] = [];
+    for (const key of keys) {
+      const state = unpublished.get(key);
+      if (state === undefined) continue;
+      if (references.has(key)) unpublished.delete(key);
+      // A server without the fence cannot safely reclaim an unreferenced upload.
+      else if (snapshot.deletionEpoch === undefined) continue;
+      else if (state === 'data-commit-pending') unconfirmed.push(key);
+      else unreferenced.push(key);
+    }
+    for (const batch of chunk(unconfirmed, API_URL_CHUNK_SIZE)) {
+      try {
+        // A delete may return success while an earlier data commit is still in flight.
+        // Settle the idempotent commit against the existing upload before deleting.
+        await opts.api.commit(batch, []);
+        for (const key of batch) unpublished.set(key, null);
+        unreferenced.push(...batch);
+      } catch (error) {
+        const message = `Upload cleanup deferred: ${errorText(error)}`;
+        for (const key of batch) failures.push({ path: key, error: message });
+      }
+    }
+    const acknowledged = await flushDeleted(unreferenced, snapshot, failures);
     for (const key of acknowledged) unpublished.delete(key);
+  }
+
+  function saveUnpublished(state: SyncState, unpublished: Map<string, UnpublishedUploadState>): Promise<void> {
+    return stateStore.save({ ...state, unpublishedUploads: [...unpublished] });
+  }
+
+  async function replayManifest({ stagingKey, baseVersion, deletionEpoch }: PendingManifest): Promise<boolean> {
+    try {
+      // Never send the local plan fingerprint to storage.
+      const { manifest } = await opts.api.commit([], [], { stagingKey, baseVersion, deletionEpoch });
+      if (manifest?.status === 'conflict') return false;
+      if (manifest?.status !== 'applied' || manifest.version !== baseVersion + 1) {
+        throw new Error('Manifest commit result is missing or invalid');
+      }
+      return true;
+    } catch (error) {
+      // A rejected or expired stage can be abandoned under the current version fence.
+      // Transport failures leave the operation in the journal for another replay.
+      if (!(error instanceof VaultApiError) || ![400, 409, 413].includes(error.status ?? 0)) throw error;
+      return false;
+    }
+  }
+
+  async function cleanupPendingUploads(): Promise<void> {
+    await enqueueRun(async () => {
+      const state = await stateStore.load();
+      const unpublished = new Map(state.unpublishedUploads);
+      if (!unpublished.size) return;
+      await cleanupUnpublished(unpublished, unpublished.keys(), await readManifest(), []);
+      await saveUnpublished(state, unpublished);
+    });
   }
 
   async function stageManifest(manifest: Manifest): Promise<string> {
@@ -970,25 +1085,23 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     loaded: LoadedManifest,
     applyChanges: (manifest: Manifest) => ManifestUpdate,
     update: ManifestUpdate,
-    uploadedKeys: ReadonlySet<string>,
-  ): Promise<{ update: ManifestUpdate; applied: boolean }> {
+    beforeCommit: (operation: ManifestCommitRequest) => Promise<void>,
+  ): Promise<{ update: ManifestUpdate; appliedVersion?: number }> {
     let latest = loaded;
     for (let attempt = 1; attempt <= MAX_MANIFEST_CONFLICT_ATTEMPTS; attempt += 1) {
       if (attempt > 1) {
         latest = await readManifest();
+        // Rebase on newer manifests only while the original uploaded keys could
+        // still be intact. Refreshing the epoch here would bless a stale upload.
+        if (latest.deletionEpoch !== loaded.deletionEpoch) throw new Error('Objects were deleted since publication began');
         update = applyChanges(latest.manifest);
       }
-      if (!update.changed) return { update, applied: false };
+      if (!update.changed) return { update: { ...update, manifest: latest.manifest } };
       const stagingKey = await stageManifest(update.manifest);
-      if (uploadedKeys.size > 0) {
-        // A lost response may leave the CAS in flight until its base version is superseded.
-        const references = referencedKeys(update.manifest);
-        for (const key of uploadedKeys) {
-          if (references.has(key)) unpublished.set(key, latest.version);
-        }
-      }
-      const result = await opts.api.commit([], [], { stagingKey, baseVersion: latest.version });
-      if (result.manifest?.status === 'applied') return { update, applied: true };
+      const operation = { stagingKey, baseVersion: latest.version, deletionEpoch: loaded.deletionEpoch };
+      await beforeCommit(operation);
+      const result = await opts.api.commit([], [], operation);
+      if (result.manifest?.status === 'applied') return { update, appliedVersion: result.manifest.version };
       if (result.manifest?.status !== 'conflict') throw new Error('Manifest commit result is missing or invalid');
     }
     throw new Error(`Manifest update conflicted ${MAX_MANIFEST_CONFLICT_ATTEMPTS} times`);
@@ -1203,6 +1316,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     knownPaths: Set<string>,
     timestamp: Date,
     scope?: SyncScope,
+    verifyKeys?: ReadonlySet<string>,
   ): Promise<InternalPlan> {
     const targets = targetCandidates(candidates);
     const items: SyncPlanItem[] = [];
@@ -1218,7 +1332,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
       const existing = manifest.entries[filePath];
       const tracksReappearance = existing?.missingSince !== undefined;
-      if (existing && !tracksReappearance && knownPaths.has(filePath) && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
+      if (existing && !tracksReappearance && knownPaths.has(filePath) && !verifyKeys?.has(existing.objectKey)
+        && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
         items.push({ path: filePath, action: 'unchanged', size: entry.size });
         continue;
       }
@@ -1264,15 +1379,19 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
   }
 
+  function enqueueRun<T>(operation: () => Promise<T>): Promise<T> {
+    const result = previousRun.then(() => withStateLock(operation));
+    previousRun = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   function run(
     candidates: Candidate[],
     onProgress?: (done: number, total: number, path: string) => void,
     options?: SyncOperationOptions,
   ): Promise<RunResult> {
     const scope = normalizedScope(options?.scope);
-    const result = previousRun.then(() => withStateLock(() => runSync(candidates, onProgress, scope)));
-    previousRun = result.then(() => undefined, () => undefined);
-    return result;
+    return enqueueRun(() => runSync(candidates, onProgress, scope));
   }
 
   async function runSync(
@@ -1283,23 +1402,80 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const failures: SyncFailure[] = [];
     const state = await stateStore.load();
     const knownPaths = new Set(state.knownPaths);
+    let unpublished = new Map(state.unpublishedUploads);
+    let pendingManifest = state.pendingManifest;
     const timestamp = now();
-    const loaded = await readManifest();
-    const baseManifest = loaded.manifest;
+    let loaded = await readManifest();
+    let initialPlan: InternalPlan | undefined;
+    const resumedKeys = new Set<string>();
+    if (pendingManifest) {
+      const { baseVersion, deletionEpoch, planFingerprint } = pendingManifest;
+      if (loaded.version < baseVersion) throw new Error('Remote manifest version regressed');
+      let applied = false;
+      if (loaded.version > baseVersion) {
+        // The CAS can no longer win. Replay only checks the adoption receipt.
+        applied = await replayManifest(pendingManifest);
+      } else if (baseVersion === 0 && planFingerprint !== undefined && deletionEpoch === loaded.deletionEpoch) {
+        // At version zero a replay can spend the first monthly sync. Reuse only
+        // a complete stage that matches the current scan and retention policy.
+        initialPlan = await calculatePlan(candidates, loaded.manifest, knownPaths, timestamp, scope);
+        if (planFingerprint === initialPlanFingerprint(initialPlan, effectiveRetention(loaded.manifest), scope)) {
+          applied = await replayManifest(pendingManifest);
+        }
+      }
+      if (applied) {
+        loaded = await readManifest();
+        if (loaded.version <= baseVersion) throw new Error('Adopted manifest is not yet visible');
+        // An earlier failed cleanup can share this base version. Only the exact
+        // adopted manifest can prove which of those keys were never published.
+        const adoptedKeys = loaded.version === baseVersion + 1 ? referencedKeys(loaded.manifest) : undefined;
+        for (const [key, uploadState] of unpublished) {
+          if (uploadState !== baseVersion || (adoptedKeys && !adoptedKeys.has(key))) continue;
+          resumedKeys.add(key);
+          unpublished.delete(key);
+        }
+      } else if (!unpublished.has(pendingManifest.stagingKey)) {
+        unpublished.set(pendingManifest.stagingKey, null);
+      }
+      pendingManifest = undefined;
+    }
     const warnings: NonNullable<RunResult['warnings']> = [];
     if (state.recovered) {
       warnings.push(state.recoveryReason === 'invalid-json' ? 'state-recovered-invalid-json' : 'state-recovered-invalid-schema');
     }
-    if (unpublished.size > 0) await cleanupUnpublished([...unpublished.keys()], loaded, failures);
-    const acknowledged = await flushDeleted(baseManifest.pendingDeleted ?? [], baseManifest, failures);
+    const unpublishedCount = unpublished.size;
+    if (unpublishedCount > 0) await cleanupUnpublished(unpublished, unpublished.keys(), loaded, failures);
+    const pendingDeleted = loaded.manifest.pendingDeleted ?? [];
+    const acknowledged = await flushDeleted(pendingDeleted, loaded, failures);
+    if (loaded.deletionEpoch !== undefined && (unpublishedCount > 0 || pendingDeleted.length > 0)) {
+      loaded = await readManifest();
+    }
+    const baseManifest = loaded.manifest;
+    let resumedUploads = 0;
+    if (resumedKeys.size) {
+      const references = referencedKeys(baseManifest);
+      for (const key of resumedKeys) if (references.has(key)) resumedUploads += 1;
+      for (const entry of Object.values(baseManifest.entries)) {
+        if (resumedKeys.has(entry.objectKey)) knownPaths.add(entry.path);
+      }
+      state.knownPaths = [...knownPaths];
+    }
     const backlogError = `Pending delete backlog still exceeds ${MAX_PENDING_DELETED} keys after recovery; retry sync to continue`;
     const pendingAfterFlush = (base: Manifest): string[] => (base.pendingDeleted ?? []).filter((key) => !acknowledged.has(key));
     if (pendingAfterFlush(baseManifest).length > MAX_PENDING_DELETED) {
+      if (unpublished.size !== unpublishedCount || state.pendingManifest) {
+        await saveUnpublished({ ...state, pendingManifest }, unpublished);
+      }
       warnings.push('pending-delete-limit');
       failures.push({ path: MANIFEST_OBJECT_KEY, error: backlogError });
-      return { manifest: baseManifest, uploaded: 0, failed: failures, retainedVersionBytes: retainedVersionBytes(baseManifest), warnings };
+      return { manifest: baseManifest, uploaded: resumedUploads, failed: failures, retainedVersionBytes: retainedVersionBytes(baseManifest), warnings };
     }
-    const internal = await calculatePlan(candidates, baseManifest, knownPaths, timestamp, scope);
+    // A concurrent adoption invalidates the empty-vault plan. A receipt alone
+    // doesn't verify the current bytes, even when size and mtime still match.
+    const verifyKeys = !initialPlan && resumedKeys.size > 0 ? resumedKeys : undefined;
+    const internal = loaded.version === 0 && initialPlan
+      ? initialPlan
+      : await calculatePlan(candidates, baseManifest, knownPaths, timestamp, scope, verifyKeys);
     const total = internal.items.length;
     let done = 0;
     const progress = (filePath: string): void => {
@@ -1318,7 +1494,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         return { manifest: base, changed: false, deferred: true, backlogBlocked: true };
       }
       const manifest = cloneManifest(base);
-      const originalPending = base.pendingDeleted ?? [];
       let deferred = false;
       const retention = effectiveRetention(base);
       const changedPaths = new Set<string>();
@@ -1415,8 +1590,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       return {
         manifest,
         deferred,
-        changed: changedPaths.size > 0 || retention !== base.retentionDays || nextPending.length !== originalPending.length
-          || nextPending.some((key, index) => key !== originalPending[index]),
+        // Fold acknowledged pending deletions into the next substantive update.
+        changed: changedPaths.size > 0 || (loaded.version > 0 && retention !== (base.retentionDays ?? 0)),
       };
     }
 
@@ -1433,7 +1608,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       commitQueue = commitQueue.then(async () => {
         for (const batch of batches) {
           try {
+            // Persist before committing data. An interrupted commit may already have been applied.
+            const journal = new Map(unpublished);
+            for (const key of batch) journal.set(key, 'data-commit-pending');
+            await saveUnpublished({ ...state, pendingManifest }, journal);
+            unpublished = journal;
             const result = await opts.api.commit(batch, []);
+            for (const key of batch) unpublished.set(key, null);
             for (const key of result.rejectedObjectKeys ?? []) unavailable.set(key, 'Uploaded object was rejected by the server');
             for (const key of result.missingObjectKeys ?? []) unavailable.set(key, 'Uploaded object is missing on the server');
           } catch (error) {
@@ -1446,7 +1627,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
     function recordUpload(key: string): void {
       uploadedThisRun.add(key);
-      unpublished.set(key, null);
       bufferedUploads.push(key);
       if (bufferedUploads.length === API_URL_CHUNK_SIZE) commitBufferedUploads();
       else commitTimer ??= setTimeout(commitBufferedUploads, UPLOAD_COMMIT_DELAY_MS);
@@ -1594,11 +1774,25 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
     let manifest = baseManifest;
     try {
-      const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest), uploadedThisRun);
+      const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest), async (operation) => {
+        const attempted = [...replacements.values()].map(({ objectKey }) => objectKey);
+        const journal = new Map(unpublished);
+        for (const key of attempted) journal.set(key, operation.baseVersion);
+        const pending: PendingManifest = { ...operation };
+        if (operation.baseVersion === 0 && replacements.size === targets.size) {
+          pending.planFingerprint = initialPlanFingerprint(internal, effectiveRetention(baseManifest), scope);
+        }
+        await saveUnpublished({ ...state, pendingManifest: pending }, journal);
+        pendingManifest = pending;
+        unpublished = journal;
+      });
+      pendingManifest = undefined;
       manifest = outcome.update.manifest;
       if (outcome.update.deferred) warnings.push('pending-delete-limit');
       if (outcome.update.backlogBlocked) throw new Error(backlogError);
-      if (outcome.applied) await flushDeleted(manifest.pendingDeleted ?? [], manifest, failures);
+      if (outcome.appliedVersion !== undefined) {
+        await flushDeleted(manifest.pendingDeleted ?? [], { manifest, version: outcome.appliedVersion, deletionEpoch: loaded.deletionEpoch }, failures);
+      }
       for (const item of internal.items) {
         const entry = manifest.entries[item.path];
         const replacement = replacements.get(item.path);
@@ -1612,24 +1806,26 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     } catch (error) {
       failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
     }
-    const cleanupKeys = [...uploadedThisRun].filter((key) => unpublished.get(key) === null);
+    const cleanupKeys = [...uploadedThisRun].filter((key) => unpublished.has(key)
+      && !(pendingManifest && typeof unpublished.get(key) === 'number'));
     if (cleanupKeys.length > 0) {
       try {
         const latest = await readManifest();
-        await cleanupUnpublished(cleanupKeys, latest, failures);
+        await cleanupUnpublished(unpublished, cleanupKeys, latest, failures);
       } catch (error) {
         failures.push({ path: MANIFEST_OBJECT_KEY, error: `Upload cleanup deferred: ${errorText(error)}` });
       }
     }
     try {
-      await stateStore.save({ version: 1, knownPaths: [...knownPaths].sort(), updatedAt: timestamp.toISOString() });
+      await saveUnpublished({ version: 1, knownPaths: [...knownPaths], updatedAt: timestamp.toISOString(), pendingManifest }, unpublished);
     } catch {
       failures.push({ path: '<sync-state>', error: 'Sync state save failed' });
     }
     for (const item of internal.items) {
       if (item.action !== 'upload') progress(item.path);
     }
-    return { manifest, uploaded: replacements.size, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };
+    const uploaded = [...replacements].filter(([filePath, replacement]) => manifest.entries[filePath]?.objectKey === replacement.objectKey).length;
+    return { manifest, uploaded: resumedUploads + uploaded, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };
   }
 
   async function restore(
@@ -1795,5 +1991,5 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return { restored, ...(errors.length > 0 ? { errors } : {}), ...(skipped.length > 0 ? { skipped } : {}) };
   }
 
-  return { plan, run, restore };
+  return { plan, run, restore, cleanupPendingUploads };
 }

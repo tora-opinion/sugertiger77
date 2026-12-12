@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve, sep, win32, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VaultServiceError } from 'r2-vault-client';
+import { isCheckoutOptions, VaultServiceError } from 'r2-vault-client';
+import { PAID_PLAN_IDS, type PaidPlanId } from 'r2-vault-contracts';
 import type {
   BackupResult,
   DesktopEvent,
@@ -16,6 +17,7 @@ const IPC_CHANNEL_PREFIX = 'r2-vault:invoke:';
 
 const ERROR_CODES = new Set([
   'not_signed_in', 'no_key', 'bad_credentials', 'subscription_inactive', 'quota_exceeded',
+  'sync_limit_exceeded', 'plan_not_allowed', 'billing_unavailable',
   'network', 'cancelled', 'busy', 'invalid_input', 'internal',
 ]);
 
@@ -362,12 +364,21 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
   });
   register('getAccount', (args) => { requireArgs(args, 0); return service.getAccount(); });
   register('getBillingUrl', (args) => {
-    requireArgs(args, 2);
+    failIf(args.length !== 2 && args.length !== 3);
     const kind = args[0];
-    const plan = args[1];
-    failIf(kind !== 'checkout' && kind !== 'portal');
-    failIf(plan !== undefined && plan !== 'basic' && plan !== 'plus' && plan !== 'pro');
-    return service.getBillingUrl(kind as 'checkout' | 'portal', plan as 'basic' | 'plus' | 'pro' | undefined);
+    const plan = args[1] as PaidPlanId | undefined;
+    if (kind !== 'checkout' && kind !== 'portal') throw invalidInput();
+    failIf(plan === undefined ? kind === 'checkout' : !PAID_PLAN_IDS.includes(plan));
+    const options = args[2];
+    if (options === undefined) return service.getBillingUrl(kind, plan);
+    if (kind !== 'checkout' || !isCheckoutOptions(options)) throw invalidInput();
+    return service.getBillingUrl(kind, plan, options);
+  });
+  register('setAiAddon', (args) => {
+    requireArgs(args, 1);
+    const enabled = args[0];
+    if (typeof enabled !== 'boolean') throw invalidInput();
+    return service.setAiAddon(enabled);
   });
   register('deleteAccount', (args) => {
     requireArgs(args, 1);

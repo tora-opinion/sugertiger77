@@ -1,6 +1,6 @@
 // 実サーバー（wrangler dev など）に対する通しの確認。環境変数 R2VAULT_LIVE_URL が無ければ丸ごとスキップ。
 // 前提: LIVE_EMAIL のアカウントが登録済みで、容量のあるプラン（active）になっていること。
-// 復元は R2 の署名URLを使うため、R2 API トークンが設定された実環境でのみ R2VAULT_LIVE_RESTORE=1 で検証する。
+// DOWNLOAD_MODE=worker のローカル環境でも、R2VAULT_LIVE_RESTORE=1 で復元を検証できる。
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import os from 'node:os';
@@ -21,13 +21,6 @@ function memorySecrets(): SecretStore {
   };
 }
 
-// サーバーはパートURLを常に https で組み立てる。ローカル開発（http）でだけ、宛先が loopback のとき http に戻す。
-const liveFetch: typeof fetch = (input, init) => {
-  const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-  const fixed = /^https:\/\/(127\.0\.0\.1|localhost)(:|\/)/.test(raw) && url?.startsWith('http://') ? raw.replace(/^https:/, 'http:') : raw;
-  return fetch(fixed, init);
-};
-
 describe.skipIf(!url)('live: sign in → key → plan → backup', () => {
   it('backs up a small tree including a multipart-sized file', { timeout: 300_000 }, async () => {
     // OS の一時フォルダー配下は「再生成できる場所」として正しく除外されるため、テスト用ファイルはホーム直下に作る
@@ -45,7 +38,6 @@ describe.skipIf(!url)('live: sign in → key → plan → backup', () => {
         defaultApiUrl: url,
         homeDir: work,
         platform: process.platform === 'darwin' ? 'darwin' : 'win32',
-        fetch: liveFetch,
       });
       await svc.signIn({ email, password });
       expect(await svc.hasKey()).toBe(false);

@@ -179,12 +179,76 @@ export interface SyncPlanItem {
 
 export const API_PREFIX = '/v1';
 
-export type PlanId = 'basic' | 'plus' | 'pro';
-/** 価格・容量は仮置き（事業側で未決）。変更しやすいよう定数化 */
+export type PlanId = 'free' | 'plus' | 'pro' | 'ultra';
+export const PLAN_IDS: readonly PlanId[] = ['free', 'plus', 'pro', 'ultra'];
+/** Stripe 課金が必要な有料プラン（free は Stripe を通さない） */
+export type PaidPlanId = Exclude<PlanId, 'free'>;
+export const PAID_PLAN_IDS: readonly PaidPlanId[] = ['plus', 'pro', 'ultra'];
+
+const GIB = 1024 ** 3;
+const TIB = 1024 ** 4;
+
+/** 各プランの含まれる容量（暗号文バイト数）。これを超えるアップロードは quota_exceeded（現段階は全プランでハードキャップ） */
 export const PLAN_QUOTA_BYTES: Record<PlanId, number> = {
-  basic: 100 * 1024 ** 3,
-  plus: 500 * 1024 ** 3,
-  pro: 2 * 1024 ** 4,
+  free: 5 * GIB,
+  plus: 100 * GIB,
+  pro: 500 * GIB,
+  ultra: 2 * TIB,
+};
+
+/** 月額（税込・円）。free は 0。表示用の単一ソース。Stripe 側の Price と一致させること */
+export const PLAN_PRICE_JPY: Record<PlanId, number> = {
+  free: 0,
+  plus: 500,
+  pro: 2480,
+  ultra: 9800,
+};
+
+/** Free は同期（commit）を月に1回まで。有料プランは無制限。サーバー側で強制する（UTC の暦月） */
+export const PLAN_MONTHLY_SYNC_LIMIT: Record<PlanId, number | null> = {
+  free: 1,
+  plus: null,
+  pro: null,
+  ultra: null,
+};
+
+/**
+ * プランに**含まれる** LLM（AI分類）の月間予算（1 microUSD = 1e-6 USD）。AI は有料プランに含めず、
+ * 別オプション（下の AI_ADDON_*）にしたので、全プラン 0。
+ * 容量満杯＋AI枠満額でも赤字にならないことは api/test/pricing-economics.test.ts が検証する。
+ */
+export const PLAN_LLM_MONTHLY_BUDGET_MICROUSD: Record<PlanId, number> = {
+  free: 0,
+  plus: 0,
+  pro: 0,
+  ultra: 0,
+};
+
+/**
+ * AI 分類オプション（アドオン）。有料プラン（Plus/Pro/Ultra）の契約者だけが、月額で追加できる。
+ * Stripe では本体プランとは別の Price（env: STRIPE_PRICE_AI）を、同じ Subscription の追加アイテムとして持つ。
+ * 月間予算は gpt-6-luna の最悪コスト上限（約1,300回の分類呼び出し分）。
+ */
+export const AI_ADDON_PRICE_JPY = 300; // 税込・月額
+export const AI_ADDON_MONTHLY_BUDGET_MICROUSD = 1_000_000; // $1
+export const AI_ADDON_ELIGIBLE_PLANS: readonly PlanId[] = ['plus', 'pro', 'ultra'];
+
+/** そのプラン・オプション状態での LLM 月間予算（microUSD）。0 なら AI 分類は使えない */
+export function llmMonthlyBudgetMicroUsd(plan: PlanId | null, aiAddon: boolean): number {
+  if (plan === null) return 0;
+  const included = PLAN_LLM_MONTHLY_BUDGET_MICROUSD[plan] ?? 0;
+  return included + (aiAddon && AI_ADDON_ELIGIBLE_PLANS.includes(plan) ? AI_ADDON_MONTHLY_BUDGET_MICROUSD : 0);
+}
+
+/**
+ * 超過従量課金（将来用・現段階では未使用）。Stripe のメーター課金が入るまでは全プランでハードキャップ。
+ * 単価は円/GB・月。上限（ceiling）は含まれる容量との合計の最大値。
+ */
+export const PLAN_OVERAGE: Record<PlanId, { jpyPerGb: number; maxTotalBytes: number } | null> = {
+  free: null,
+  plus: null,
+  pro: { jpyPerGb: 5, maxTotalBytes: 1 * TIB },
+  ultra: { jpyPerGb: 5, maxTotalBytes: 4 * TIB },
 };
 
 export type SubscriptionStatus =
@@ -204,8 +268,11 @@ export type ApiErrorCode =
   | 'invalid_request'
   | 'subscription_inactive'
   | 'quota_exceeded'
+  | 'sync_limit_exceeded' // Free の月間同期回数（1回）を超えた
+  | 'plan_not_allowed' // 現在のプランでは使えない機能（例: AI 分類（別オプション））
   | 'rate_limited'
   | 'llm_budget_exceeded'
+  | 'billing_unavailable' // 課金の設定（Stripe の Price など）が整っておらず、申込み・変更を受け付けられない
   | 'not_found'
   | 'internal';
 
@@ -230,6 +297,18 @@ export interface MeResponse {
   plan: PlanId | null;
   subscriptionStatus: SubscriptionStatus;
   usage: { bytesUsed: number; quotaBytes: number };
+  /** Stripe の顧客情報があり、管理ポータルを開けるか。古いサーバー応答では省略される */
+  billing?: { portalAvailable: boolean };
+  /** 現在のプランの制限と今月の消費（UTC暦月）。UI の表示用 */
+  limits: {
+    /** 月間同期（commit）回数の上限。null は無制限 */
+    monthlySyncLimit: number | null;
+    syncsUsedThisMonth: number;
+    /** AI 分類オプションを契約しているか */
+    aiAddon: boolean;
+    /** 今 AI 分類が使えるか（オプション契約中かつ購読が有効） */
+    llmEnabled: boolean;
+  };
 }
 
 // --- storage（D） ---
@@ -374,13 +453,24 @@ export interface MultipartAbortRequest {
 
 // --- billing（E） ---
 export interface CheckoutRequest {
-  plan: PlanId;
+  plan: PaidPlanId;
+  /** true なら AI 分類オプションも一緒に申し込む（既定 false） */
+  aiAddon?: boolean;
+}
+export interface AiAddonRequest {
+  enabled: boolean;
+}
+export interface AiAddonResponse {
+  aiAddon: boolean;
 }
 export interface UrlResponse {
   url: string;
 }
 // POST /v1/billing/checkout → UrlResponse
 // POST /v1/billing/portal   → UrlResponse
+// POST /v1/billing/ai-addon → AiAddonRequest → AiAddonResponse
+//   有効な有料プラン契約者が、既存の Subscription に AI オプションのアイテムを追加/削除する。
+//   Free・購読が有効でない人は 402 subscription_inactive（Free は 403 plan_not_allowed）。
 // POST /v1/billing/webhook  （Stripe署名検証。認証ヘッダなし）
 
 // --- llm（E） --- POST /v1/llm/classify : LlmClassifyRequest → LlmClassifyResponse
@@ -391,6 +481,8 @@ export interface UrlResponse {
 export interface SubscriptionRecord {
   userId: string;
   plan: PlanId | null;
+  /** AI 分類オプション（AI_ADDON_*）を契約中か。有料プランの契約者だけ true になりうる */
+  aiAddon: boolean;
   status: SubscriptionStatus;
   stripeCustomerId: string | null;
   currentPeriodEnd: string | null; // ISO8601

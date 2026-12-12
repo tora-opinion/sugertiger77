@@ -1,4 +1,10 @@
-import { PLAN_QUOTA_BYTES } from 'r2-vault-contracts';
+import {
+  PLAN_MONTHLY_SYNC_LIMIT,
+  PLAN_QUOTA_BYTES,
+  isSubscriptionUsable,
+  llmMonthlyBudgetMicroUsd,
+  type MeResponse,
+} from 'r2-vault-contracts';
 import type { AuthedUser, DeleteAccountRequest, PlanId, SubscriptionRecord, SubscriptionStore } from 'r2-vault-contracts';
 import type { Env } from '../env.js';
 
@@ -12,6 +18,10 @@ const LOGIN_WINDOW_SECONDS = 15 * 60;
 const MAX_PAIR_LOGIN_FAILURES = 5;
 const MAX_EMAIL_LOGIN_FAILURES = 10;
 const MAX_IP_LOGIN_FAILURES = 30;
+const REGISTER_WINDOW_SECONDS = 24 * 60 * 60;
+const MAX_IP_REGISTRATIONS = 3;
+const RECENT_REGISTRATIONS = `SELECT COUNT(*) AS count FROM login_attempts
+  WHERE key >= ? AND key < ? AND window_started_at > ?`;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const EMAIL_PATTERN = /^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+$/i;
 const encoder = new TextEncoder();
@@ -37,8 +47,10 @@ interface UserRow {
   password_salt: string;
   created_at: string;
   plan: PlanId | null;
+  ai_addon: number;
   subscription_status: 'none' | 'trialing' | 'active' | 'past_due' | 'canceled';
   stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
   current_period_end: string | null;
   bytes_used: number;
   tokens_valid_after: number | null;
@@ -333,17 +345,39 @@ function quotaFor(plan: PlanId | null): number {
 
 async function handleRegister(req: Request, env: Env): Promise<Response> {
   const { email, password } = normalizeAuthBody(await readJson(req));
+  const registrationKey = `register:${JSON.stringify(connectingIp(req))}`;
+  const lowerKey = `${registrationKey}:`;
+  const upperKey = `${registrationKey};`;
+  const recent = await env.DB.prepare(RECENT_REGISTRATIONS)
+    .bind(lowerKey, upperKey, Math.floor(Date.now() / 1000) - REGISTER_WINDOW_SECONDS)
+    .first<{ count: number }>();
+  if (!recent) throw new Error('registration count unavailable');
+  if (recent.count >= MAX_IP_REGISTRATIONS) {
+    throw new AuthError(429, 'rate_limited', 'too many registrations');
+  }
   const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
   const passwordHash = await hashPassword(password, salt);
   const userId = crypto.randomUUID();
-  const createdAt = new Date().toISOString();
+  const createdAt = new Date();
+  const now = Math.floor(createdAt.getTime() / 1000);
 
   try {
-    await env.DB.prepare(
-      'INSERT INTO users (id, email, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)',
-    )
-      .bind(userId, email, encodePasswordHash(salt, passwordHash), toHex(salt), createdAt)
-      .run();
+    // Recheck the rolling limit and count the new account in a single transaction.
+    const [account] = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO users (id, email, password_hash, password_salt, created_at, plan, subscription_status)
+         SELECT ?, ?, ?, ?, ?, 'free', 'active' WHERE (${RECENT_REGISTRATIONS}) < ?`,
+      ).bind(userId, email, encodePasswordHash(salt, passwordHash), toHex(salt), createdAt.toISOString(),
+        lowerKey, upperKey, now - REGISTER_WINDOW_SECONDS, MAX_IP_REGISTRATIONS),
+      env.DB.prepare(
+        `INSERT INTO login_attempts (key, count, window_started_at)
+         SELECT ?, 1, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ?)`,
+      ).bind(`${lowerKey}${userId}`, now, userId),
+      env.DB.prepare(
+        `DELETE FROM login_attempts WHERE window_started_at <= ? AND key >= 'register:' AND key < 'register;'`,
+      ).bind(now - REGISTER_WINDOW_SECONDS),
+    ]);
+    if (account.meta.changes !== 1) throw new AuthError(429, 'rate_limited', 'too many registrations');
   } catch (error) {
     if (String(error).toLowerCase().includes('unique constraint failed: users.email')) {
       throw new AuthError(400, 'invalid_request', 'unable to register account');
@@ -354,10 +388,13 @@ async function handleRegister(req: Request, env: Env): Promise<Response> {
   return Response.json({ token: await issueToken(userId, env.JWT_SECRET), userId }, { status: 201 });
 }
 
-function requestLoginAttemptKeys(req: Request, email: string) {
+function connectingIp(req: Request): string {
   const rawIp = req.headers.get('CF-Connecting-IP')?.trim() || 'unknown';
-  const ip = rawIp.length <= 128 ? rawIp : 'invalid-ip';
-  return loginAttemptKeys(email, ip);
+  return rawIp.length <= 128 ? rawIp : 'invalid-ip';
+}
+
+function requestLoginAttemptKeys(req: Request, email: string) {
+  return loginAttemptKeys(email, connectingIp(req));
 }
 
 async function checkLoginAttempts(req: Request, env: Env, email: string) {
@@ -377,8 +414,10 @@ async function checkLoginAttempts(req: Request, env: Env, email: string) {
 }
 
 async function pruneLoginAttempts(env: Env, now: number): Promise<void> {
-  await env.DB.prepare('DELETE FROM login_attempts WHERE window_started_at <= ?')
-    .bind(now - LOGIN_WINDOW_SECONDS)
+  await env.DB.prepare(
+    `DELETE FROM login_attempts WHERE window_started_at <= ?
+       AND (key < 'register:' OR key >= 'register;' OR window_started_at <= ?)`,
+  ).bind(now - LOGIN_WINDOW_SECONDS, now - REGISTER_WINDOW_SECONDS)
     .run();
 }
 
@@ -462,18 +501,36 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
   const user = await authenticateRequest(req, env);
   if (!user) throw new AuthError(401, 'unauthorized', 'unauthorized');
   const row = await env.DB.prepare(
-    'SELECT id, email, plan, subscription_status, bytes_used FROM users WHERE id = ?',
+    'SELECT id, email, plan, ai_addon, subscription_status, stripe_customer_id, bytes_used FROM users WHERE id = ?',
   )
     .bind(user.userId)
-    .first<Pick<UserRow, 'id' | 'email' | 'plan' | 'subscription_status' | 'bytes_used'>>();
+    .first<Pick<UserRow, 'id' | 'email' | 'plan' | 'ai_addon' | 'subscription_status' | 'stripe_customer_id' | 'bytes_used'>>();
   if (!row) throw new AuthError(401, 'unauthorized', 'unauthorized');
+  const plan = row.plan && Object.prototype.hasOwnProperty.call(PLAN_MONTHLY_SYNC_LIMIT, row.plan)
+    ? row.plan
+    : null;
+  const aiAddon = row.ai_addon === 1;
+  const usage = plan === null ? null : await env.DB.prepare(
+    `SELECT sync_count FROM sync_usage
+     WHERE user_id = ? AND month_key = strftime('%Y-%m', 'now')`,
+  ).bind(user.userId).first<{ sync_count: number }>();
   return Response.json({
     userId: row.id,
     email: row.email,
     plan: row.plan,
     subscriptionStatus: row.subscription_status,
     usage: { bytesUsed: row.bytes_used, quotaBytes: quotaFor(row.plan) },
-  });
+    billing: {
+      portalAvailable: typeof row.stripe_customer_id === 'string' && row.stripe_customer_id.trim().length > 0,
+    },
+    limits: {
+      monthlySyncLimit: plan === null ? null : PLAN_MONTHLY_SYNC_LIMIT[plan],
+      syncsUsedThisMonth: usage?.sync_count ?? 0,
+      aiAddon,
+      llmEnabled: Boolean(env.OPENAI_API_KEY?.trim()) && llmMonthlyBudgetMicroUsd(plan, aiAddon) > 0 &&
+        isSubscriptionUsable(row.subscription_status),
+    },
+  } satisfies MeResponse & { billing: { portalAvailable: boolean } });
 }
 
 type CancelStripeSubscriptions = (userId: string, env: Env) => Promise<void>;
@@ -609,31 +666,45 @@ export async function authenticate(req: Request, env: Env): Promise<AuthedUser |
   return authenticateRequest(req, env);
 }
 
+export interface InternalSubscriptionRecord extends SubscriptionRecord {
+  stripeSubscriptionId: string | null;
+}
+
 export interface InternalSubscriptionStore extends SubscriptionStore {
-  getStripeSubscriptionId(userId: string): Promise<string | null>;
-  updateStripeSubscriptionId(userId: string, subscriptionId: string | null): Promise<void>;
+  get(userId: string): Promise<InternalSubscriptionRecord | null>;
+  findByStripeCustomerId(customerId: string): Promise<InternalSubscriptionRecord | null>;
+  applyStripeSubscription(
+    userId: string,
+    subscriptionId: string,
+    state: {
+      plan?: PlanId;
+      aiAddon?: boolean;
+      status: SubscriptionRecord['status'];
+      stripeCustomerId: string | null;
+      currentPeriodEnd: string | null;
+    },
+    expectedSubscriptionId: string | null,
+  ): Promise<boolean>;
 }
 
 export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
-  const find = async (where: 'id' | 'stripe_customer_id', value: string): Promise<SubscriptionRecord | null> => {
+  const find = async (where: 'id' | 'stripe_customer_id', value: string): Promise<InternalSubscriptionRecord | null> => {
     const row = await env.DB.prepare(
-      `SELECT id, plan, subscription_status, stripe_customer_id, current_period_end FROM users WHERE ${where} = ?`,
+      `SELECT id, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end, stripe_subscription_id
+       FROM users WHERE ${where} = ?`,
     )
       .bind(value)
-      .first<{
-        id: string;
-        plan: PlanId | null;
-        subscription_status: SubscriptionRecord['status'];
-        stripe_customer_id: string | null;
-        current_period_end: string | null;
-      }>();
+      .first<Pick<UserRow, 'id' | 'plan' | 'ai_addon' | 'subscription_status' | 'stripe_customer_id' |
+        'current_period_end' | 'stripe_subscription_id'>>();
     if (!row) return null;
     return {
       userId: row.id,
       plan: row.plan,
+      aiAddon: row.ai_addon === 1,
       status: row.subscription_status,
       stripeCustomerId: row.stripe_customer_id,
       currentPeriodEnd: row.current_period_end,
+      stripeSubscriptionId: row.stripe_subscription_id,
     };
   };
 
@@ -647,6 +718,7 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
     async update(userId, patch) {
       const fields: Array<[keyof typeof patch, string]> = [
         ['plan', 'plan'],
+        ['aiAddon', 'ai_addon'],
         ['status', 'subscription_status'],
         ['stripeCustomerId', 'stripe_customer_id'],
         ['currentPeriodEnd', 'current_period_end'],
@@ -659,7 +731,7 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
       }
 
       const assignments = changed.map(([, column]) => `${column} = ?`).join(', ');
-      const values = changed.map(([key]) => patch[key]);
+      const values = changed.map(([key]) => key === 'aiAddon' ? Number(patch.aiAddon) : patch[key]);
       const result = await env.DB.prepare(`UPDATE users SET ${assignments} WHERE id = ?`)
         .bind(...values, userId)
         .run();
@@ -669,17 +741,25 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
       const row = await env.DB.prepare('SELECT email FROM users WHERE id = ?').bind(userId).first<{ email: string }>();
       return row?.email ?? null;
     },
-    async getStripeSubscriptionId(userId) {
-      const row = await env.DB.prepare('SELECT stripe_subscription_id FROM users WHERE id = ?')
-        .bind(userId)
-        .first<{ stripe_subscription_id: string | null }>();
-      return row?.stripe_subscription_id ?? null;
-    },
-    async updateStripeSubscriptionId(userId, subscriptionId) {
-      const result = await env.DB.prepare('UPDATE users SET stripe_subscription_id = ? WHERE id = ?')
-        .bind(subscriptionId, userId)
-        .run();
-      if (result.meta.changes === 0) throw new Error('user does not exist');
+    async applyStripeSubscription(userId, subscriptionId, state, expectedSubscriptionId) {
+      const ended = state.status === 'canceled';
+      const result = await env.DB.prepare(
+        `UPDATE users
+         SET plan = COALESCE(?1, plan), subscription_status = ?2, stripe_subscription_id = ?3,
+             stripe_customer_id = COALESCE(CASE WHEN ?3 IS NULL THEN stripe_customer_id END, ?4, stripe_customer_id),
+             current_period_end = ?5, ai_addon = COALESCE(?6, ai_addon)
+         WHERE id = ?7 AND deletion_started_at IS NULL AND stripe_subscription_id IS ?8`,
+      ).bind(
+        ended ? 'free' : state.plan ?? null,
+        ended ? 'active' : state.status,
+        ended ? null : subscriptionId,
+        state.stripeCustomerId,
+        ended ? null : state.currentPeriodEnd,
+        ended ? 0 : state.aiAddon === undefined ? null : Number(state.aiAddon),
+        userId,
+        expectedSubscriptionId,
+      ).run();
+      return result.meta.changes === 1;
     },
   };
 }

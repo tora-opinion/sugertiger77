@@ -49,6 +49,9 @@
     bad_credentials: 'メールアドレスかパスワードが違います。',
     subscription_inactive: 'プランが有効ではありません。アカウントからプランを選んでください。',
     quota_exceeded: '容量の上限に達しました。プランを上げるか、保存対象を減らしてください。',
+    sync_limit_exceeded: 'Free プランの同期は月1回までです。今月分は使い切りました。プランを上げるか、来月までお待ちください。',
+    billing_unavailable: '支払いの受付を準備中です。しばらくしてからお試しください（保存済みのデータはそのまま使えます）。',
+    plan_not_allowed: 'AI分類は別オプションです（月 ¥300。Plus 以上のプランで追加できます）。',
     network: 'サーバーに接続できません。通信状況を確認してください。',
     cancelled: '中断しました。',
     busy: '別の処理が実行中です。終わってからやり直してください。',
@@ -134,7 +137,28 @@
     document.getElementById('navQuota').textContent = a && a.usage.quotaBytes ? fmtSize(a.usage.quotaBytes) : '';
     document.getElementById('navVersion').textContent = state.appInfo ? `バージョン ${state.appInfo.version}` : '';
   }
-  const planName = (p) => ({ basic: 'Basic', plus: 'Plus', pro: 'Pro' }[p] ?? String(p));
+  // 価格・容量は packages/r2-vault/contracts の PLAN_PRICE_JPY / PLAN_QUOTA_BYTES と一致させること（レンダラーは契約を import できないため表示用に複製）
+  const PLANS = [
+    { id: 'free', name: 'Free', price: 0, cap: '5 GB', feats: ['同期は月1回まで'] },
+    { id: 'plus', name: 'Plus', price: 500, cap: '100 GB', feats: ['同期は無制限', '容量が足りなくなったら上位プランへ'] },
+    { id: 'pro', name: 'Pro', price: 2480, cap: '500 GB', feats: ['同期は無制限'], pick: true },
+    { id: 'ultra', name: 'Ultra', price: 9800, cap: '2 TB', feats: ['同期は無制限'] },
+  ];
+  // AI分類オプションの価格は contracts の AI_ADDON_PRICE_JPY と一致させること（表示用に複製）
+  const AI_ADDON_JPY = 300;
+  const planName = (p) => (PLANS.find((x) => x.id === p) || {}).name ?? String(p);
+  const fmtYen = (n) => (n === 0 ? '無料' : `¥${n.toLocaleString('ja-JP')}`);
+  // Stripe の有料契約を持っているか（Free は Stripe を通さない）
+  const hasPaidPlan = () => !!state.account && !!state.account.plan && state.account.plan !== 'free'
+    && ['active', 'trialing', 'past_due'].includes(state.account.subscriptionStatus);
+  // Free の今月の同期を使い切ったか
+  const freeSyncUsedUp = () => {
+    const a = state.account;
+    const l = a && a.limits;
+    // plan が free のときだけ判定する（plan が null や旧サーバーの応答で 0 >= 0 と誤判定しない）
+    return !!a && a.plan === 'free' && !!l && typeof l.monthlySyncLimit === 'number' && l.monthlySyncLimit > 0
+      && l.syncsUsedThisMonth >= l.monthlySyncLimit;
+  };
   const subscriptionOk = () => !!state.account && ['active', 'trialing'].includes(state.account.subscriptionStatus);
 
   function render() {
@@ -234,7 +258,10 @@
     const used = a ? a.usage.bytesUsed : 0;
     const quota = a ? a.usage.quotaBytes : 0;
     const pct = quota > 0 ? Math.min(100, (used / quota) * 100) : 0;
-    const banner = !a || subscriptionOk() ? '' : `<div class="banner"><div class="grow"><b>プランが有効ではありません。</b> バックアップを始めるには、プランを選んでください。</div><a class="btn primary" href="#/account">プランを選ぶ</a></div>`;
+    const banner = !a ? ''
+      : !subscriptionOk() ? `<div class="banner"><div class="grow"><b>プランが有効ではありません。</b> バックアップを始めるには、プランを選んでください。</div><a class="btn primary" href="#/account">プランを選ぶ</a></div>`
+      : freeSyncUsedUp() ? `<div class="banner"><div class="grow"><b>今月の同期は使い切りました。</b> Free プランは月1回までです。続けて保存するには、プランを上げてください（Plus は月 ¥500 から）。</div><a class="btn primary" href="#/account">プランを見る</a></div>`
+      : '';
     const lastLine = last
       ? `${fmtDate(last.finishedAt)} に完了（${fmtNum(last.uploaded)} 件を保存${last.failed.length ? `、失敗 ${fmtNum(last.failed.length)} 件` : ''}）`
       : 'まだバックアップしていません';
@@ -363,15 +390,68 @@
   }
 
   // ───────── アカウント ─────────
+  function planCard(p, cur) {
+    const isCur = cur === p.id;
+    const paid = hasPaidPlan();
+    // 契約中の有料プランの変更・解約はブラウザの管理画面（Stripe）で行う。Free／未契約／解約済みの人だけここから申し込める
+    let action;
+    if (isCur) action = '<span class="plan-tag">現在のプラン</span>';
+    else if (p.id === 'free') action = '';
+    else if (paid) action = '';
+    else action = `<button class="btn ${p.pick ? 'primary' : ''}" type="button" data-action="billing-checkout" data-plan="${p.id}">${esc(p.name)} にする</button>`;
+    return `<article class="plan-card${isCur ? ' current' : ''}${p.pick ? ' featured' : ''}" aria-label="${esc(p.name)} プラン">
+      ${p.pick && !isCur ? '<span class="plan-flag">おすすめ</span>' : ''}
+      <h3>${esc(p.name)}</h3>
+      <p class="plan-price"><span class="num">${esc(fmtYen(p.price))}</span>${p.price ? '<small> /月</small>' : ''}</p>
+      <p class="plan-cap">${esc(p.cap)}</p>
+      <ul>${p.feats.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
+      <div class="plan-action">${action}</div>
+    </article>`;
+  }
+
+  // AI分類は有料プランに含まれない別オプション。契約中の有料プラン(Plus以上)の人だけ追加・解約でき、
+  // まだ有料プランが無い人はプランの申し込みと一緒に申し込める。
+  function aiAddonCard() {
+    const a = state.account;
+    const l = a && a.limits;
+    const on = !!(l && l.aiAddon);
+    const canToggle = !!a && a.plan && a.plan !== 'free' && subscriptionOk();
+    let body;
+    if (canToggle) {
+      body = on
+        ? `<p>契約中です（月 ¥${AI_ADDON_JPY}）。</p><div class="row" style="margin-top:10px"><button class="btn" type="button" data-action="ai-addon" data-enabled="0">AIオプションをやめる</button></div>`
+        : `<div class="row"><button class="btn primary" type="button" data-action="ai-addon" data-enabled="1">AIオプションを追加（月 ¥${AI_ADDON_JPY}）</button></div>`;
+    } else if ((a && a.plan === 'free') || !hasPaidPlan()) {
+      body = `<label class="check"><input type="checkbox" id="aiWith"><span><span class="t">プランを申し込むときに、AIオプションも一緒に申し込む（月 +¥${AI_ADDON_JPY}）</span><br><span class="d">Plus 以上のプランが必要です。あとから追加・やめることもできます。</span></span></label>`;
+    } else {
+      body = '<p class="sub">支払いが確認できるまで、オプションは変更できません。</p>';
+    }
+    return `<section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>AI分類オプション</h2><span class="hint">月 ¥${AI_ADDON_JPY}（税込）</span></div>
+      <p class="sub" style="margin-bottom:12px">ゲームのデータか不要なキャッシュか、判断がつきにくいファイルをAIが仕分けて、保存しすぎ・取りこぼしを減らします。AIに送るのは拡張子・サイズ・フォルダーの場所だけで、<b>ファイルの中身もファイル名も送りません</b>。使わなくても、迷ったファイルは安全のため保存されます。追加した日から日割りで請求し、月の途中でやめても返金はありません（AIの月間枠も、払った日数分だけ付きます）。</p>
+      ${body}</section>`;
+  }
+
   function viewAccount() {
     const a = state.account;
     const st = a ? a.subscriptionStatus : 'none';
     const stLabel = { none: '未契約', trialing: 'お試し中', active: '有効', past_due: '支払いに問題があります', canceled: '解約済み' }[st] ?? st;
+    const l = a && a.limits;
+    const syncLine = l && a.plan ? (l.monthlySyncLimit === null ? '無制限' : `今月 ${fmtNum(l.syncsUsedThisMonth)} / ${fmtNum(l.monthlySyncLimit)} 回`) : '—';
+    const quota = a ? a.usage.quotaBytes : 0;
+    const pct = a && quota > 0 ? Math.min(100, (a.usage.bytesUsed / quota) * 100) : 0;
+    const curId = a && a.plan && ['active', 'trialing', 'past_due'].includes(st) ? a.plan : null;
     return `<div class="page-head"><div><h1>アカウント</h1></div></div>
-      <section class="card card-pad"><dl class="kv"><dt>メール</dt><dd>${esc(state.session.email)}</dd><dt>プラン</dt><dd>${a && a.plan ? esc(planName(a.plan)) : '未契約'}</dd><dt>状態</dt><dd>${esc(stLabel)}</dd><dt>使用量</dt><dd>${a ? `${fmtSize(a.usage.bytesUsed)}${a.usage.quotaBytes ? ` / ${fmtSize(a.usage.quotaBytes)}` : ''}` : '—'}</dd></dl></section>
+      <section class="card card-pad"><dl class="kv"><dt>メール</dt><dd>${esc(state.session.email)}</dd><dt>プラン</dt><dd>${a && a.plan ? esc(planName(a.plan)) : '未契約'}</dd><dt>状態</dt><dd>${esc(stLabel)}</dd><dt>使用量</dt><dd>${a ? `${fmtSize(a.usage.bytesUsed)}${quota ? ` / ${fmtSize(quota)}（${pct.toFixed(1)}%）` : ''}` : '—'}</dd><dt>同期</dt><dd>${esc(syncLine)}</dd><dt>AI分類</dt><dd>${l ? (l.aiAddon ? 'オプション契約中' : '未契約（月 ¥' + AI_ADDON_JPY + ' のオプション）') : '—'}</dd></dl></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>プラン</h2></div>
-        <div class="row">${subscriptionOk() || st === 'past_due' ? '<button class="btn" type="button" data-action="billing-portal">支払い・プランの管理（ブラウザ）</button>' : ['basic', 'plus', 'pro'].map((p) => `<button class="btn ${p === 'plus' ? 'primary' : ''}" type="button" data-action="billing-checkout" data-plan="${p}">${planName(p)} を選ぶ</button>`).join('')}</div>
-        <p class="sub" style="margin-top:10px">支払いの画面はブラウザで開きます。</p></section>
+        <div class="plan-grid">${PLANS.map((p) => planCard(p, curId)).join('')}</div>
+        ${st === 'past_due' ? '<p class="sub" style="margin-top:12px;color:var(--review)">支払いが確認できていません。支払い方法を更新すると、バックアップを再開できます（保存済みのデータは今も取り出せます）。</p>' : ''}
+        ${hasPaidPlan()
+          ? '<div class="row" style="margin-top:14px"><button class="btn" type="button" data-action="billing-portal">支払い・プランの変更・解約（ブラウザ）</button></div>'
+          : (a && a.billing && a.billing.portalAvailable
+            ? '<div class="row" style="margin-top:14px;align-items:center;gap:10px;flex-wrap:wrap"><button class="btn" type="button" data-action="billing-portal">支払いと契約の確認（ブラウザ）</button><span class="sub">申し込みの途中でやめた、表示と契約が違う、などのときはこちらから確認できます。</span></div>'
+            : '')}
+        <p class="sub" style="margin-top:10px">金額は税込。容量がいっぱいになると、それ以上は保存できません（既存のデータは消えません）。有料プランを解約すると Free に戻ります。支払いの画面はブラウザで開きます。</p></section>
+      ${aiAddonCard()}
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>ログアウト</h2></div>
         <p class="sub" style="margin-bottom:10px">この端末の鍵は残ります。再ログインするとすぐ使えます。</p><button class="btn" type="button" data-action="signout">ログアウト</button></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>退会（全データを削除）</h2></div>
@@ -448,8 +528,19 @@
       // 最後の1つを外しても「すべてのドライブ」へ勝手に広げない（対象が広がるのは意図しないアップロードになる）
       await saveConfig({ roots: next });
     }
+    else if (act === 'ai-addon') {
+      const enabled = t.dataset.enabled === '1';
+      t.disabled = true; // 課金に関わる操作なので二重送信を避ける
+      const r = await guard(() => api.setAiAddon(enabled));
+      if (!r.ok) { t.disabled = false; return toast(errText(r.error)); }
+      await refreshAccount(); render();
+      toast(enabled ? 'AIオプションを追加しました。' : 'AIオプションをやめました。');
+    }
     else if (act === 'billing-checkout' || act === 'billing-portal') {
-      const r = await guard(() => api.getBillingUrl(act === 'billing-checkout' ? 'checkout' : 'portal', t.dataset.plan));
+      const withAi = act === 'billing-checkout' && !!(document.getElementById('aiWith') || {}).checked;
+      const r = await guard(() => (act === 'billing-checkout'
+        ? api.getBillingUrl('checkout', t.dataset.plan, { aiAddon: withAi })
+        : api.getBillingUrl('portal')));
       if (!r.ok) return toast(errText(r.error));
       const o = await guard(() => api.openExternal(r.value));
       toast(o.ok ? 'ブラウザで支払い画面を開きました。完了したらこの画面に戻ってください。' : errText(o.error));
