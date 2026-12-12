@@ -70,7 +70,7 @@ it.each([
   const upstream = vi.fn<typeof fetch>(async (input, init) => {
     upstreamBody = await new Request(input, init).text();
     return Response.json({
-      status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 2 },
+      status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
     });
   });
   vi.stubGlobal('fetch', upstream);

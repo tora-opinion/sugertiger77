@@ -110,14 +110,37 @@ export function makeRouterHarness(): RouterHarness {
       setup.db.llmCache.add(String(cacheKey));
       return result([], 1);
     }
+    if (normalized.startsWith('select users.plan, users.subscription_status, users.deletion_started_at')) {
+      // 本物: users LEFT JOIN llm_usage（予約が拒否された理由の分類用）
+      const [userId, monthKey] = values;
+      const user = setup.db.users.get(String(userId));
+      if (!user) return result();
+      const row = llmUsage.get(`${String(userId)}\0${String(monthKey)}`);
+      return result([{
+        plan: user.plan,
+        subscription_status: user.subscription_status,
+        deletion_started_at: user.deletion_started_at,
+        monthly_cost_microusd: row?.monthly_cost_microusd ?? 0,
+      }]);
+    }
     if (normalized.startsWith('insert into llm_usage')) {
-      const [userId, monthKey, minuteKeyValue, now, cost, budget, minuteLimit] = values;
+      const [userId, monthKey, minuteKeyValue, now, cost, budget, minuteLimit, plan] = values;
       const key = `${String(userId)}\0${String(monthKey)}`;
+      // 本物の SQL と同じく、予約時点の users（プラン一致・購読有効・削除中でない）を確認する
+      const user = setup.db.users.get(String(userId));
+      if (!user || user.plan !== plan || !['active', 'trialing'].includes(user.subscription_status)
+        || user.deletion_started_at !== null) {
+        return result();
+      }
       const prior = llmUsage.get(key);
       const minuteKey = String(minuteKeyValue);
       const monthlyCost = (prior?.monthly_cost_microusd ?? 0) + Number(cost);
       const sameMinute = prior?.minute_key === minuteKey;
-      if (prior && (monthlyCost > Number(budget) || (sameMinute && prior.minute_count >= Number(minuteLimit)))) {
+      // 本物の SQL と同じく: 予算0は不可、予算超過・同一分の上限・古い分への巻き戻りは予約しない
+      if (Number(budget) <= 0 || Number(cost) > Number(budget)) return result();
+      if (prior && (monthlyCost > Number(budget)
+        || (sameMinute && prior.minute_count >= Number(minuteLimit))
+        || prior.minute_key > minuteKey)) {
         return result();
       }
       const minuteCount = sameMinute ? prior.minute_count + 1 : 1;
