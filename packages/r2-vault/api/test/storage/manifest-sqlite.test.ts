@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -166,6 +166,81 @@ async function completeMultipart({ bucket, post }: Awaited<ReturnType<typeof mak
 
 const firstKey = 'manifest-abcdefghijklmnop.enc';
 const secondKey = 'manifest-qrstuvwxyzABCDEF.enc';
+
+it('releases an abandoned manifest reservation on real SQLite before enforcing the staging allowance', async () => {
+  const h = await makeHarness();
+  const oldKey = 'manifest-aaaaaaaaaaaaaaaa.enc';
+  const newKey = 'manifest-bbbbbbbbbbbbbbbb.enc';
+  const oldSize = Math.floor(MANIFEST_QUOTA_ALLOWANCE_BYTES * 34 / 64);
+  const newSize = Math.floor(MANIFEST_QUOTA_ALLOWANCE_BYTES * 33 / 64);
+  const now = new Date(Date.now() - 2 * 3_600_000).toISOString();
+  const expiresAt = new Date(Date.now() - 3_600_000).toISOString();
+  h.sqlite.prepare(
+    `INSERT INTO upload_reservations (user_id, object_key, reserved_size, created_at, expires_at, id, put_started_at, put_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(h.userId, oldKey, oldSize, now, expiresAt, randomUUID(), now, now);
+  h.bucket.objects.set(`u/${h.userId}/${oldKey}`, { size: oldSize, uploaded: new Date() });
+
+  const blocked = await h.post('upload-urls', { objects: [{ objectKey: newKey, size: newSize }] });
+  expect(blocked.status).toBe(413);
+  const cleanup = await h.post('commit', { uploaded: [], deleted: [oldKey], deleteBaseVersion: 0 });
+  expect(cleanup.status).toBe(200);
+  expect(h.sqlite.prepare('SELECT object_key FROM upload_reservations WHERE user_id = ? AND object_key = ?').all(h.userId, oldKey)).toEqual([]);
+  expect(h.bucket.objects.has(`u/${h.userId}/${oldKey}`)).toBe(false);
+  const replacement = await h.post('upload-urls', { objects: [{ objectKey: newKey, size: newSize }] });
+  expect(replacement.status).toBe(200);
+});
+
+it('keeps an adopted manifest reservation protected on real SQLite', async () => {
+  const h = await makeHarness();
+  h.sqlite.prepare("UPDATE users SET plan = 'pro' WHERE id = ?").run(h.userId);
+  await h.upload(firstKey, 4);
+  const generation = h.sqlite.prepare(
+    `SELECT object_key, reserved_size, created_at, expires_at, id, put_started_at, put_at
+     FROM upload_reservations WHERE user_id = ? AND object_key = ?`,
+  ).get(h.userId, firstKey) as {
+    object_key: string; reserved_size: number; created_at: string; expires_at: string;
+    id: string | null; put_started_at: string | null; put_at: string | null;
+  };
+  expect((await h.commit(firstKey)).status).toBe(200);
+  await h.upload(secondKey, 5);
+  expect((await h.commit(secondKey, 1)).status).toBe(200);
+
+  h.sqlite.prepare(
+    `INSERT INTO upload_reservations (user_id, object_key, reserved_size, created_at, expires_at, id, put_started_at, put_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(h.userId, generation.object_key, generation.reserved_size, generation.created_at, generation.expires_at,
+    generation.id, generation.put_started_at, generation.put_at);
+  h.bucket.objects.set(`u/${h.userId}/${firstKey}`, { size: 4, uploaded: new Date() });
+  const cleanup = await h.post('commit', { uploaded: [], deleted: [firstKey], deleteBaseVersion: 2 });
+
+  expect(cleanup.status).toBe(200);
+  expect(h.sqlite.prepare('SELECT object_key FROM upload_reservations WHERE user_id = ? AND object_key = ?').all(h.userId, firstKey))
+    .toEqual([{ object_key: firstKey }]);
+  expect(h.bucket.objects.has(`u/${h.userId}/${firstKey}`)).toBe(true);
+});
+
+it('fences a concurrent publication after cancellation removes its reservation on real SQLite', async () => {
+  const h = await makeHarness();
+  await h.upload(firstKey, 4);
+  const head = h.bucket.head.bind(h.bucket);
+  let cancellation: Promise<Response> | undefined;
+  vi.spyOn(h.bucket, 'head').mockImplementation(async (key) => {
+    const object = await head(key);
+    if (key === `u/${h.userId}/${firstKey}` && cancellation === undefined) {
+      cancellation = h.post('commit', { uploaded: [], deleted: [firstKey], deleteBaseVersion: 0 });
+      expect((await cancellation).status).toBe(200);
+    }
+    return object;
+  });
+
+  const publication = await h.commit(firstKey);
+
+  expect(publication.status).toBe(409);
+  expect(h.manifest()).toBeUndefined();
+  expect(h.sqlite.prepare('SELECT object_key FROM upload_reservations WHERE user_id = ? AND object_key = ?').all(h.userId, firstKey)).toEqual([]);
+  expect(h.bucket.objects.has(`u/${h.userId}/${firstKey}`)).toBe(false);
+});
 
 it.each(['adoption first', 'deletion first'] as const)('fences a stale sync process after lock takeover (%s)', async (order) => {
   const h = await makeSyncHarness();

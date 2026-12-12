@@ -280,7 +280,8 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
         adoptions.set(state.manifestVersion, manifest.stagingKey);
         return { usage: { bytesUsed: 0, quotaBytes: 1 }, manifest: { status: 'applied', version: state.manifestVersion } };
       }
-      if (deleteBaseVersion === undefined && deleted.some((key) => /^[A-Za-z0-9_-]{43}$/.test(key))) {
+      if (deleteBaseVersion === undefined && deleted.some((key) =>
+        /^[A-Za-z0-9_-]{43}$/.test(key) || isManifestStagingKey(key))) {
         throw new VaultApiError('invalid_request', 'version object deletion requires a manifest version', 409);
       }
       if (deleteBaseVersion !== undefined && deleteBaseVersion !== state.manifestVersion) {
@@ -682,6 +683,11 @@ describe('createApiClient', () => {
     });
     expect(result).toMatchObject({ manifest: { status: 'applied', version: 4 } });
     await expect(client.commit(['manifest.enc'], [])).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(client.commit([], ['manifest-abcdefghijklmnop.enc'])).rejects.toMatchObject({ code: 'invalid_request' });
+    await expect(client.commit([], ['manifest-abcdefghijklmnop.enc'], undefined, 3)).resolves.toMatchObject({
+      manifest: { status: 'applied', version: 4 },
+    });
+    expect(requests[1]).toEqual({ uploaded: [], deleted: ['manifest-abcdefghijklmnop.enc'], deleteBaseVersion: 3 });
 
     for (const length of [16, 64]) {
       await expect(client.commit([], [], { stagingKey: `manifest-${'a'.repeat(length)}.enc`, baseVersion: 0 })).resolves.toMatchObject({
@@ -1986,9 +1992,10 @@ describe('createSyncEngine', () => {
       expect(Object.keys(result.manifest.entries)).toEqual([b]);
       expect(storage.state.manifestVersion).toBe(1);
       expect(storage.commits.some(({ manifest }) => manifest?.stagingKey === original.stagingKey)).toBe(false);
-      expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual(fenced ? [key] : []);
+      expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual(fenced ? [key, original.stagingKey] : []);
       expect(storage.objects.has(key)).toBe(!fenced);
-      expect((await stateStore.load()).unpublishedUploads).toEqual(fenced ? undefined : [[key, 0]]);
+      expect(storage.objects.has(original.stagingKey)).toBe(!fenced);
+      expect((await stateStore.load()).unpublishedUploads).toEqual(fenced ? undefined : [[key, 0], [original.stagingKey, null]]);
       if (fenced) {
         expect(storage.state.deletionEpoch).toBe(1);
         await expect(storage.api.commit([], [], original)).rejects.toMatchObject({ status: 409 });
@@ -2026,14 +2033,17 @@ describe('createSyncEngine', () => {
         return commit(uploaded, deleted, manifest, deleteBaseVersion);
       };
       const result = await restart().run([await candidate(b)], undefined, options(b));
-      expect(result.failed).toEqual([{ path: key, error: expect.stringContaining('storage state changed') }]);
+      expect(result.failed).toEqual([
+        { path: key, error: expect.stringContaining('storage state changed') },
+        { path: original.stagingKey, error: expect.stringContaining('storage state changed') },
+      ]);
       expect(result.manifest.entries[a]?.objectKey).toBe(key);
       expect(result.manifest.entries[b]).toBeDefined();
       expect(storage.objects.has(key)).toBe(true);
     });
 
     it('can still reclaim A after its deletion failed and the response for B was lost at the same base version', async () => {
-      const { b, key, storage, options, restart } = await interruptFirstBackup();
+      const { b, key, original, storage, options, restart } = await interruptFirstBackup();
       const commit = storage.api.commit;
       storage.api.commit = async (uploaded, deleted, manifest, deleteBaseVersion) => {
         if (deleted.length) throw new Error('Cleanup offline');
@@ -2043,7 +2053,7 @@ describe('createSyncEngine', () => {
       };
       const scan = [await candidate(b)];
       const interrupted = await restart().run(scan, undefined, options(b));
-      expect(interrupted.failed.map(({ path }) => path)).toEqual([key, MANIFEST_OBJECT_KEY]);
+      expect(interrupted.failed.map(({ path }) => path)).toEqual([key, original.stagingKey, MANIFEST_OBJECT_KEY]);
       expect(storage.objects.has(key)).toBe(true);
       storage.api.commit = commit;
       const result = await restart().run(scan, undefined, options(b));

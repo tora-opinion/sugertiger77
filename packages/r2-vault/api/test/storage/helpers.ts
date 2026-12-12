@@ -255,6 +255,18 @@ export function makeStorageEnv() {
       return result(protectedKey ? [{ protected: 1 }] : []);
     }
 
+    if (normalized.startsWith('select object_key, reserved_size, id, created_at, put_started_at, put_at, expires_at from upload_reservations')) {
+      const [userIdValue, keysJson] = values;
+      const userId = String(userIdValue);
+      const keys = new Set(JSON.parse(String(keysJson)) as string[]);
+      return result([...reservations.values()]
+        .filter((row) => row.user_id === userId && keys.has(row.object_key) && row.put_at != null
+          && manifestStates.get(userId)?.object_key !== row.object_key
+          && ![...manifestAdoptions.entries()].some(([compound, adoption]) =>
+            compound.startsWith(`${userId}\0`) && adoption.object_key === row.object_key))
+        .map(reservationRow));
+    }
+
     if (normalized.startsWith('select object_key, reserved_size, id, created_at, put_at')) {
       const [userId, keysJson, activeAt] = values;
       const keys = new Set(JSON.parse(String(keysJson)) as string[]);
@@ -434,14 +446,31 @@ export function makeStorageEnv() {
         return result();
       }
       const generations = normalized.includes('json_extract(item.value');
-      const entries = JSON.parse(String(keysJson)) as Array<string | { object_key: string; id: string | null; created_at: string }>;
+      const entries = JSON.parse(String(keysJson)) as Array<string | {
+        object_key: string;
+        reserved_size?: number;
+        id: string | null;
+        created_at: string;
+        put_started_at?: string | null;
+        put_at?: string | null;
+        expires_at?: string;
+      }>;
       const removed: Array<{ object_key: string }> = [];
+      const completionRequired = normalized.includes('and upload_reservations.put_at is not null');
       for (const [key, reservation] of reservations) {
         const matches = entries.some((entry) => typeof entry === 'string'
           ? !generations && entry === reservation.object_key
           : generations && entry.object_key === reservation.object_key
-            && entry.id === (reservation.id ?? null) && entry.created_at === reservation.created_at);
-        if (reservation.user_id === userId && matches) {
+            && (entry.reserved_size === undefined || entry.reserved_size === reservation.reserved_size)
+            && entry.id === (reservation.id ?? null) && entry.created_at === reservation.created_at
+            && (entry.put_started_at === undefined || entry.put_started_at === (reservation.put_started_at ?? null))
+            && (entry.put_at === undefined || entry.put_at === (reservation.put_at ?? null))
+            && (entry.expires_at === undefined || entry.expires_at === reservation.expires_at));
+        const adoptionProtected = normalized.includes('manifest_adoptions')
+          && (manifestStates.get(userId)?.object_key === reservation.object_key
+            || [...manifestAdoptions.entries()].some(([adoptionKey, adoption]) =>
+              adoptionKey.startsWith(`${userId}\0`) && adoption.object_key === reservation.object_key));
+        if (reservation.user_id === userId && matches && (!completionRequired || reservation.put_at != null) && !adoptionProtected) {
           reservations.delete(key);
           removed.push({ object_key: reservation.object_key });
         }

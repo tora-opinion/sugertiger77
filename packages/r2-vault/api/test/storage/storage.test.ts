@@ -1183,6 +1183,105 @@ describe('storage endpoints', () => {
     expect(await errorJson(response)).toMatchObject({ error: { code: 'invalid_request' } });
   });
 
+  it('rejects an unfenced manifest staging key deletion', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const response = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [`manifest-${'a'.repeat(16)}.enc`],
+    });
+
+    expect(response?.status).toBe(409);
+  });
+
+  it('releases an abandoned manifest reservation so a replacement fits the staging allowance', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const mib = 1024 ** 2;
+    const oldKey = `manifest-${'a'.repeat(16)}.enc`;
+    const newKey = `manifest-${'b'.repeat(16)}.enc`;
+    const oldSize = 34 * mib;
+    const newSize = 33 * mib;
+    await reserveObject(setup, user.id, oldKey, oldSize);
+    const oldRow = setup.reservations.get(`${user.id}\0${oldKey}`)!;
+    const completedAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    oldRow.created_at = completedAt;
+    oldRow.put_started_at = completedAt;
+    oldRow.put_at = completedAt;
+    oldRow.expires_at = new Date(Date.now() - 3_600_000).toISOString();
+    setup.bucket.objects.set(`u/${user.id}/${oldKey}`, { size: oldSize, uploaded: new Date() });
+
+    const blocked = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: newKey, size: newSize }],
+    });
+    expect(blocked?.status).toBe(413);
+
+    const cleanup = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [oldKey], deleteBaseVersion: 0,
+    });
+    expect(cleanup?.status).toBe(200);
+    expect(setup.reservations.has(`${user.id}\0${oldKey}`)).toBe(false);
+    expect(setup.bucket.objects.has(`u/${user.id}/${oldKey}`)).toBe(false);
+
+    const replacement = await requestFor(setup, user.id, '/v1/storage/upload-urls', {
+      objects: [{ objectKey: newKey, size: newSize }],
+    });
+    expect(replacement?.status).toBe(200);
+  });
+
+  it('does not cancel a manifest staging reservation that was ever adopted', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const firstKey = `manifest-${'a'.repeat(16)}.enc`;
+    const secondKey = `manifest-${'b'.repeat(16)}.enc`;
+    await uploadObject(setup, user.id, firstKey, 4);
+    const abandonedRow = { ...setup.reservations.get(`${user.id}\0${firstKey}`)! };
+    expect((await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [], manifest: { stagingKey: firstKey, baseVersion: 0 },
+    }))?.status).toBe(200);
+    await uploadObject(setup, user.id, secondKey, 4);
+    expect((await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [], manifest: { stagingKey: secondKey, baseVersion: 1 },
+    }))?.status).toBe(200);
+
+    setup.bucket.objects.set(`u/${user.id}/${firstKey}`, { size: 4, uploaded: new Date() });
+    setup.reservations.set(`${user.id}\0${firstKey}`, abandonedRow);
+    const cleanup = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [firstKey], deleteBaseVersion: 2,
+    });
+
+    expect(cleanup?.status).toBe(200);
+    expect(setup.reservations.has(`${user.id}\0${firstKey}`)).toBe(true);
+    expect(setup.bucket.objects.has(`u/${user.id}/${firstKey}`)).toBe(true);
+  });
+
+  it('keeps a concurrent manifest publication from winning after cancellation removes its reservation', async () => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const stagingKey = `manifest-${'a'.repeat(16)}.enc`;
+    await uploadObject(setup, user.id, stagingKey, 4);
+    const head = setup.bucket.head.bind(setup.bucket);
+    let cancellation: Promise<Response | null> | undefined;
+    vi.spyOn(setup.bucket, 'head').mockImplementation(async (key) => {
+      const object = await head(key);
+      if (key === `u/${user.id}/${stagingKey}` && cancellation === undefined) {
+        cancellation = requestFor(setup, user.id, '/v1/storage/commit', {
+          uploaded: [], deleted: [stagingKey], deleteBaseVersion: 0,
+        });
+        expect((await cancellation)?.status).toBe(200);
+      }
+      return object;
+    });
+
+    const publication = await requestFor(setup, user.id, '/v1/storage/commit', {
+      uploaded: [], deleted: [], manifest: { stagingKey, baseVersion: 0 },
+    });
+
+    expect(publication?.status).toBe(409);
+    expect(setup.manifestStates.has(user.id)).toBe(false);
+    expect(setup.reservations.has(`${user.id}\0${stagingKey}`)).toBe(false);
+    expect(setup.bucket.objects.has(`u/${user.id}/${stagingKey}`)).toBe(false);
+  });
+
   it('caps staging across batches and upload modes without granting capacity to data keys', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser({ bytes_used: TEST_PLAN_QUOTA_BYTES.plus });
