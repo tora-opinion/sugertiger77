@@ -1,5 +1,5 @@
 // 司令塔が管理する共通仕様。CLI・デスクトップ・client 実装はこの型だけに依存する。変更が必要なら報告に書くこと。
-import type { MeResponse, PlanId, RetentionDays, SyncPlanItem, Verdict } from 'r2-vault-contracts';
+import type { MeResponse, PaidPlanId, RetentionDays, SyncPlanItem, Verdict } from 'r2-vault-contracts';
 
 /** 保存先ディレクトリ配下のファイルに永続化される設定（秘密情報は含めない） */
 export interface VaultConfig {
@@ -28,7 +28,13 @@ export interface SessionInfo {
   email: string;
 }
 
-export interface AccountInfo extends MeResponse {}
+export interface AccountInfo extends Omit<MeResponse, 'limits'> {
+  limits: {
+    monthlySyncLimit: number | null;
+    syncsUsedThisMonth: number;
+    llmEnabled: boolean;
+  };
+}
 
 export type BackupPhase = 'scan' | 'classify' | 'upload' | 'commit' | 'done';
 export interface ProgressEvent {
@@ -95,6 +101,8 @@ export type VaultErrorCode =
   | 'bad_credentials'
   | 'subscription_inactive'
   | 'quota_exceeded'
+  | 'sync_limit_exceeded'
+  | 'plan_not_allowed'
   | 'network'
   | 'cancelled'
   | 'busy'
@@ -141,7 +149,7 @@ export interface VaultService {
   restoreKeyFromPhrase(phrase: string): Promise<void>;
   getAccount(): Promise<AccountInfo>;
   /** Stripe の Checkout / カスタマーポータルのURLを返す（開くのは呼び出し側） */
-  getBillingUrl(kind: 'checkout' | 'portal', plan?: PlanId): Promise<string>;
+  getBillingUrl(kind: 'checkout' | 'portal', plan?: PaidPlanId): Promise<string>;
   /** 退会: パスワードで再認証し、全データを削除する。成功したらローカルのログイン状態・鍵も消す */
   deleteAccount(password: string): Promise<void>;
 
