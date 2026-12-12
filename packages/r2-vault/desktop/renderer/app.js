@@ -140,8 +140,8 @@
   const PLANS = [
     { id: 'free', name: 'Free', price: 0, cap: '5 GB', feats: ['同期は月1回まで', 'AI分類なし'] },
     { id: 'plus', name: 'Plus', price: 500, cap: '100 GB', feats: ['同期は無制限', 'AI分類なし', '容量が足りなくなったら上位プランへ'] },
-    { id: 'pro', name: 'Pro', price: 2480, cap: '500 GB', feats: ['同期は無制限', 'AI分類つき（月 $10 分まで）'], pick: true },
-    { id: 'ultra', name: 'Ultra', price: 9800, cap: '2 TB', feats: ['同期は無制限', 'AI分類つき（月 $50 分まで）'] },
+    { id: 'pro', name: 'Pro', price: 2480, cap: '500 GB', feats: ['同期は無制限', 'AI分類つき（通常の使い方なら十分な枠）'], pick: true },
+    { id: 'ultra', name: 'Ultra', price: 9800, cap: '2 TB', feats: ['同期は無制限', 'AI分類つき（Pro より多めの枠）'] },
   ];
   const planName = (p) => (PLANS.find((x) => x.id === p) || {}).name ?? String(p);
   const fmtYen = (n) => (n === 0 ? '無料' : `¥${n.toLocaleString('ja-JP')}`);
