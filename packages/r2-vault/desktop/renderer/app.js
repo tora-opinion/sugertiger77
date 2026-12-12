@@ -152,7 +152,9 @@
   const freeSyncUsedUp = () => {
     const a = state.account;
     const l = a && a.limits;
-    return !!l && l.monthlySyncLimit !== null && l.syncsUsedThisMonth >= l.monthlySyncLimit;
+    // plan が free のときだけ判定する（plan が null や旧サーバーの応答で 0 >= 0 と誤判定しない）
+    return !!a && a.plan === 'free' && !!l && typeof l.monthlySyncLimit === 'number' && l.monthlySyncLimit > 0
+      && l.syncsUsedThisMonth >= l.monthlySyncLimit;
   };
   const subscriptionOk = () => !!state.account && ['active', 'trialing'].includes(state.account.subscriptionStatus);
 
@@ -409,7 +411,7 @@
     const st = a ? a.subscriptionStatus : 'none';
     const stLabel = { none: '未契約', trialing: 'お試し中', active: '有効', past_due: '支払いに問題があります', canceled: '解約済み' }[st] ?? st;
     const l = a && a.limits;
-    const syncLine = l ? (l.monthlySyncLimit === null ? '無制限' : `今月 ${fmtNum(l.syncsUsedThisMonth)} / ${fmtNum(l.monthlySyncLimit)} 回`) : '—';
+    const syncLine = l && a.plan ? (l.monthlySyncLimit === null ? '無制限' : `今月 ${fmtNum(l.syncsUsedThisMonth)} / ${fmtNum(l.monthlySyncLimit)} 回`) : '—';
     const quota = a ? a.usage.quotaBytes : 0;
     const pct = a && quota > 0 ? Math.min(100, (a.usage.bytesUsed / quota) * 100) : 0;
     const curId = a && a.plan && ['active', 'trialing', 'past_due'].includes(st) ? a.plan : null;
@@ -417,8 +419,9 @@
       <section class="card card-pad"><dl class="kv"><dt>メール</dt><dd>${esc(state.session.email)}</dd><dt>プラン</dt><dd>${a && a.plan ? esc(planName(a.plan)) : '未契約'}</dd><dt>状態</dt><dd>${esc(stLabel)}</dd><dt>使用量</dt><dd>${a ? `${fmtSize(a.usage.bytesUsed)}${quota ? ` / ${fmtSize(quota)}（${pct.toFixed(1)}%）` : ''}` : '—'}</dd><dt>同期</dt><dd>${esc(syncLine)}</dd><dt>AI分類</dt><dd>${l ? (l.llmEnabled ? '使えます' : 'Pro 以上で使えます') : '—'}</dd></dl></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>プラン</h2></div>
         <div class="plan-grid">${PLANS.map((p) => planCard(p, curId)).join('')}</div>
+        ${st === 'past_due' ? '<p class="sub" style="margin-top:12px;color:var(--review)">支払いが確認できていません。支払い方法を更新すると、バックアップを再開できます（保存済みのデータは今も取り出せます）。</p>' : ''}
         ${hasPaidPlan() ? '<div class="row" style="margin-top:14px"><button class="btn" type="button" data-action="billing-portal">支払い・プランの変更・解約（ブラウザ）</button></div>' : ''}
-        <p class="sub" style="margin-top:10px">金額は税込。容量はいっぱいになると、それ以上は保存できません（既存のデータは消えません）。支払いの画面はブラウザで開きます。</p></section>
+        <p class="sub" style="margin-top:10px">金額は税込。容量がいっぱいになると、それ以上は保存できません（既存のデータは消えません）。有料プランを解約すると Free に戻ります。支払いの画面はブラウザで開きます。</p></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>ログアウト</h2></div>
         <p class="sub" style="margin-bottom:10px">この端末の鍵は残ります。再ログインするとすぐ使えます。</p><button class="btn" type="button" data-action="signout">ログアウト</button></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>退会（全データを削除）</h2></div>
