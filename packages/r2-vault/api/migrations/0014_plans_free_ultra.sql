@@ -10,8 +10,8 @@ CREATE TABLE users_new (
   password_hash TEXT NOT NULL,
   password_salt TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  plan TEXT CHECK (plan IS NULL OR plan IN ('free', 'plus', 'pro', 'ultra')),
-  subscription_status TEXT NOT NULL DEFAULT 'none'
+  plan TEXT DEFAULT 'free' CHECK (plan IS NULL OR plan IN ('free', 'plus', 'pro', 'ultra')),
+  subscription_status TEXT NOT NULL DEFAULT 'active'
     CHECK (subscription_status IN ('none', 'trialing', 'active', 'past_due', 'canceled')),
   stripe_customer_id TEXT UNIQUE,
   current_period_end TEXT,
