@@ -117,6 +117,7 @@ export type VaultErrorCode =
   | 'quota_exceeded'
   | 'sync_limit_exceeded'
   | 'plan_not_allowed'
+  | 'billing_unavailable'
   | 'network'
   | 'cancelled'
   | 'busy'

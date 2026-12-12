@@ -272,6 +272,7 @@ export type ApiErrorCode =
   | 'plan_not_allowed' // 現在のプランでは使えない機能（例: AI 分類（別オプション））
   | 'rate_limited'
   | 'llm_budget_exceeded'
+  | 'billing_unavailable' // 課金の設定（Stripe の Price など）が整っておらず、申込み・変更を受け付けられない
   | 'not_found'
   | 'internal';
 

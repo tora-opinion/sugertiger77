@@ -285,6 +285,7 @@ describe('billing', () => {
     [403, 'plan_not_allowed', 'plan_not_allowed'],
     [429, 'rate_limited', 'network'],
     [503, 'internal', 'network'],
+    [503, 'billing_unavailable', 'billing_unavailable'],
   ] as const)('maps HTTP %i without repeating the subscription change', async (status, code, expected) => {
     const { service, requests } = await billingClient(() => jsonResponse({ error: { code, message: 'request failed' } }, status));
     await expect(service.setAiAddon(true)).rejects.toMatchObject({ code: expected });

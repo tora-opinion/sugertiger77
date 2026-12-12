@@ -680,6 +680,7 @@ function serviceErrorText(code: VaultServiceError['code']): { message: string; n
     case 'quota_exceeded': return { message: '保存容量を超えています。', next: '不要なファイルを除外するか、プランを変更してください。', exitCode: 4 };
     case 'sync_limit_exceeded': return { message: 'Free は月1回まで。プランを上げるか来月まで待ってください。 r2vault billing checkout plus', exitCode: 4 };
     case 'plan_not_allowed': return { message: AI_ADDON_GUIDANCE, next: 'r2vault billing ai on', exitCode: 4 };
+    case 'billing_unavailable': return { message: '支払いの受付を準備中です（サーバー側の課金設定が未完了）。', next: 'しばらくしてから再実行してください。', exitCode: 4 };
     case 'network': return { message: 'ネットワークに接続できませんでした。', next: '接続を確認してから再実行してください。', exitCode: 5 };
     case 'cancelled': return { message: '処理を中断しました。', exitCode: 130 };
     case 'busy': return { message: '別の処理が実行中です。', next: '完了してから再実行してください。', exitCode: 1 };

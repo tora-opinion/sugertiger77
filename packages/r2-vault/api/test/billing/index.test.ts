@@ -555,8 +555,8 @@ describe('billing checkout and portal', () => {
       billingResponse(handler, request('/v1/billing/checkout', { plan: 'plus', aiAddon }), env);
     try {
       const failure = await checkout(true);
-      expect(failure.status).toBe(500);
-      expect(await json(failure)).toMatchObject({ error: { code: 'internal' } });
+      expect(failure.status).toBe(503);
+      expect(await json(failure)).toMatchObject({ error: { code: 'billing_unavailable' } });
       expect(fixture.calls.checkoutParams).toBeNull();
       expect(fixture.calls.subscriptionListParams).toEqual([]);
       expect((await checkout(false)).status).toBe(200);
@@ -933,9 +933,9 @@ describe('billing AI add-on', () => {
     const { env, fixture, toggle, update, stored } = setup();
     env.STRIPE_PRICE_AI = '';
     expect((await toggle(false)).status).toBe(200);
-    expect((await toggle(true)).status).toBe(500);
+    expect((await toggle(true)).status).toBe(503);
     env.STRIPE_PRICE_AI = 'price_pro';
-    expect((await toggle(true)).status).toBe(500);
+    expect((await toggle(true)).status).toBe(503);
     expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123', 'sub_123']);
     expect(update).not.toHaveBeenCalled();
     env.STRIPE_PRICE_AI = 'price_ai';
@@ -1038,7 +1038,7 @@ describe('billing AI add-on', () => {
     expect(stored()).toMatchObject({ plan: 'plus', ai_addon: 1 });
     expect((await toggle(false)).status).toBe(200);
     expect(update.mock.calls[0][1].items).toEqual([{ id: 'si_old', deleted: true }]);
-    expect((await toggle(true)).status).toBe(500);
+    expect((await toggle(true)).status).toBe(503);
     expect(update).toHaveBeenCalledTimes(1);
   });
 
@@ -1479,7 +1479,10 @@ describe('billing webhook', () => {
     ));
     const checkout = await billingResponse(handler, request('/v1/billing/checkout', { plan: 'plus' }), env);
     const webhook = await billingResponse(handler, request('/v1/billing/webhook', 'bad-config', { 'Stripe-Signature': 'ok' }), env);
-    for (const response of [checkout, webhook]) {
+    // 申込みは利用者に分かる 503、Webhook は Stripe に再送させる 500
+    expect(checkout.status).toBe(503);
+    expect(await json(checkout)).toMatchObject({ error: { code: 'billing_unavailable' } });
+    for (const response of [webhook]) {
       expect(response.status).toBe(500);
       expect(await json(response)).toMatchObject({ error: { code: 'internal' } });
     }

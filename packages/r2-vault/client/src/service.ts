@@ -306,7 +306,7 @@ function isBackupResult(value: unknown): value is BackupResult {
 function decodeApiErrorCode(value: unknown): ApiErrorCode | undefined {
   if (!isRecord(value) || !isRecord(value.error) || typeof value.error.code !== 'string') return undefined;
   const code = value.error.code;
-  const valid: readonly string[] = ['unauthorized', 'invalid_request', 'subscription_inactive', 'quota_exceeded', 'sync_limit_exceeded', 'plan_not_allowed', 'rate_limited', 'llm_budget_exceeded', 'not_found', 'internal'];
+  const valid: readonly string[] = ['unauthorized', 'invalid_request', 'subscription_inactive', 'quota_exceeded', 'sync_limit_exceeded', 'plan_not_allowed', 'rate_limited', 'llm_budget_exceeded', 'billing_unavailable', 'not_found', 'internal'];
   return valid.includes(code) ? code as ApiErrorCode : undefined;
 }
 
@@ -318,6 +318,8 @@ function apiErrorToService(error: unknown): VaultServiceError {
     case 'quota_exceeded': return new VaultServiceError('quota_exceeded', '保存容量を超えました。');
     case 'sync_limit_exceeded': return new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
     case 'plan_not_allowed': return new VaultServiceError('plan_not_allowed', 'この機能は現在のプランでは利用できません。');
+    case 'billing_unavailable':
+      return new VaultServiceError('billing_unavailable', '支払いの受付を準備中です。しばらくしてからお試しください。');
     case 'invalid_request': return invalidInput();
     case 'internal':
       return error.status === undefined || error.status >= 500
@@ -344,6 +346,9 @@ function errorFromHttp(status: number, body: unknown, authEndpoint = false, acco
   if (apiCode === 'quota_exceeded') return new VaultServiceError('quota_exceeded', '保存容量を超えました。');
   if (apiCode === 'sync_limit_exceeded') return new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
   if (apiCode === 'plan_not_allowed') return new VaultServiceError('plan_not_allowed', 'この機能は現在のプランでは利用できません。');
+  if (apiCode === 'billing_unavailable') {
+    return new VaultServiceError('billing_unavailable', '支払いの受付を準備中です。しばらくしてからお試しください。');
+  }
   if (status >= 500 || status === 429 || apiCode === 'rate_limited') {
     return new VaultServiceError('network', 'サーバーに接続できませんでした。');
   }

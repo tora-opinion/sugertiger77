@@ -74,7 +74,15 @@ node .\dist\r2vault.mjs @vaultOptions signup
 node .\dist\r2vault.mjs @vaultOptions config set roots "$sourceDir"
 ```
 
-`signup` の対話プロンプトで `local@example.test` を登録し、鍵を作ります。両方のクライアントを試す場合、2 台目は同じアカウントにログインして、登録時のリカバリーフレーズから鍵を復元します。
+`signup` の対話プロンプトで `local@example.test` を登録し、鍵を作ります（`signup` は対話式のみで、メールアドレスやパスワードを引数で渡す方法はありません）。両方のクライアントを試す場合、2 台目は同じアカウントにログインして、登録時のリカバリーフレーズから鍵を復元します。
+
+### 登録が「しばらくしてから」で断られたとき
+
+同じ IP アドレスからの新規登録は、24 時間で 3 件までです（本番と同じ制限）。ローカルで登録をやり直していて断られたら、API を起動したまま `packages/r2-vault/api` で次を実行すると、ローカル D1 の登録回数の記録だけを消せます。
+
+```powershell
+npx wrangler d1 execute r2-vault --local --command "DELETE FROM login_attempts WHERE key >= 'register:' AND key < 'register;'"
+```
 
 ## 4. テストユーザーを Ultra にする
 
@@ -90,6 +98,8 @@ AI 分類はどのプランでも別オプションです。上の手順で Ultr
 ```powershell
 npx wrangler d1 execute r2-vault --local --command "UPDATE users SET ai_addon=1 WHERE email='local@example.test'"
 ```
+
+`wrangler dev` を動かしたまま `wrangler d1 execute --local` を実行すると、Windows ではまれに数十秒〜数分応答しないことがあります（ローカルの SQLite ファイルの取り合いと見られます）。待っても終わらないときは、`Ctrl+C` で止めて再実行するか、`wrangler dev` をいったん止めてから実行し、もう一度起動してください。
 
 この SQL はローカル D1 だけを変更し、Stripe の課金は発生しません。月間 AI 予算は 1 ドルです。この手順では `OPENAI_API_KEY` を空欄にするため、`/v1/me` で `limits.aiAddon` が `true` でも `limits.llmEnabled` は `false` になり、AI 分類は使われません。解除するには同じ SQL の `ai_addon=1` を `ai_addon=0` に変えます。
 
@@ -108,11 +118,16 @@ node .\dist\r2vault.mjs @vaultOptions restore "$restoreDir"
 
 復元先には元のフォルダー構成も作られます。復元先の配下で `notes.txt` を探し、元ファイルと内容が一致することを確認してください。
 
+### 支払いまわりのコマンドについて
+
+この手順では Stripe を設定していないため、CLI の `billing checkout <plan> [--ai]`、`billing ai on|off`、`billing portal`（デスクトップでは「申し込む」「AIオプションを追加」など）は動きません。「支払いの受付を準備中です」と表示されれば想定どおりです。プランと AI オプションは、手順 4 の SQL で切り替えてください。
+
 ## 6. 後片付け
 
 Electron は通知領域のメニューから終了し、Wrangler は `Ctrl+C` で停止します。実験をリセットする場合は、次の実験用パスを確認してから削除します。
 
 - `packages/r2-vault/api/.wrangler/state`（ローカル D1 と R2。テストアカウントとバックアップも消えます）
+- `packages/r2-vault/api/.wrangler/tmp`（Wrangler のビルド用の一時ファイル。消しても次回起動時に作り直されます）
 - `packages/r2-vault/api/.dev.vars`（実験用の設定）
 - `%LOCALAPPDATA%\r2-vault-t24\desktop` と `%LOCALAPPDATA%\r2-vault-t24\cli`（実験用クライアントの設定・ログイン状態・鍵）
 - `%USERPROFILE%\r2-vault-t24-source` と `%USERPROFILE%\r2-vault-t24-restored`（実験用の入力と復元先）

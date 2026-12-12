@@ -117,6 +117,7 @@ const API_ERROR_CODES: readonly ApiErrorCode[] = [
   'plan_not_allowed',
   'rate_limited',
   'llm_budget_exceeded',
+  'billing_unavailable',
   'not_found',
   'internal',
 ];

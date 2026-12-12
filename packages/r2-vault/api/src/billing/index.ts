@@ -1267,7 +1267,10 @@ export function createBillingHandler(deps: BillingDependencies): BillingHandler 
       if (pathname === '/v1/billing/portal') return await portal(req, env, deps);
       return await webhook(req, env, deps, eventStore, clock);
     } catch (error) {
-      if (error instanceof BillingConfigurationError) return internalError();
+      // 申込み・変更・ポータルは、設定不備を利用者に分かる形で返す（Webhook は Stripe に再送させるため 500 のまま）
+      if (error instanceof BillingConfigurationError && pathname !== '/v1/billing/webhook') {
+        return apiError(503, 'billing_unavailable', 'billing is not available');
+      }
       return internalError();
     }
   };
