@@ -269,7 +269,7 @@ export type ApiErrorCode =
   | 'subscription_inactive'
   | 'quota_exceeded'
   | 'sync_limit_exceeded' // Free の月間同期回数（1回）を超えた
-  | 'plan_not_allowed' // 現在のプランでは使えない機能（例: Free/Plus の AI 分類）
+  | 'plan_not_allowed' // 現在のプランでは使えない機能（例: AI 分類（別オプション））
   | 'rate_limited'
   | 'llm_budget_exceeded'
   | 'not_found'
