@@ -299,6 +299,8 @@ function priceIdFromItem(value: Record<string, unknown>): string {
   throw new Error('invalid Stripe subscription item price');
 }
 
+type StripeCustomerItem = Record<string, unknown> & { id: string; status: string };
+
 interface ParsedCheckoutEvent {
   kind: 'checkout';
   customerId: string | null;
@@ -501,11 +503,13 @@ async function checkout(
     if (!latest) return unavailableAccount();
     const existingCustomerId = latest.stripeCustomerId;
     let customerId: string;
-    let openSession: unknown;
+    const openSessions: StripeCustomerItem[] = [];
     if (isNonEmptyString(existingCustomerId)) {
       customerId = existingCustomerId;
-      const page = await deps.stripe.checkout.sessions.list({ customer: customerId, status: 'open', limit: 1 });
-      openSession = page.data[0];
+      const sessions = customerStripeItems(customerId, (cursor) => deps.stripe.checkout.sessions.list({
+        customer: customerId, status: 'open', limit: 100, ...(cursor ? { starting_after: cursor } : {}),
+      }));
+      for await (const session of sessions) openSessions.push(session);
 
       // A completed Checkout may already have a subscription while its webhook is still in transit.
       const subscriptions = customerStripeItems(customerId, (cursor) => deps.stripe.subscriptions.list({
@@ -535,15 +539,36 @@ async function checkout(
     ).bind(readyAt + BILLING_LEASE_MS, user.userId, leaseId, readyAt).run();
     if (renewed.meta.changes !== 1) return checkoutUnavailable(env, user.userId);
 
-    if (openSession !== undefined) {
-      if (!isRecord(openSession) || openSession.status !== 'open' || openSession.mode !== 'subscription' ||
-        readCustomerId(openSession.customer, true) !== customerId ||
-        openSession.client_reference_id !== user.userId || !isRecord(openSession.metadata) ||
-        openSession.metadata.priceId !== price || openSession.metadata.aiPriceId !== aiPrice ||
-        !isNonEmptyString(openSession.url)) {
-        return checkoutConflict();
+    if (openSessions.length > 0) {
+      let reusableUrl: string | undefined;
+      const expireSessionIds: string[] = [];
+      for (const candidate of openSessions) {
+        let ownedByCheckoutUser = false;
+        try {
+          ownedByCheckoutUser = candidate.status === 'open' && candidate.mode === 'subscription' &&
+            readCustomerId(candidate.customer, true) === customerId &&
+            candidate.client_reference_id === user.userId;
+        } catch {
+          ownedByCheckoutUser = false;
+        }
+        if (!ownedByCheckoutUser) return checkoutConflict();
+
+        const metadata = isRecord(candidate.metadata) ? candidate.metadata : {};
+        const requestedPrices = metadata.priceId === price && metadata.aiPriceId === aiPrice;
+        if (requestedPrices && reusableUrl === undefined && isNonEmptyString(candidate.url)) {
+          reusableUrl = candidate.url;
+        } else {
+          expireSessionIds.push(candidate.id);
+        }
       }
-      return Response.json({ url: openSession.url }, { status: 200 });
+      for (const sessionId of expireSessionIds) {
+        try {
+          await deps.stripe.checkout.sessions.expire(sessionId);
+        } catch {
+          return checkoutConflict();
+        }
+      }
+      if (reusableUrl !== undefined) return Response.json({ url: reusableUrl }, { status: 200 });
     }
     const lineItems = [{ price, quantity: 1 }];
     const metadata: Stripe.MetadataParam = { userId: user.userId, plan };
@@ -1257,7 +1282,7 @@ function stripeClientFor(env: Env): StripeLikeClient {
 async function* customerStripeItems(
   customerId: string,
   list: (cursor: string | undefined) => Promise<{ data: unknown[]; has_more: boolean }>,
-): AsyncGenerator<{ id: string; status: string }> {
+): AsyncGenerator<StripeCustomerItem> {
   let cursor: string | undefined;
   const seen = new Set<string>();
   while (true) {
@@ -1272,7 +1297,7 @@ async function* customerStripeItems(
         throw new Error('invalid Stripe customer list item');
       }
       lastId = item.id;
-      yield { id: item.id, status: item.status };
+      yield item as StripeCustomerItem;
     }
     if (!page.has_more) return;
     if (!lastId || seen.has(lastId)) throw new Error('invalid Stripe pagination');

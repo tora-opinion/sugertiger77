@@ -254,7 +254,7 @@ export class FakeD1 {
         stripe_subscription_id: user.stripe_subscription_id,
       }] : []);
     }
-    if (normalized.startsWith('select id, email, plan, ai_addon, subscription_status, bytes_used from users')) {
+    if (normalized.startsWith('select id, email, plan, ai_addon, subscription_status, stripe_customer_id, bytes_used from users')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{
         id: user.id,
@@ -262,6 +262,7 @@ export class FakeD1 {
         plan: user.plan,
         ai_addon: user.ai_addon,
         subscription_status: user.subscription_status,
+        stripe_customer_id: user.stripe_customer_id,
         bytes_used: user.bytes_used,
       }] : []);
     }

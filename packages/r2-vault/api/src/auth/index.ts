@@ -501,10 +501,10 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
   const user = await authenticateRequest(req, env);
   if (!user) throw new AuthError(401, 'unauthorized', 'unauthorized');
   const row = await env.DB.prepare(
-    'SELECT id, email, plan, ai_addon, subscription_status, bytes_used FROM users WHERE id = ?',
+    'SELECT id, email, plan, ai_addon, subscription_status, stripe_customer_id, bytes_used FROM users WHERE id = ?',
   )
     .bind(user.userId)
-    .first<Pick<UserRow, 'id' | 'email' | 'plan' | 'ai_addon' | 'subscription_status' | 'bytes_used'>>();
+    .first<Pick<UserRow, 'id' | 'email' | 'plan' | 'ai_addon' | 'subscription_status' | 'stripe_customer_id' | 'bytes_used'>>();
   if (!row) throw new AuthError(401, 'unauthorized', 'unauthorized');
   const plan = row.plan && Object.prototype.hasOwnProperty.call(PLAN_MONTHLY_SYNC_LIMIT, row.plan)
     ? row.plan
@@ -520,6 +520,9 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
     plan: row.plan,
     subscriptionStatus: row.subscription_status,
     usage: { bytesUsed: row.bytes_used, quotaBytes: quotaFor(row.plan) },
+    billing: {
+      portalAvailable: typeof row.stripe_customer_id === 'string' && row.stripe_customer_id.trim().length > 0,
+    },
     limits: {
       monthlySyncLimit: plan === null ? null : PLAN_MONTHLY_SYNC_LIMIT[plan],
       syncsUsedThisMonth: usage?.sync_count ?? 0,
@@ -527,7 +530,7 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
       llmEnabled: Boolean(env.OPENAI_API_KEY?.trim()) && llmMonthlyBudgetMicroUsd(plan, aiAddon) > 0 &&
         isSubscriptionUsable(row.subscription_status),
     },
-  } satisfies MeResponse);
+  } satisfies MeResponse & { billing: { portalAvailable: boolean } });
 }
 
 type CancelStripeSubscriptions = (userId: string, env: Env) => Promise<void>;
