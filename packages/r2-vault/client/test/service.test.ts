@@ -167,6 +167,9 @@ function createFakeServer(token: string, userId: string, email: string, options:
       commitCalls += 1;
       const request = parsed as CommitRequest & { deleteBaseVersion?: number; manifest?: { deletionEpoch?: number } };
       let manifest: { status: 'applied' | 'conflict'; version: number } | undefined;
+      if (request.deleteBaseVersion === undefined && request.deleted.some((key) => /^[A-Za-z0-9_-]{43}$/.test(key))) {
+        return jsonResponse({ error: { code: 'invalid_request', message: 'version object deletion requires a manifest version' } }, 409);
+      }
       if (request.deleteBaseVersion !== undefined && request.deleteBaseVersion !== manifestVersion) {
         return jsonResponse({ error: { code: 'invalid_request', message: 'storage state changed during commit' } }, 409);
       }
@@ -506,6 +509,72 @@ describe('createVaultService', () => {
     await writeFile(join(scanRoot, 'fixture.jpg'), 'local fixture');
     await expect(service.backup()).resolves.toMatchObject({ uploaded: 1, failed: [] });
     expect(server.manifestVersion).toBe(1);
+  });
+
+  it.skipIf(!supportedPlatform).each([
+    { change: 'roots', applied: false },
+    { change: 'include/exclude', applied: false },
+    { change: 'roots', applied: true },
+  ])('resumes the first Free backup after changing $change (already applied: $applied)', async ({ change, applied }) => {
+    const root = await tempDirectory();
+    const scanRoot = join(root, 'scan');
+    const a = join(scanRoot, 'A');
+    const b = join(scanRoot, 'B');
+    await mkdir(a, { recursive: true });
+    await mkdir(b, { recursive: true });
+    await writeFile(join(a, 'a.jpg'), 'contents of A');
+    await writeFile(join(b, 'b.jpg'), 'contents of B');
+
+    const email = 'resume-scope@example.invalid';
+    const server = createFakeServer(randomBytes(32).toString('base64url'), randomUUID(), email, {
+      account: { plan: 'free' }, enforceMonthlyLimit: true,
+    });
+    const options = {
+      dataDir: join(root, 'data'), secrets: memorySecrets(), defaultApiUrl: 'https://api.test',
+      homeDir: root, platform: process.platform as 'win32' | 'darwin',
+    };
+    const controller = new AbortController();
+    const first = createVaultService({
+      ...options,
+      async fetch(input, init) {
+        if (new URL(String(input)).pathname === '/v1/storage/commit') {
+          const request = JSON.parse(await bodyText(init)) as CommitRequest;
+          if (request.manifest) {
+            if (applied) await server.fetch(input, init);
+            controller.abort();
+            throw new Error('Interrupted during manifest commit');
+          }
+        }
+        return server.fetch(input, init);
+      },
+    });
+    await first.updateConfig(change === 'roots' ? { roots: [a] } : {
+      roots: [scanRoot], exclude: ['**/*.jpg'], include: ['**/a.jpg'],
+    });
+    await first.signUp({ email, password: `${randomBytes(24).toString('base64url')}A1!` });
+    const { recoveryPhrase } = await first.beginKeySetup();
+    await first.confirmRecoveryPhrase(recoveryPhrase);
+    await expect(first.backup({ signal: controller.signal })).rejects.toMatchObject({ code: 'cancelled' });
+    expect(server.finalizedKeys.size).toBe(1);
+    const [keyA] = server.finalizedKeys;
+    expect(server.manifestVersion).toBe(applied ? 1 : 0);
+
+    const restarted = createVaultService({ ...options, fetch: server.fetch });
+    await restarted.updateConfig(change === 'roots' ? { roots: [b] } : { include: ['**/b.jpg'] });
+    if (applied) {
+      await expect(restarted.backup()).rejects.toMatchObject({ code: 'sync_limit_exceeded' });
+    } else {
+      await expect(restarted.backup()).resolves.toMatchObject({ uploaded: 1, failed: [] });
+    }
+    expect(server.manifestVersion).toBe(1);
+    expect((await restarted.getAccount()).limits).toMatchObject({ monthlySyncLimit: 1, syncsUsedThisMonth: 1 });
+    const destDir = join(root, 'restore');
+    await expect(restarted.restore({ destDir })).resolves.toMatchObject({ restored: 1, errors: [] });
+    const files = await listFiles(destDir);
+    expect(files).toHaveLength(1);
+    expect(await readFile(files[0]!, 'utf8')).toBe(applied ? 'contents of A' : 'contents of B');
+    expect(server.finalizedKeys.size).toBe(1);
+    expect(server.objects.has(keyA!)).toBe(applied);
   });
 
   it.skipIf(!supportedPlatform).each([false, true])('recovers the losing device’s finalized upload after a Free sync race (restart: %s)', async (restart) => {
