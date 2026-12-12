@@ -296,6 +296,8 @@ export interface MeResponse {
   plan: PlanId | null;
   subscriptionStatus: SubscriptionStatus;
   usage: { bytesUsed: number; quotaBytes: number };
+  /** Stripe の顧客情報があり、管理ポータルを開けるか。古いサーバー応答では省略される */
+  billing?: { portalAvailable: boolean };
   /** 現在のプランの制限と今月の消費（UTC暦月）。UI の表示用 */
   limits: {
     /** 月間同期（commit）回数の上限。null は無制限 */

@@ -252,6 +252,7 @@ describe('auth endpoints', () => {
       plan: 'plus',
       subscriptionStatus: 'trialing',
       usage: { bytesUsed: 1234, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
+      billing: { portalAvailable: false },
       limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, aiAddon: false, llmEnabled: false },
     });
 
@@ -278,6 +279,22 @@ describe('auth endpoints', () => {
       usage: { quotaBytes: 0 },
       limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, aiAddon: false, llmEnabled: false },
     });
+  });
+
+  it('reports whether the billing portal is available from the linked Stripe customer', async () => {
+    const { userId, token } = await registerUser(setup.env, 'portal-availability@example.test', PASSWORD);
+    const user = setup.db.users.get(userId)!;
+    const portalAvailable = async () => {
+      const response = await handleAuth(authRequest('/v1/me', { headers: bearer(token) }), setup.env, executionContext());
+      const body = await response!.json() as { billing?: { portalAvailable?: boolean } };
+      return body.billing?.portalAvailable;
+    };
+
+    expect(await portalAvailable()).toBe(false);
+    user.stripe_customer_id = 'cus_linked';
+    expect(await portalAvailable()).toBe(true);
+    user.stripe_customer_id = '';
+    expect(await portalAvailable()).toBe(false);
   });
 
   it('blocks new uploads above the Free cap after cancellation and still lets the user download and delete', async () => {

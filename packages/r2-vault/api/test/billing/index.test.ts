@@ -5,6 +5,7 @@ import type Stripe from 'stripe';
 import type { SubscriptionRecord } from 'r2-vault-contracts';
 import {
   createSubscriptionStore,
+  handleAuth,
   type InternalSubscriptionRecord,
   type InternalSubscriptionStore,
 } from '../../src/auth/index.js';
@@ -333,6 +334,28 @@ async function json(response: Response): Promise<Record<string, unknown>> {
   return (await response.json()) as Record<string, unknown>;
 }
 
+function base64UrlText(text: string): string {
+  return btoa(text).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+async function signedTestJwt(secret: string, userId: string): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlText(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = base64UrlText(JSON.stringify({ sub: userId, iat: now, exp: now + 3600 }));
+  const input = `${header}.${payload}`;
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(input));
+  let binary = '';
+  for (const byte of new Uint8Array(signature)) binary += String.fromCharCode(byte);
+  return `${input}.${btoa(binary).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_')}`;
+}
+
 function webhookEvent(
   type: string,
   object: Record<string, unknown>,
@@ -601,13 +624,6 @@ describe('billing checkout and portal', () => {
         if (aiAddon) expect(metadata?.aiPriceId).toBe('price_ai');
         else expect(metadata).not.toHaveProperty('aiPriceId');
       }
-      expect((await checkout('pro', !aiAddon)).status).toBe(409);
-      expect((await checkout('ultra')).status).toBe(409);
-      if (aiAddon) {
-        env.STRIPE_PRICE_AI = 'price_ai_replacement';
-        expect((await checkout()).status).toBe(409);
-        env.STRIPE_PRICE_AI = 'price_ai';
-      }
 
       fixture.setListedSubscriptions([{ id: 'sub_just_paid', customer: TEST_CUSTOMER_ID, status: 'active' }]);
       expect((await checkout()).status).toBe(409);
@@ -617,6 +633,153 @@ describe('billing checkout and portal', () => {
       expect(createSession.mock.calls[0][1]?.idempotencyKey).toMatch(/^r2-vault-checkout-/);
     } finally {
       releaseCreate();
+      sqlite.close();
+    }
+  });
+
+  it.each([
+    {
+      name: 'a different plan',
+      sessionPrice: 'price_plus',
+      sessionAiPrice: undefined,
+      body: { plan: 'pro' },
+      expectedItems: [{ price: 'price_pro', quantity: 1 }],
+    },
+    {
+      name: 'AI added',
+      sessionPrice: 'price_plus',
+      sessionAiPrice: undefined,
+      body: { plan: 'plus', aiAddon: true },
+      expectedItems: [{ price: 'price_plus', quantity: 1 }, { price: 'price_ai', quantity: 1 }],
+    },
+    {
+      name: 'AI removed',
+      sessionPrice: 'price_pro',
+      sessionAiPrice: 'price_ai',
+      body: { plan: 'pro', aiAddon: false },
+      expectedItems: [{ price: 'price_pro', quantity: 1 }],
+    },
+  ] as const)('expires an unpaid Checkout and replaces it for $name', async ({
+    sessionPrice,
+    sessionAiPrice,
+    body,
+    expectedItems,
+  }) => {
+    const { sqlite, env, handler, fixture } = billingSqlite();
+    env.STRIPE_PRICE_AI = 'price_ai';
+    const staleSession: Record<string, unknown> = {
+      id: 'cs_stale',
+      customer: TEST_CUSTOMER_ID,
+      status: 'open',
+      mode: 'subscription',
+      client_reference_id: TEST_USER_ID,
+      metadata: {
+        priceId: sessionPrice,
+        ...(sessionAiPrice === undefined ? {} : { aiPriceId: sessionAiPrice }),
+      },
+      url: 'https://checkout.example.test/stale',
+    };
+    const expiredIds: string[] = [];
+    fixture.stripe.checkout.sessions.list = async () => ({ data: [staleSession], has_more: false });
+    fixture.stripe.checkout.sessions.expire = async (id) => {
+      expiredIds.push(id);
+      staleSession.status = 'expired';
+    };
+    try {
+      const response = await billingResponse(handler, request('/v1/billing/checkout', body), env);
+      expect(response.status).toBe(200);
+      expect(await json(response)).toEqual({ url: 'https://checkout.example.test/session' });
+      expect(expiredIds).toEqual(['cs_stale']);
+      expect(fixture.calls.checkoutParams?.line_items).toEqual(expectedItems);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('reuses an unpaid Checkout without expiring it when the plan and AI option match', async () => {
+    const { sqlite, env, handler, fixture } = billingSqlite();
+    env.STRIPE_PRICE_AI = 'price_ai';
+    const openSession = {
+      id: 'cs_reusable',
+      customer: TEST_CUSTOMER_ID,
+      status: 'open',
+      mode: 'subscription',
+      client_reference_id: TEST_USER_ID,
+      metadata: { priceId: 'price_pro', aiPriceId: 'price_ai' },
+      url: 'https://checkout.example.test/reusable',
+    };
+    let expireCalls = 0;
+    fixture.stripe.checkout.sessions.list = async () => ({ data: [openSession], has_more: false });
+    fixture.stripe.checkout.sessions.expire = async () => {
+      expireCalls += 1;
+    };
+    try {
+      const response = await billingResponse(
+        handler,
+        request('/v1/billing/checkout', { plan: 'pro', aiAddon: true }),
+        env,
+      );
+      expect(response.status).toBe(200);
+      expect(await json(response)).toEqual({ url: 'https://checkout.example.test/reusable' });
+      expect(expireCalls).toBe(0);
+      expect(fixture.calls.checkoutParams).toBeNull();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it.each([
+    { clientReferenceId: 'another-user', mode: 'subscription' },
+    { clientReferenceId: TEST_USER_ID, mode: 'payment' },
+  ])('keeps an open Checkout outside this subscription signup exclusive', async ({ clientReferenceId, mode }) => {
+    const { sqlite, env, handler, fixture } = billingSqlite();
+    const foreignSession = {
+      id: 'cs_foreign',
+      customer: TEST_CUSTOMER_ID,
+      status: 'open',
+      mode,
+      client_reference_id: clientReferenceId,
+      metadata: { priceId: 'price_plus' },
+      url: 'https://checkout.example.test/foreign',
+    };
+    let expireCalls = 0;
+    fixture.stripe.checkout.sessions.list = async () => ({ data: [foreignSession], has_more: false });
+    fixture.stripe.checkout.sessions.expire = async () => {
+      expireCalls += 1;
+    };
+    try {
+      const response = await billingResponse(handler, request('/v1/billing/checkout', { plan: 'pro' }), env);
+      expect(response.status).toBe(409);
+      expect(expireCalls).toBe(0);
+      expect(fixture.calls.checkoutParams).toBeNull();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('does not create a replacement Checkout when expiring the old one fails', async () => {
+    const { sqlite, env, handler, fixture } = billingSqlite();
+    const staleSession = {
+      id: 'cs_maybe_paid',
+      customer: TEST_CUSTOMER_ID,
+      status: 'open',
+      mode: 'subscription',
+      client_reference_id: TEST_USER_ID,
+      metadata: { priceId: 'price_plus' },
+      url: 'https://checkout.example.test/maybe-paid',
+    };
+    fixture.stripe.checkout.sessions.list = async () => ({ data: [staleSession], has_more: false });
+    fixture.stripe.checkout.sessions.expire = async () => {
+      throw new Error('Checkout Session is already complete');
+    };
+    try {
+      const response = await billingResponse(handler, request('/v1/billing/checkout', { plan: 'pro' }), env);
+      expect(response.status).toBe(409);
+      expect(await json(response)).toMatchObject({
+        error: { code: 'invalid_request', message: expect.stringContaining('billing management portal') },
+      });
+      expect(fixture.calls.checkoutParams).toBeNull();
+    } finally {
       sqlite.close();
     }
   });
@@ -1566,6 +1729,70 @@ describe('billing webhook', () => {
     });
     expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123', 'sub_123']);
     expect(store.stripeSubscriptionIds.get(TEST_USER_ID)).toBe('sub_123');
+  });
+
+  it('lets an unknown-price subscriber reach the portal when Checkout is refused', async () => {
+    const { sqlite, env, handler, fixture } = billingSqlite();
+    const unknownSubscription = subscriptionObject(
+      TEST_CUSTOMER_ID,
+      'active',
+      'price_unrecognized',
+      1_800_000_000,
+      'sub_unknown',
+    );
+    fixture.setEvent(webhookEvent(
+      'customer.subscription.created',
+      unknownSubscription,
+      'evt_unknown_price_portal',
+      349,
+    ));
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const webhookResponse = await billingResponse(
+        handler,
+        request('/v1/billing/webhook', 'unknown-price-portal', { 'Stripe-Signature': 'ok' }),
+        env,
+      );
+      expect(webhookResponse.status).toBe(200);
+      expect(sqlite.prepare('SELECT plan, subscription_status, stripe_subscription_id, stripe_customer_id FROM users').get())
+        .toEqual({
+          plan: 'free',
+          subscription_status: 'active',
+          stripe_subscription_id: 'sub_unknown',
+          stripe_customer_id: TEST_CUSTOMER_ID,
+        });
+
+      const token = await signedTestJwt(env.JWT_SECRET, TEST_USER_ID);
+      const me = await handleAuth(
+        new Request('https://api.example.test/v1/me', { headers: { Authorization: `Bearer ${token}` } }),
+        env,
+        {} as ExecutionContext,
+      );
+      expect(me?.status).toBe(200);
+      expect(await me!.json()).toMatchObject({
+        plan: 'free',
+        subscriptionStatus: 'active',
+        billing: { portalAvailable: true },
+      });
+
+      const checkoutResponse = await billingResponse(handler, request('/v1/billing/checkout', { plan: 'plus' }), env);
+      expect(checkoutResponse.status).toBe(409);
+      expect(await json(checkoutResponse)).toMatchObject({
+        error: { code: 'invalid_request', message: expect.stringContaining('billing management portal') },
+      });
+
+      const portalResponse = await billingResponse(handler, request('/v1/billing/portal'), env);
+      expect(portalResponse.status).toBe(200);
+      expect(await json(portalResponse)).toEqual({ url: 'https://billing.example.test/session' });
+      expect(fixture.calls.portalParams).toEqual({
+        customer: TEST_CUSTOMER_ID,
+        return_url: 'https://app.example.test/billing',
+      });
+      expect(warning.mock.calls).toEqual([['stripe_unknown_price']]);
+    } finally {
+      warning.mockRestore();
+      sqlite.close();
+    }
   });
 
   it('keeps the current plan and applies the other fields when the retrieved Stripe price is unknown', async () => {
