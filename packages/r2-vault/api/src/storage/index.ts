@@ -558,14 +558,14 @@ function parseCommitRequest(value: unknown): CommitRequest {
   }
   if (value.deleteBaseVersion !== undefined) {
     if (!isVersion(value.deleteBaseVersion) || uploaded.length || value.manifest !== undefined
-      || deleted.some((key) => key === MANIFEST_OBJECT_KEY || MANIFEST_STAGING_KEY_PATTERN.test(key))) {
+      || deleted.some((key) => key === MANIFEST_OBJECT_KEY)) {
       throw new StorageError(400, 'invalid_request', 'invalid conditional delete');
     }
     return { uploaded, deleted, deleteBaseVersion: value.deleteBaseVersion };
   }
   // Older clients can resume after a local lock takeover too. Never let their
   // unguarded recovery remove a version object that was published in the meantime.
-  if (deleted.some((key) => VERSION_OBJECT_KEY_PATTERN.test(key))) {
+  if (deleted.some((key) => VERSION_OBJECT_KEY_PATTERN.test(key) || MANIFEST_STAGING_KEY_PATTERN.test(key))) {
     throw new StorageError(409, 'invalid_request', 'version object deletion requires a manifest version');
   }
   if (value.manifest === undefined) return { uploaded, deleted };
@@ -770,13 +770,16 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   }
 
   const deletionCandidates = deleted.filter((key) => key !== MANIFEST_OBJECT_KEY && key !== manifest?.stagingKey);
+  const stagingCancellationKeys = deleteBaseVersion === undefined ? []
+    : deletionCandidates.filter((key) => MANIFEST_STAGING_KEY_PATTERN.test(key));
+  const conditionalDataKeys = deleted.filter((key) => !MANIFEST_STAGING_KEY_PATTERN.test(key));
   const protectedKeys = await objectProtectionSets(env, userId, deletionCandidates, nowIso, false);
   const deletable = deletionCandidates.filter((key) =>
     !protectedKeys.reserved.has(key) && !protectedKeys.multipart.has(key) && protectedKeys.manifestKey !== key,
   );
 
   const uploadedJson = JSON.stringify(uploaded);
-  const [singleReservations, priorObjects] = await Promise.all([
+  const [singleReservations, priorObjects, stagingReservations] = await Promise.all([
     env.DB.prepare(
       `SELECT object_key, reserved_size, id, created_at, put_at, put_started_at FROM upload_reservations
        WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND (id IS NOT NULL OR expires_at > ? OR put_at IS NOT NULL)`,
@@ -785,6 +788,17 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
       `SELECT object_key, size, updated_at FROM object_usage
        WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))`,
     ).bind(userId, JSON.stringify([...new Set([...uploaded, ...deleted])])).all<ObjectSizeRow>(),
+    env.DB.prepare(
+      `SELECT object_key, reserved_size, id, created_at, put_started_at, put_at, expires_at FROM upload_reservations
+       WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND put_at IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM manifest_state AS active
+           WHERE active.user_id = upload_reservations.user_id AND active.object_key = upload_reservations.object_key
+         ) AND NOT EXISTS (
+           SELECT 1 FROM manifest_adoptions AS adoption
+           WHERE adoption.user_id = upload_reservations.user_id AND adoption.object_key = upload_reservations.object_key
+         )`,
+    ).bind(userId, JSON.stringify(stagingCancellationKeys)).all<ObjectPutReservationRow>(),
   ]);
 
   const reservations = new Map(singleReservations.results.map((row) => [row.object_key, row]));
@@ -830,6 +844,10 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   const deletableKeys = new Set(deletable);
   const deletions = priorObjects.results.filter(({ object_key }) => deletableKeys.has(object_key));
   const deletionGenerations = JSON.stringify(deletions);
+  const stagingCancellationGenerations = JSON.stringify(stagingReservations.results
+    .map(({ object_key, reserved_size, id, created_at, put_started_at, put_at, expires_at }) => ({
+      object_key, reserved_size, id, created_at, put_started_at, put_at, expires_at,
+    })));
   const quotaBytes = quotaFor(user.plan);
   const candidates = actualSizes.filter(({ objectKey }) => !rejected.has(objectKey));
   let projectedUsage = user.bytes_used
@@ -908,10 +926,10 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
        AND ${COMPLETED_GENERATIONS_EXIST}${conditionalDelete}
      RETURNING bytes_used, plan`,
   ).bind(JSON.stringify(accepted), deletionGenerations, now, commitId,
-    ...(deleteBaseVersion === undefined ? [] : [Number(deletions.length > 0)]), userId, Number(allowInactiveRecommits),
+    ...(deleteBaseVersion === undefined ? [] : [Number(deletions.length > 0 || stagingReservations.results.length > 0)]), userId, Number(allowInactiveRecommits),
     Number(hasNewObjects), user.plan, user.bytes_used, Number(dependsOnDeletions), deletionGenerations, now,
     completedGenerations, userId,
-    ...(deleteBaseVersion === undefined ? [] : [deleteBaseVersion, JSON.stringify(deleted), now, deletionGenerations]));
+    ...(deleteBaseVersion === undefined ? [] : [deleteBaseVersion, JSON.stringify(conditionalDataKeys), now, deletionGenerations]));
   // Every mutation shares the first statement's guard within this D1 batch.
   // A concurrent plan/usage change must not turn a stale quota check into a write.
   const commitApplied = 'EXISTS (SELECT 1 FROM users WHERE id = ? AND storage_commit_id = ?)';
@@ -945,8 +963,30 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
          AND upload_reservations.created_at = json_extract(item.value, '$.created_at')
      ) AND ${commitApplied}`,
   ).bind(userId, JSON.stringify(consumedReservations), userId, commitId);
+  const removeStagingReservations = env.DB.prepare(
+    `DELETE FROM upload_reservations
+     WHERE user_id = ? AND EXISTS (
+       SELECT 1 FROM json_each(?) AS item
+       WHERE upload_reservations.object_key = json_extract(item.value, '$.object_key')
+         AND upload_reservations.reserved_size = json_extract(item.value, '$.reserved_size')
+         AND upload_reservations.id IS json_extract(item.value, '$.id')
+         AND upload_reservations.created_at = json_extract(item.value, '$.created_at')
+         AND upload_reservations.put_started_at IS json_extract(item.value, '$.put_started_at')
+         AND upload_reservations.put_at IS json_extract(item.value, '$.put_at')
+         AND upload_reservations.expires_at = json_extract(item.value, '$.expires_at')
+     ) AND upload_reservations.put_at IS NOT NULL AND ${commitApplied}
+       AND NOT EXISTS (
+         SELECT 1 FROM manifest_state AS active
+         WHERE active.user_id = upload_reservations.user_id AND active.object_key = upload_reservations.object_key
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM manifest_adoptions AS adoption
+         WHERE adoption.user_id = upload_reservations.user_id AND adoption.object_key = upload_reservations.object_key
+       )
+     RETURNING object_key`,
+  ).bind(userId, stagingCancellationGenerations, userId, commitId);
 
-  const results = await env.DB.batch([usageUpdate, upsertObjects, removeObjects, removeReservations]);
+  const results = await env.DB.batch([usageUpdate, upsertObjects, removeObjects, removeReservations, removeStagingReservations]);
   const postCommit = results[0]?.results?.[0] as { bytes_used: number; plan: PlanId | null } | undefined;
   if (!postCommit) {
     const currentUser = await getStorageUser(env, userId);
@@ -960,7 +1000,8 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   // D1 is the source of finalized state. A failed R2 delete is safe because the
   // orphan sweep removes objects after the D1 record is gone.
   const removed = (results[2]?.results ?? []) as Array<{ object_key: string }>;
-  const cleanupKeys = [...removed.map(({ object_key }) => object_key), ...rejected];
+  const cancelledStaging = (results[4]?.results ?? []) as Array<{ object_key: string }>;
+  const cleanupKeys = [...removed.map(({ object_key }) => object_key), ...cancelledStaging.map(({ object_key }) => object_key), ...rejected];
   if (cleanupKeys.length) await deleteUnprotectedObjects(env, userId, cleanupKeys);
 
   if (manifest && stagedManifest) {

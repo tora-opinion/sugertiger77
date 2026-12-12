@@ -596,6 +596,8 @@ describe('sync retention', () => {
     expect(failed.manifest.entries[first.entry.path].objectKey).toBe(old.objectKey);
     expect(f.commits.slice(commitStart).filter(({ manifest }) => manifest)).toHaveLength(mode === 'conflict limit' ? 5 : 1);
     const attemptedKey = f.commits[commitStart]!.uploaded[0]!;
+    const abandonedStagingKey = f.commits.slice(commitStart).reverse().find(({ manifest }) => manifest)?.manifest?.stagingKey;
+    expect(abandonedStagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
     expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     expect(f.objects.has(attemptedKey)).toBe(true);
     const dest = path.join(f.root, 'retry-restore');
@@ -607,7 +609,7 @@ describe('sync retention', () => {
     const originalAgain = await f.file('retry.txt', 'original');
     await sync.run([originalAgain]);
     expect(f.objects.has(old.objectKey)).toBe(true);
-    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([attemptedKey]);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([attemptedKey, abandonedStagingKey]);
     const replacement = await f.file('retry.txt', 'new replacement');
     const recovered = await sync.run([replacement]);
     expect(recovered.failed).toEqual([]);
@@ -615,7 +617,7 @@ describe('sync retention', () => {
     expect(f.objects.has(old.objectKey)).toBe(false);
     const afterAdvance = await sync.run([replacement]);
     expect(afterAdvance.failed).toEqual([]);
-    expect(f.commits.flatMap(({ deleted }) => deleted).filter((key) => key !== old.objectKey)).toEqual([attemptedKey]);
+    expect(f.commits.flatMap(({ deleted }) => deleted).filter((key) => key !== old.objectKey)).toEqual([attemptedKey, abandonedStagingKey]);
     expect(f.objects.has(attemptedKey)).toBe(false);
     expect(f.objects.has(afterAdvance.manifest.entries[first.entry.path].objectKey)).toBe(true);
   });

@@ -374,7 +374,8 @@ export function createApiClient(opts: {
       || uploaded.length > API_URL_CHUNK_SIZE
       || deleted.length > API_URL_CHUNK_SIZE
       || uploaded.some((objectKey) => !validObjectKey(objectKey) || objectKey === MANIFEST_OBJECT_KEY || isManifestStagingKey(objectKey))
-      || deleted.some((objectKey) => !validObjectKey(objectKey) || objectKey === MANIFEST_OBJECT_KEY || isManifestStagingKey(objectKey))
+      || deleted.some((objectKey) => !validObjectKey(objectKey) || objectKey === MANIFEST_OBJECT_KEY
+        || (isManifestStagingKey(objectKey) && deleteBaseVersion === undefined))
       || (manifest !== undefined && (!isRecord(manifest)
         || typeof manifest.stagingKey !== 'string'
         || !isManifestStagingKey(manifest.stagingKey)
@@ -1424,6 +1425,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           resumedKeys.add(key);
           unpublished.delete(key);
         }
+      } else if (!unpublished.has(pendingManifest.stagingKey)) {
+        unpublished.set(pendingManifest.stagingKey, null);
       }
       pendingManifest = undefined;
     }
