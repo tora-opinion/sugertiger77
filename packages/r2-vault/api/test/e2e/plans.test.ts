@@ -56,8 +56,8 @@ it('uses the same account plan and status for profile, upload access, and AI acc
 });
 
 it.each([
-  ['pro', 10_000_000],
-  ['ultra', 50_000_000],
+  ['pro', 1_000_000],
+  ['ultra', 3_000_000],
 ] as const)('admits one of two concurrent %s requests when only one estimate fits the budget', async (plan, budget) => {
   const month = '2026-12';
   vi.useFakeTimers({ toFake: ['Date'] });

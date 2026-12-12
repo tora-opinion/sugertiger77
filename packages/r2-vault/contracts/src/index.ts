@@ -212,12 +212,15 @@ export const PLAN_MONTHLY_SYNC_LIMIT: Record<PlanId, number | null> = {
   ultra: null,
 };
 
-/** LLM（AI分類）の月間予算（USD マイクロドル = 1e-6 USD）。0 は AI 利用不可。Pro $10 / Ultra $50 */
+/**
+ * LLM（AI分類）の月間予算（1 microUSD = 1e-6 USD）。0 は AI 利用不可。Pro $1 / Ultra $3。
+ * 容量満杯でも赤字にならない上限。根拠は api/test/pricing-economics.test.ts
+ */
 export const PLAN_LLM_MONTHLY_BUDGET_MICROUSD: Record<PlanId, number> = {
   free: 0,
   plus: 0,
-  pro: 10_000_000,
-  ultra: 50_000_000,
+  pro: 1_000_000,
+  ultra: 3_000_000,
 };
 
 /**

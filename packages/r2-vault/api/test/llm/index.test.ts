@@ -26,6 +26,7 @@ import {
 
 const NOW = Date.UTC(2026, 11, 10, 12, 34, 56);
 const MONTH_KEY = '2026-12';
+const PRO_BUDGET_MICROUSD = PLAN_LLM_MONTHLY_BUDGET_MICROUSD.pro;
 const MINUTE_KEY = '2026-12-10T12:34Z';
 const CONTEXT = {} as ExecutionContext;
 const VALID_ITEM = { ext: '.txt', size: 1, parentDir: 'safe/folder' };
@@ -594,8 +595,8 @@ describe('LLM proxy contract and validation', () => {
 
 describe('LLM usage budgets', () => {
   it.each([
-    ['pro', 10_000_000],
-    ['ultra', 50_000_000],
+    ['pro', 1_000_000],
+    ['ultra', 3_000_000],
   ] as const)('allows a %s reservation that lands exactly on its monthly dollar budget', async (plan, budget) => {
     const cost = await estimateCostForRequest();
     const upstream = makeFetch(() => openaiResponse([]));
@@ -612,7 +613,7 @@ describe('LLM usage budgets', () => {
     const cost = await estimateCostForRequest();
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
-    usage.seedMonth('user-1', MONTH_KEY, 10_000_000 - cost + 1);
+    usage.seedMonth('user-1', MONTH_KEY, PRO_BUDGET_MICROUSD - cost + 1);
     const { handler } = makeHandler({ fetch: upstream.fetch, usage });
     const response = await invoke(handler, { items: [VALID_ITEM] });
     expect(response.status).toBe(429);
@@ -627,14 +628,14 @@ describe('LLM usage budgets', () => {
     const cost = await estimateCostForRequest();
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
-    usage.seedMonth('user-1', MONTH_KEY, 10_000_000 - cost);
+    usage.seedMonth('user-1', MONTH_KEY, PRO_BUDGET_MICROUSD - cost);
     const { handler } = makeHandler({ fetch: upstream.fetch, usage });
     const responses = await Promise.all([
       invoke(handler, { items: [VALID_ITEM] }),
       invoke(handler, { items: [VALID_ITEM] }),
     ]);
     expect(responses.map((response) => response.status).sort()).toEqual([200, 429]);
-    expect(usage.monthUsage()).toEqual({ costMicroUsd: 10_000_000 });
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: PRO_BUDGET_MICROUSD });
     expect(upstream.calls).toHaveLength(1);
   });
 
@@ -714,7 +715,7 @@ describe('D1 LLM reservation and settlement', () => {
     const { sqlite, seed, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
     try {
       const reserved = await estimateCostForRequest();
-      seed(10_000_000 - reserved);
+      seed(PRO_BUDGET_MICROUSD - reserved);
       const responses = await Promise.all([classify(), classify()]);
       expect(responses.map(({ status }) => status).sort()).toEqual([200, 429]);
       expect(await responseJson(responses.find(({ status }) => status === 429)!)).toMatchObject({
@@ -722,7 +723,7 @@ describe('D1 LLM reservation and settlement', () => {
       });
       expect(upstream.calls).toHaveLength(1);
       expect(readUsage()).toEqual([{
-        month_key: MONTH_KEY, monthly_cost_microusd: 10_000_000 - reserved + 35,
+        month_key: MONTH_KEY, monthly_cost_microusd: PRO_BUDGET_MICROUSD - reserved + 35,
         minute_key: MINUTE_KEY, minute_count: 2,
       }]);
     } finally {
@@ -784,7 +785,7 @@ describe('D1 LLM reservation and settlement', () => {
     const upstream = makeFetch(() => openaiResponse([CLASSIFICATION], 200, usage));
     const { sqlite, seed, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const initialCost = 9_995_500;
+    const initialCost = PRO_BUDGET_MICROUSD - 4_500;
     try {
       seed(initialCost);
       const response = await classify();
@@ -814,10 +815,10 @@ describe('D1 LLM reservation and settlement', () => {
     });
     try {
       const reserved = await estimateCostForRequest();
-      seed(10_000_000 - reserved);
+      seed(PRO_BUDGET_MICROUSD - reserved);
       expect((await classify()).status).toBe(200);
       expect(readUsage()).toEqual([{
-        month_key: MONTH_KEY, monthly_cost_microusd: 10_000_000 - reserved + 10_000 + 35,
+        month_key: MONTH_KEY, monthly_cost_microusd: PRO_BUDGET_MICROUSD - reserved + 10_000 + 35,
         minute_key: MINUTE_KEY, minute_count: 3,
       }]);
     } finally {
