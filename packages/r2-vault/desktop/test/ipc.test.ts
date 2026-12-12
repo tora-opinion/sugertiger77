@@ -293,7 +293,7 @@ describe('registerIpc', () => {
     harness.registered.dispose();
   });
 
-  it.each(['plan_not_allowed', 'subscription_inactive', 'network'] as const)('passes AI subscription error %s through preload once', async (code) => {
+  it.each(['plan_not_allowed', 'subscription_inactive', 'billing_unavailable', 'network'] as const)('passes AI subscription error %s through preload once', async (code) => {
     const message = 'AI 分類オプションの変更に失敗しました。';
     const setAiAddon = vi.fn(async () => { throw new VaultServiceError(code, message); });
     const harness = await makeHarness({ setAiAddon });
