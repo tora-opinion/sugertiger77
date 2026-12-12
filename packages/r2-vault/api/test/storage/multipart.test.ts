@@ -21,7 +21,7 @@ vi.mock('r2-vault-contracts', () => {
       ultra: 2 * 1024 ** 4,
     },
     PLAN_MONTHLY_SYNC_LIMIT: { free: 1, plus: null, pro: null, ultra: null },
-    PLAN_LLM_MONTHLY_BUDGET_MICROUSD: { free: 0, plus: 0, pro: 10_000_000, ultra: 50_000_000 },
+    PLAN_LLM_MONTHLY_BUDGET_MICROUSD: { free: 0, plus: 0, pro: 1_000_000, ultra: 3_000_000 },
     isSubscriptionUsable: (status: string) => status === 'active' || status === 'trialing',
   };
 });
