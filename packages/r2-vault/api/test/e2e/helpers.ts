@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import type { PaidPlanId } from 'r2-vault-contracts';
 import type { Env } from '../../src/env.js';
 import router from '../../src/index.js';
 import { createSubscriptionStore } from '../../src/auth/index.js';
@@ -11,13 +12,6 @@ import {
 } from '../storage/helpers.js';
 
 const API_BASE = 'https://api.example.test';
-
-type FakeLlmUsage = {
-  month_count: number;
-  monthly_input_chars: number;
-  minute_key: string;
-  minute_count: number;
-};
 
 type FakeLlmCache = {
   verdict: string;
@@ -89,7 +83,7 @@ export function makeRouterHarness(): RouterHarness {
   const completedMultipartPartCounts: number[] = [];
   const manifestVersionsRead: number[] = [];
   const multipartPartBytes = new Map<string, Map<number, Uint8Array>>();
-  const llmUsage = new Map<string, FakeLlmUsage>();
+  const llmUsage = setup.db.llmUsage;
   const llmCache = new Map<string, FakeLlmCache>();
 
   const originalExecute = setup.db.execute.bind(setup.db);
@@ -117,48 +111,39 @@ export function makeRouterHarness(): RouterHarness {
       return result([], 1);
     }
     if (normalized.startsWith('insert into llm_usage')) {
-      const [userIdValue, monthKeyValue, charsValue, minuteKeyValue, ,
-        monthlyLimitValue, inputLimitValue, minuteLimitValue] = values;
-      const userId = String(userIdValue);
-      const monthKey = String(monthKeyValue);
-      const key = `${userId}\0${monthKey}`;
+      const [userId, monthKey, minuteKeyValue, now, cost, budget, minuteLimit] = values;
+      const key = `${String(userId)}\0${String(monthKey)}`;
       const prior = llmUsage.get(key);
-      const chars = Number(charsValue);
       const minuteKey = String(minuteKeyValue);
-      const monthlyLimit = Number(monthlyLimitValue);
-      const inputLimit = Number(inputLimitValue);
-      const minuteLimit = Number(minuteLimitValue);
-      if (chars > inputLimit) return result();
-      if (prior && (prior.month_count >= monthlyLimit
-        || prior.monthly_input_chars + chars > inputLimit
-        || (prior.minute_key === minuteKey && prior.minute_count >= minuteLimit))) {
+      const monthlyCost = (prior?.monthly_cost_microusd ?? 0) + Number(cost);
+      const sameMinute = prior?.minute_key === minuteKey;
+      if (prior && (monthlyCost > Number(budget) || (sameMinute && prior.minute_count >= Number(minuteLimit)))) {
         return result();
       }
-      const next: FakeLlmUsage = prior
-        ? {
-          month_count: prior.month_count + 1,
-          monthly_input_chars: prior.monthly_input_chars + chars,
-          minute_key: minuteKey,
-          minute_count: prior.minute_key === minuteKey ? prior.minute_count + 1 : 1,
-        }
-        : { month_count: 1, monthly_input_chars: chars, minute_key: minuteKey, minute_count: 1 };
-      llmUsage.set(key, next);
-      setup.db.llmUsage.set(userId, {
-        month_count: next.month_count,
-        monthly_input_chars: next.monthly_input_chars,
+      const minuteCount = sameMinute ? prior.minute_count + 1 : 1;
+      llmUsage.set(key, {
+        monthly_cost_microusd: monthlyCost,
+        minute_key: minuteKey,
+        minute_count: minuteCount,
+        updated_at: Number(now),
       });
-      return result([{ month_count: next.month_count, monthly_input_chars: next.monthly_input_chars, minute_count: next.minute_count }], 1);
+      return result([{ monthly_cost_microusd: monthlyCost, minute_count: minuteCount }], 1);
     }
-    if (normalized.startsWith('select month_count, monthly_input_chars, minute_key, minute_count from llm_usage')) {
+    if (normalized.startsWith('select monthly_cost_microusd, minute_key, minute_count from llm_usage')) {
       const row = llmUsage.get(`${String(values[0])}\0${String(values[1])}`);
-      return result(row ? [{ ...row }] : []);
+      if (!row) return result();
+      const { monthly_cost_microusd, minute_key, minute_count } = row;
+      return result([{ monthly_cost_microusd, minute_key, minute_count }]);
     }
-    if (normalized.startsWith('delete from llm_usage where user_id')) {
-      const userId = String(values[0]);
-      for (const key of llmUsage.keys()) {
-        if (key.startsWith(`${userId}\0`)) llmUsage.delete(key);
-      }
-      return originalExecute(sql, values);
+    if (normalized.startsWith('update llm_usage set monthly_cost_microusd')) {
+      const [userId, monthKey, reserved, actual, now, budget] = values;
+      const key = `${String(userId)}\0${String(monthKey)}`;
+      const prior = llmUsage.get(key);
+      if (!prior || prior.monthly_cost_microusd < Number(reserved)) return result();
+      const monthlyCost = prior.monthly_cost_microusd - Number(reserved) + Number(actual);
+      if (monthlyCost > Number(budget)) return result();
+      llmUsage.set(key, { ...prior, monthly_cost_microusd: monthlyCost, updated_at: Number(now) });
+      return result([], 1);
     }
     if (normalized.startsWith('delete from llm_cache where cache_key like')) {
       const prefix = String(values[0]).replace(/%$/, '');
@@ -349,8 +334,12 @@ export async function registerAndLogin(
   return { userId, token };
 }
 
-export async function activateSubscription(harness: RouterHarness, userId: string): Promise<void> {
-  await createSubscriptionStore(harness.env).update(userId, { plan: 'plus', status: 'active' });
+export async function activateSubscription(
+  harness: RouterHarness,
+  userId: string,
+  plan: PaidPlanId = 'plus',
+): Promise<void> {
+  await createSubscriptionStore(harness.env).update(userId, { plan, status: 'active' });
 }
 
 export async function apiJson(

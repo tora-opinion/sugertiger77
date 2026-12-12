@@ -336,7 +336,7 @@ describe('real router + core end-to-end round trips', () => {
   it('redacts LLM metadata and keeps/syncs unknown files when the upstream fails', async () => {
     const harness = makeRouterHarness();
     const account = await registerAndLogin(harness, 'llm@e2e.invalid');
-    await activateSubscription(harness, account.userId);
+    await activateSubscription(harness, account.userId, 'pro');
     const openAiRequests: Array<{ url: string; body: string }> = [];
     const fakeOpenAi: typeof fetch = async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);

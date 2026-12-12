@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, utimes, writeFil
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MULTIPART_THRESHOLD_BYTES } from 'r2-vault-contracts';
 import type {
   Classification,
   CryptoApi,
@@ -487,6 +488,26 @@ describe('createApiClient', () => {
     const typedClient = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch: typedFetch });
     await expect(typedClient.downloadUrls(['x'])).rejects.toBeInstanceOf(VaultApiError);
     await expect(typedClient.downloadUrls(['x'])).rejects.toMatchObject({ code: 'quota_exceeded', status: 402, message: 'over limit' });
+  });
+
+  it.each([403, 503])('preserves plan errors without retrying on HTTP %i', async (status) => {
+    const syncLimitError = { code: 'sync_limit_exceeded', message: 'Monthly sync limit reached' };
+    const planError = { code: 'plan_not_allowed', message: 'Plan does not allow AI classification' };
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+      const error = String(input).endsWith('/v1/llm/classify') ? planError : syncLimitError;
+      return jsonResponse({ error }, status);
+    });
+    const sleep = vi.fn(async () => {});
+    const client = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch, sleep });
+
+    const expectedSyncError = { name: 'VaultApiError', status, ...syncLimitError };
+    await expect(client.uploadUrls([{ objectKey: 'one', size: 1 }])).rejects.toMatchObject(expectedSyncError);
+    await expect(client.multipartCreate('one', MULTIPART_THRESHOLD_BYTES + 1)).rejects.toMatchObject(expectedSyncError);
+    await expect(client.commit(['one'], [])).rejects.toMatchObject(expectedSyncError);
+    await expect(client.classify({ items: [{ ext: '.txt', size: 1, parentDir: '~/Documents' }] }))
+      .rejects.toMatchObject({ name: 'VaultApiError', status, ...planError });
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(sleep).not.toHaveBeenCalled();
   });
 
   it('reads partial commit rejections from a 413 response', async () => {

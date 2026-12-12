@@ -39,7 +39,6 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
     R2_BUCKET_NAME: 'bucket-test-only',
     APP_URL: 'https://app.example.test/',
     LLM_MODEL: 'model-test-only',
-    LLM_MONTHLY_CALL_LIMIT: '10',
     STRIPE_PRICE_PLUS: 'price_plus',
     STRIPE_PRICE_PRO: 'price_pro',
     STRIPE_PRICE_ULTRA: 'price_ultra',

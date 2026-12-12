@@ -36,6 +36,13 @@ interface FakeObjectUsage {
   updated_at: string;
 }
 
+interface FakeLlmUsage {
+  monthly_cost_microusd: number;
+  minute_key: string;
+  minute_count: number;
+  updated_at: number;
+}
+
 export interface FakeMultipartUploadRow {
   upload_id: string;
   user_id: string;
@@ -107,7 +114,7 @@ export class FakeD1 {
   readonly checkoutLeases = new Map<string, { user_id: string; expires_at: number }>();
   readonly objectUsage = new Map<string, FakeObjectUsage>();
   readonly multipartUploads = new Map<string, FakeMultipartUploadRow>();
-  readonly llmUsage = new Map<string, { month_count: number; monthly_input_chars: number }>();
+  readonly llmUsage = new Map<string, FakeLlmUsage>();
   readonly syncUsage = new Map<string, number>();
   readonly llmCache = new Set<string>();
   lifecycleSweepState = {
@@ -500,7 +507,12 @@ export class FakeD1 {
       return result([], changes);
     }
     if (normalized.startsWith('delete from llm_usage where user_id')) {
-      return result([], Number(this.llmUsage.delete(String(values[0]))));
+      const prefix = `${String(values[0])}\0`;
+      let changes = 0;
+      for (const key of this.llmUsage.keys()) {
+        if (key.startsWith(prefix) && this.llmUsage.delete(key)) changes += 1;
+      }
+      return result([], changes);
     }
     if (normalized.startsWith('delete from llm_cache where cache_key like')) {
       const prefix = String(values[0]).replace(/%$/, '');
@@ -803,7 +815,6 @@ export function makeEnv(): { env: Env; db: FakeD1; bucket: FakeBucket } {
     R2_BUCKET_NAME: 'test-vault',
     APP_URL: 'https://app.example.test',
     LLM_MODEL: 'test-model',
-    LLM_MONTHLY_CALL_LIMIT: '100',
     STRIPE_PRICE_PLUS: 'price-plus',
     STRIPE_PRICE_PRO: 'price-pro',
     STRIPE_PRICE_ULTRA: 'price-ultra',

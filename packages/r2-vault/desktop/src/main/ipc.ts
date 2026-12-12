@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve, sep, win32, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VaultServiceError } from 'r2-vault-client';
+import { PAID_PLAN_IDS, type PaidPlanId } from 'r2-vault-contracts';
 import type {
   BackupResult,
   DesktopEvent,
@@ -16,6 +17,7 @@ const IPC_CHANNEL_PREFIX = 'r2-vault:invoke:';
 
 const ERROR_CODES = new Set([
   'not_signed_in', 'no_key', 'bad_credentials', 'subscription_inactive', 'quota_exceeded',
+  'sync_limit_exceeded', 'plan_not_allowed',
   'network', 'cancelled', 'busy', 'invalid_input', 'internal',
 ]);
 
@@ -364,10 +366,10 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
   register('getBillingUrl', (args) => {
     requireArgs(args, 2);
     const kind = args[0];
-    const plan = args[1];
-    failIf(kind !== 'checkout' && kind !== 'portal');
-    failIf(plan !== undefined && plan !== 'basic' && plan !== 'plus' && plan !== 'pro');
-    return service.getBillingUrl(kind as 'checkout' | 'portal', plan as 'basic' | 'plus' | 'pro' | undefined);
+    const plan = args[1] as PaidPlanId | undefined;
+    if (kind !== 'checkout' && kind !== 'portal') throw invalidInput();
+    failIf(plan === undefined ? kind === 'checkout' : !PAID_PLAN_IDS.includes(plan));
+    return service.getBillingUrl(kind, plan);
   });
   register('deleteAccount', (args) => {
     requireArgs(args, 1);

@@ -7,6 +7,7 @@ import {
   makeEnv,
   registerUser,
   TEST_PLAN_QUOTA_BYTES,
+  type FakeD1,
 } from './helpers.js';
 
 vi.mock('r2-vault-contracts', () => ({
@@ -21,6 +22,17 @@ vi.mock('r2-vault-contracts', () => ({
 }));
 
 const PASSWORD = 'correct horse battery';
+
+function seedLlmUsage(db: FakeD1, userId: string, month: string): string {
+  const key = `${userId}\0${month}`;
+  db.llmUsage.set(key, {
+    monthly_cost_microusd: 100,
+    minute_key: `${month}-01T00:00`,
+    minute_count: 1,
+    updated_at: 1,
+  });
+  return key;
+}
 
 function authRequest(path: string, init: RequestInit = {}): Request {
   return new Request(`https://api.example.test${path}`, init);
@@ -362,8 +374,9 @@ describe('auth endpoints', () => {
     const ownEmailPairKey = JSON.stringify([own.email, '192.0.2.99']);
     setup.db.seedAttempt(ownEmailPairKey, 2, Math.floor(Date.now() / 1000));
     setup.db.attempts.set(`email:${own.email}`, { count: 2, window_started_at: Math.floor(Date.now() / 1000) });
-    setup.db.llmUsage.set(own.id, { month_count: 3, monthly_input_chars: 100 });
-    setup.db.llmUsage.set(other.id, { month_count: 1, monthly_input_chars: 20 });
+    seedLlmUsage(setup.db, own.id, '2026-11');
+    seedLlmUsage(setup.db, own.id, '2026-12');
+    const otherUsageKey = seedLlmUsage(setup.db, other.id, '2026-12');
     setup.db.llmCache.add(`u:${own.id}:deadbeef`);
     setup.db.llmCache.add(`u:${other.id}:deadbeef`);
 
@@ -379,8 +392,7 @@ describe('auth endpoints', () => {
     expect(setup.bucket.listPrefixes).toEqual([`u/${own.id}/`, `u/${own.id}/`]);
     expect(setup.bucket.abortedUploadIds).toEqual([pending.uploadId]);
     expect(setup.db.multipartUploads.size).toBe(0);
-    expect(setup.db.llmUsage.has(own.id)).toBe(false);
-    expect(setup.db.llmUsage.has(other.id)).toBe(true);
+    expect([...setup.db.llmUsage.keys()]).toEqual([otherUsageKey]);
     expect([...setup.db.llmCache]).toEqual([`u:${other.id}:deadbeef`]);
     expect(setup.db.attempts.has(ownEmailPairKey)).toBe(false);
     expect(setup.db.attempts.has(`email:${own.email}`)).toBe(false);
@@ -390,7 +402,7 @@ describe('auth endpoints', () => {
     const { userId, token } = await registerUser(setup.env, 'stripe@example.test', PASSWORD);
     const own = setup.db.users.get(userId)!;
     setup.bucket.objects.set(`u/${own.id}/keep`, { size: 7 });
-    setup.db.llmUsage.set(own.id, { month_count: 1, monthly_input_chars: 10 });
+    seedLlmUsage(setup.db, own.id, '2026-12');
 
     let cancellationCalled = false;
     const successfulHandler = createAuthHandler({
@@ -412,7 +424,7 @@ describe('auth endpoints', () => {
     const preserved = setup.db.users.get(registered.userId)!;
     const preservedToken = registered.token;
     setup.bucket.objects.set(`u/${preserved.id}/keep`, { size: 9 });
-    setup.db.llmUsage.set(preserved.id, { month_count: 2, monthly_input_chars: 20 });
+    const preservedUsageKey = seedLlmUsage(setup.db, preserved.id, '2026-12');
     const ip = '192.0.2.53';
     const pair = JSON.stringify([preserved.email, ip]);
     setup.db.seedAttempt(pair, 1, Math.floor(Date.now() / 1000));
@@ -427,7 +439,7 @@ describe('auth endpoints', () => {
     expect(preserved.deletion_started_at).not.toBeNull();
     expect(preserved.tokens_valid_after).toBe(Math.floor(Date.parse(preserved.deletion_started_at!) / 1000) + 1);
     expect(setup.db.attempts.has(pair)).toBe(false);
-    expect(setup.db.llmUsage.has(preserved.id)).toBe(true);
+    expect(setup.db.llmUsage.has(preservedUsageKey)).toBe(true);
     expect(setup.bucket.objects.has(`u/${preserved.id}/keep`)).toBe(true);
     expect(setup.bucket.listPrefixes).not.toContain(`u/${preserved.id}/`);
     const oldMe = await handleAuth(authRequest('/v1/me', { headers: bearer(preservedToken) }), setup.env, executionContext());

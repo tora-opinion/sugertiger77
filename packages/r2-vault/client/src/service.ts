@@ -858,15 +858,12 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         });
       }
       const response = await fetchForOperation(input, init);
-      if (syncLimitGuard && response.status === 403) {
-        const url = input instanceof URL ? input : new URL(input instanceof Request ? input.url : String(input));
-        if (url.pathname.endsWith('/v1/storage/commit')) {
-          // Core currently normalizes unknown API codes to `internal`; keep the
-          // commit code here so later sync requests can stop at this boundary.
-          const payload: unknown = await response.clone().json().catch(() => undefined);
-          if (isRecord(payload) && isRecord(payload.error) && payload.error.code === 'sync_limit_exceeded') {
-            syncLimitGuard.reached = true;
-          }
+      if (syncLimitGuard && init?.method === 'POST' && response.status === 403) {
+        // The engine can record a storage API error as a per-file failure.
+        // Report the monthly limit at backup level and stop later sync requests.
+        const payload: unknown = await response.clone().json().catch(() => undefined);
+        if (decodeApiErrorCode(payload) === 'sync_limit_exceeded') {
+          syncLimitGuard.reached = true;
         }
       }
       return response;

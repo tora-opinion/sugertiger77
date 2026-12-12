@@ -110,6 +110,8 @@ const API_ERROR_CODES: readonly ApiErrorCode[] = [
   'invalid_request',
   'subscription_inactive',
   'quota_exceeded',
+  'sync_limit_exceeded',
+  'plan_not_allowed',
   'rate_limited',
   'llm_budget_exceeded',
   'not_found',
@@ -302,7 +304,8 @@ export function createApiClient(opts: {
         return errorPayload;
       }
       const apiError = apiErrorFrom(response.status, errorPayload);
-      const neverRetry = apiError.code === 'subscription_inactive' || apiError.code === 'quota_exceeded';
+      const neverRetry = apiError.code === 'subscription_inactive' || apiError.code === 'quota_exceeded'
+        || apiError.code === 'sync_limit_exceeded' || apiError.code === 'plan_not_allowed';
       const retryableStatus = response.status === 429 || response.status >= 500;
       if (!neverRetry && retryableStatus && attempt < MAX_RETRIES) {
         await sleep(100 * (2 ** attempt));

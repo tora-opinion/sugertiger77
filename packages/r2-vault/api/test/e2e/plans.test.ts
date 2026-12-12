@@ -1,0 +1,96 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { createSubscriptionStore } from '../../src/auth/index.js';
+import { estimateMaximumRequestCostMicroUsd } from '../../src/llm/index.js';
+import { bearer } from '../storage/helpers.js';
+import { activateSubscription, apiJson, makeRouterHarness, registerAndLogin } from './helpers.js';
+
+const llmRequest = { items: [{ ext: '.zxq', size: 24, parentDir: '~/Projects' }] };
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it('uses the same account plan and status for profile, upload access, and AI access', async () => {
+  const harness = makeRouterHarness();
+  const { userId, token } = await registerAndLogin(harness, 'plan-state@e2e.invalid');
+  const store = createSubscriptionStore(harness.env);
+  const upstream = vi.fn(async () => Response.json({ status: 'completed', output: [] }));
+  vi.stubGlobal('fetch', upstream);
+
+  const profile = () => harness.routerFetch('https://api.example.test/v1/me', { headers: bearer(token) });
+  const classify = () => apiJson(harness, token, '/v1/llm/classify', llmRequest);
+  const reserveUpload = (objectKey: string) => apiJson(harness, token, '/v1/storage/upload-urls', {
+    objects: [{ objectKey, size: 4 }],
+  });
+
+  const freeProfile = await profile();
+  expect(freeProfile.status).toBe(200);
+  expect(await freeProfile.json()).toMatchObject({
+    plan: 'free', subscriptionStatus: 'active',
+    limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 0, llmEnabled: false },
+  });
+  expect((await reserveUpload('free-data.enc')).status).toBe(200);
+  const free = await classify();
+  expect(free.status).toBe(403);
+  expect(await free.json()).toMatchObject({ error: { code: 'plan_not_allowed' } });
+  expect(upstream).toHaveBeenCalledTimes(0);
+  expect(harness.db.llmUsage.size).toBe(0);
+
+  await store.update(userId, { plan: 'pro', status: 'active' });
+  expect(await (await profile()).json()).toMatchObject({
+    plan: 'pro', subscriptionStatus: 'active', limits: { monthlySyncLimit: null, llmEnabled: true },
+  });
+  expect((await classify()).status).toBe(200);
+  expect(upstream).toHaveBeenCalledTimes(1);
+
+  await store.update(userId, { status: 'canceled' });
+  expect(await (await profile()).json()).toMatchObject({ plan: 'pro', subscriptionStatus: 'canceled' });
+  const canceled = await classify();
+  expect(canceled.status).toBe(402);
+  expect(await canceled.json()).toMatchObject({ error: { code: 'subscription_inactive' } });
+  const blockedUpload = await reserveUpload('canceled-data.enc');
+  expect(blockedUpload.status).toBe(402);
+  expect(await blockedUpload.json()).toMatchObject({ error: { code: 'subscription_inactive' } });
+  expect(upstream).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ['pro', 10_000_000],
+  ['ultra', 50_000_000],
+] as const)('admits one of two concurrent %s requests when only one estimate fits the budget', async (plan, budget) => {
+  const month = '2026-12';
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(`${month}-15T01:02:03Z`));
+  const harness = makeRouterHarness();
+  const { userId, token } = await registerAndLogin(harness, 'llm-budget@e2e.invalid');
+  await activateSubscription(harness, userId, plan);
+  const classify = () => apiJson(harness, token, '/v1/llm/classify', llmRequest);
+  let upstreamBody = '';
+  const upstream = vi.fn<typeof fetch>(async (input, init) => {
+    upstreamBody = await new Request(input, init).text();
+    return Response.json({
+      status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 2 },
+    });
+  });
+  vi.stubGlobal('fetch', upstream);
+
+  expect((await classify()).status).toBe(200);
+  expect(upstream).toHaveBeenCalledTimes(1);
+  const reservation = estimateMaximumRequestCostMicroUsd(upstreamBody);
+  const key = `${userId}\0${month}`;
+  const usage = harness.db.llmUsage.get(key)!;
+  expect(usage).toMatchObject({ monthly_cost_microusd: 2, minute_count: 1 });
+  harness.db.llmUsage.set(key, { ...usage, monthly_cost_microusd: budget - reservation });
+
+  const responses = await Promise.all([classify(), classify()]);
+  expect(responses.map(({ status }) => status).sort()).toEqual([200, 429]);
+  expect(await responses.find(({ status }) => status === 429)!.json()).toMatchObject({
+    error: { code: 'llm_budget_exceeded' },
+  });
+  expect(upstream).toHaveBeenCalledTimes(2);
+  expect(harness.db.llmUsage.get(key)).toMatchObject({
+    monthly_cost_microusd: budget - reservation + 2,
+    minute_count: 2,
+  });
+});
