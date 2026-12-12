@@ -16,6 +16,8 @@ CREATE TABLE users_new (
     CHECK (subscription_status IN ('none', 'trialing', 'active', 'past_due', 'canceled')),
   stripe_customer_id TEXT UNIQUE,
   current_period_end TEXT,
+  ai_budget_period_end TEXT,
+  ai_budget_granted_microusd INTEGER NOT NULL DEFAULT 0 CHECK (ai_budget_granted_microusd >= 0),
   bytes_used INTEGER NOT NULL DEFAULT 0 CHECK (bytes_used >= 0),
   stripe_subscription_id TEXT,
   deletion_started_at TEXT,
@@ -32,6 +34,7 @@ INSERT INTO users_new (
 SELECT
   id, email, password_hash, password_salt, created_at,
   CASE
+    WHEN subscription_status = 'canceled' AND deletion_started_at IS NULL THEN 'free'
     WHEN plan IS NULL AND subscription_status = 'none' THEN 'free'
     WHEN plan = 'basic' THEN 'plus'
     WHEN plan = 'plus' THEN 'pro'
@@ -39,8 +42,15 @@ SELECT
     ELSE plan
   END,
   0, -- The 0013 schema has no separate AI subscription.
-  CASE WHEN plan IS NULL AND subscription_status = 'none' THEN 'active' ELSE subscription_status END,
-  stripe_customer_id, current_period_end, bytes_used, stripe_subscription_id,
+  CASE
+    WHEN subscription_status = 'canceled' AND deletion_started_at IS NULL THEN 'active'
+    WHEN plan IS NULL AND subscription_status = 'none' THEN 'active'
+    ELSE subscription_status
+  END,
+  stripe_customer_id,
+  CASE WHEN subscription_status = 'canceled' AND deletion_started_at IS NULL THEN NULL ELSE current_period_end END,
+  bytes_used,
+  CASE WHEN subscription_status = 'canceled' AND deletion_started_at IS NULL THEN NULL ELSE stripe_subscription_id END,
   deletion_started_at, tokens_valid_after, storage_commit_id
 FROM users_before_plans;
 

@@ -82,7 +82,14 @@ class MemorySubscriptionStore implements InternalSubscriptionStore {
 
   async get(userId: string): Promise<InternalSubscriptionRecord | null> {
     const record = this.records.get(userId);
-    return record ? { ...record, stripeSubscriptionId: this.stripeSubscriptionIds.get(userId) ?? null } : null;
+    return record
+      ? {
+        ...record,
+        stripeSubscriptionId: this.stripeSubscriptionIds.get(userId) ?? null,
+        aiBudgetPeriodEnd: null,
+        aiBudgetGrantedMicroUsd: 0,
+      }
+      : null;
   }
 
   async findByStripeCustomerId(customerId: string): Promise<InternalSubscriptionRecord | null> {
@@ -386,9 +393,14 @@ function subscriptionObject(
     id,
     customer,
     status,
+    current_period_start: currentPeriodEnd - 2_592_000,
     current_period_end: currentPeriodEnd,
     items: {
-      data: [{ price: { id: price }, current_period_end: currentPeriodEnd }],
+      data: [{
+        id: 'si_base', price: { id: price }, quantity: 1,
+        current_period_start: currentPeriodEnd - 2_592_000,
+        current_period_end: currentPeriodEnd,
+      }],
     },
   };
 }
@@ -912,21 +924,82 @@ describe('billing AI add-on', () => {
         plan, ai_addon: Number(enabled), subscription_status: 'trialing', stripe_subscription_id: 'sub_123',
       });
     }
-    // Every removal checks for lingering Stripe charges, even on a retry.
-    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123', 'sub_123', 'sub_123', 'sub_123']);
+    // Every request — including no-ops — confirms the latest Stripe subscription state.
+    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123', 'sub_123', 'sub_123', 'sub_123', 'sub_123']);
     expect(update.mock.calls.map(([, params]) => params.items)).toEqual([
       [{ price: 'price_ai', quantity: 1 }],
       [{ id: 'si_price_ai', deleted: true }],
       [{ price: 'price_ai', quantity: 1 }],
     ]);
-    const keys = update.mock.calls.map(([id, params, options]) => {
+    const keys = update.mock.calls.map(([id, params, options], index) => {
       expect(id).toBe('sub_123');
-      expect(params.proration_behavior).toBe('create_prorations');
+      // Enabling bills the remainder of the period at once; disabling never refunds.
+      expect(params.proration_behavior).toBe(index === 1 ? 'none' : 'always_invoice');
       expect(options?.idempotencyKey).toMatch(/^r2-vault-ai-addon-/);
       return options?.idempotencyKey;
     });
     expect(new Set(keys).size).toBe(3);
     expect(fixture.calls.checkoutParams).toBeNull();
+  });
+
+  it('grants a prorated AI budget on enable, keeps it on disable, caps re-enable, and resets it on renewal', async () => {
+    const { sqlite, fixture, toggle, sync } = setup();
+    // The fixed clock is 1_700_000_000_000 ms; this period ends exactly halfway through.
+    const end = 1_700_000_000 + 1_296_000;
+    const start = end - 2_592_000;
+    const endIso = new Date(end * 1000).toISOString();
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      current_period_start: start,
+      current_period_end: end,
+      items: { data: [{
+        id: 'si_base', price: 'price_plus', quantity: 1,
+        current_period_start: start, current_period_end: end,
+      }] },
+    });
+    const budgetRow = () => sqlite.prepare(
+      'SELECT ai_addon, ai_budget_period_end, ai_budget_granted_microusd FROM users',
+    ).get() as { ai_addon: number; ai_budget_period_end: string | null; ai_budget_granted_microusd: number };
+
+    // Enabling mid-period bills half the period, so only half the dollar budget is granted.
+    expect((await toggle(true)).status).toBe(200);
+    expect(budgetRow()).toEqual({
+      ai_addon: 1, ai_budget_period_end: endIso, ai_budget_granted_microusd: 500_000,
+    });
+
+    // Disabling never refunds, and the grant record is kept for a same-period re-enable.
+    expect((await toggle(false)).status).toBe(200);
+    expect(budgetRow()).toEqual({
+      ai_addon: 0, ai_budget_period_end: endIso, ai_budget_granted_microusd: 500_000,
+    });
+
+    // Re-enabling accumulates the prorated remainder but never exceeds the full dollar.
+    expect((await toggle(true)).status).toBe(200);
+    expect(budgetRow()).toEqual({
+      ai_addon: 1, ai_budget_period_end: endIso, ai_budget_granted_microusd: 1_000_000,
+    });
+
+    // Renewal (the period end advanced with the AI item present) resets the grant to the full dollar.
+    const nextEnd = end + 2_592_000;
+    const nextEndIso = new Date(nextEnd * 1000).toISOString();
+    sqlite.prepare('UPDATE users SET ai_budget_granted_microusd = 123').run();
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      current_period_start: end,
+      current_period_end: nextEnd,
+      items: { data: [
+        {
+          id: 'si_base', price: 'price_plus', quantity: 1,
+          current_period_start: end, current_period_end: nextEnd,
+        },
+        { id: 'si_price_ai', price: 'price_ai', quantity: 1 },
+      ], },
+      metadata: { aiPriceId: 'price_ai' },
+    });
+    await sync(100);
+    expect(budgetRow()).toEqual({
+      ai_addon: 1, ai_budget_period_end: nextEndIso, ai_budget_granted_microusd: 1_000_000,
+    });
   });
 
   it('requires a configured AI Price for signup only and remembers which Stripe item to remove', async () => {
@@ -978,7 +1051,7 @@ describe('billing AI add-on', () => {
     fixture.setSubscription('sub_123', {
       ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
       metadata: { aiPriceId: 'price_ai_v1' },
-      items: { data: [{ id: 'si_base', price: 'price_plus' }, { id: 'si_old', price: { id: 'price_ai_v1' } }] },
+      items: { data: [{ id: 'si_base', price: 'price_plus', quantity: 1 }, { id: 'si_old', price: { id: 'price_ai_v1' }, quantity: 1 }] },
     });
     for (let attempt = 0; attempt < 2; attempt++) {
       expect(await json(await toggle(true))).toEqual({ aiAddon: true });
@@ -1004,24 +1077,68 @@ describe('billing AI add-on', () => {
     expect(stored()).toMatchObject({ plan: 'plus', ai_addon: 0 });
   });
 
-  it('removes all saved, legacy and current AI items even if the DB already says off', async () => {
+  it('refuses to touch a subscription with duplicate AI items instead of guessing which to remove', async () => {
     const { env, fixture, toggle, update, stored } = setup();
     env.STRIPE_LEGACY_PRICE_AI = 'price_ai_v0, price_ai_v1';
-    const base = { id: 'si_base', price: { id: 'price_plus' } };
+    const base = { id: 'si_base', price: { id: 'price_plus' }, quantity: 1 };
     fixture.setSubscription('sub_123', {
       ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
       metadata: { aiPriceId: 'price_ai_v2' },
       items: { data: [
-        { id: 'si_legacy', price: 'price_ai_v1' }, base,
-        { id: 'si_saved', price: 'price_ai_v2' }, { id: 'si_current', price: 'price_ai' },
+        { id: 'si_legacy', price: 'price_ai_v1', quantity: 1 }, base,
+        { id: 'si_saved', price: 'price_ai_v2', quantity: 1 }, { id: 'si_current', price: 'price_ai', quantity: 1 },
       ] },
     });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    onTestFinished(() => warn.mockRestore());
     expect(stored()?.ai_addon).toBe(0);
-    expect(await json(await toggle(false))).toEqual({ aiAddon: false });
-    expect(update.mock.calls.map(([, params]) => params.items)).toEqual([[
-      { id: 'si_legacy', deleted: true }, { id: 'si_saved', deleted: true }, { id: 'si_current', deleted: true },
-    ]]);
-    expect(await fixture.stripe.subscriptions.retrieve('sub_123')).toMatchObject({ items: { data: [base] } });
+    for (const enabled of [false, true]) {
+      expect((await toggle(enabled)).status).toBe(409);
+    }
+    expect(update).not.toHaveBeenCalled();
+    expect(stored()?.ai_addon).toBe(0);
+    expect(warn).toHaveBeenCalledWith('stripe_subscription_item_shape_invalid');
+  });
+
+  it.each([
+    ['a base item with quantity 2', {
+      items: { data: [
+        { id: 'si_base', price: 'price_plus', quantity: 2 },
+        { id: 'si_ai', price: 'price_ai', quantity: 1 },
+      ] },
+    }],
+    ['two base plan items', {
+      items: { data: [
+        { id: 'si_base', price: 'price_plus', quantity: 1 },
+        { id: 'si_base2', price: 'price_pro', quantity: 1 },
+        { id: 'si_ai', price: 'price_ai', quantity: 1 },
+      ] },
+    }],
+    ['an AI item with quantity 3', {
+      items: { data: [
+        { id: 'si_base', price: 'price_plus', quantity: 1 },
+        { id: 'si_ai', price: 'price_ai', quantity: 3 },
+      ] },
+    }],
+  ])('does not widen entitlements for %s', async (_label, shape) => {
+    const { sqlite, fixture, toggle, update, stored, sync } = setup();
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      ...shape,
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    onTestFinished(() => warn.mockRestore());
+    // The webhook must not adopt the malformed plan or AI item.
+    await sync(100);
+    expect(stored()?.plan).toBe('free');
+    expect(stored()?.ai_addon).toBe(0);
+    // The AI API refuses both directions rather than guessing.
+    for (const enabled of [true, false]) {
+      expect((await toggle(enabled)).status).toBe(409);
+    }
+    expect(update).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith('stripe_subscription_item_shape_invalid');
+    void sqlite;
   });
 
   it('syncs a legacy AI item without a sale Price and never treats a saved base Price as AI', async () => {
@@ -1032,7 +1149,7 @@ describe('billing AI add-on', () => {
     fixture.setSubscription('sub_123', {
       ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_old_plus'),
       metadata: { aiPriceId: 'price_old_plus' },
-      items: { data: [{ id: 'si_base', price: 'price_old_plus' }, { id: 'si_old', price: 'price_ai_v0' }] },
+      items: { data: [{ id: 'si_base', price: 'price_old_plus', quantity: 1 }, { id: 'si_old', price: 'price_ai_v0', quantity: 1 }] },
     });
     await sync(100);
     expect(stored()).toMatchObject({ plan: 'plus', ai_addon: 1 });
@@ -1049,7 +1166,7 @@ describe('billing AI add-on', () => {
     fixture.setSubscription('sub_123', {
       ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
       metadata: { aiPriceId: 'price_plus' },
-      items: { data: [{ id: 'base', price: 'price_plus' }, { id: 'other', price: 'price_other' }] },
+      items: { data: [{ id: 'base', price: 'price_plus', quantity: 1 }, { id: 'other', price: 'price_other', quantity: 1 }] },
     });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     onTestFinished(() => warn.mockRestore());
@@ -1063,7 +1180,7 @@ describe('billing AI add-on', () => {
     sqlite.exec('UPDATE users SET ai_addon = 1');
     fixture.setSubscription('sub_123', {
       ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
-      items: { data: [{ id: 'si_base', price: 'price_plus' }, { id: 'si_unknown', price: 'price_unknown' }] },
+      items: { data: [{ id: 'si_base', price: 'price_plus', quantity: 1 }, { id: 'si_unknown', price: 'price_unknown', quantity: 1 }] },
     });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     onTestFinished(() => warn.mockRestore());
@@ -1083,8 +1200,8 @@ describe('billing AI add-on', () => {
     fixture.setSubscription('sub_123', {
       ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
       items: { data: [
-        { id: 'si_base', price: 'price_plus' }, { id: 'si_ai', price: 'price_ai' },
-        { id: 'si_unknown', price: 'price_unknown' },
+        { id: 'si_base', price: 'price_plus', quantity: 1 }, { id: 'si_ai', price: 'price_ai', quantity: 1 },
+        { id: 'si_unknown', price: 'price_unknown', quantity: 1 },
       ] },
     });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -1100,7 +1217,7 @@ describe('billing AI add-on', () => {
     const { fixture, toggle, update, stored } = setup();
     fixture.setSubscription('sub_123', {
       ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
-      items: { data: [{ id: 'ai', price: 'price_ai' }, { id: 'base', price: 'price_plus' }] },
+      items: { data: [{ id: 'ai', price: 'price_ai', quantity: 1 }, { id: 'base', price: 'price_plus', quantity: 1 }] },
     });
     expect((await toggle(true)).status).toBe(200);
     expect(stored()?.ai_addon).toBe(1);
@@ -1171,7 +1288,10 @@ describe('billing AI add-on', () => {
         replace();
         return {
           ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
-          items: { data: [{ price: 'price_plus' }, { price: 'price_ai' }] },
+          items: { data: [
+            { id: 'si_base', price: 'price_plus', quantity: 1 },
+            { id: 'si_price_ai', price: 'price_ai', quantity: 1 },
+          ] },
         };
       });
     } else {
@@ -1194,7 +1314,10 @@ describe('billing AI add-on', () => {
     env.STRIPE_PRICE_AI = '';
     update.mockResolvedValueOnce({
       ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
-      items: { data: [{ price: 'price_plus' }, { price: 'price_ai' }] },
+      items: { data: [
+        { id: 'si_base', price: 'price_plus', quantity: 1 },
+        { id: 'si_price_ai', price: 'price_ai', quantity: 1 },
+      ] },
     });
     expect((await toggle(false)).status).toBe(500);
     expect(stored()?.ai_addon).toBe(1);
@@ -1205,7 +1328,10 @@ describe('billing AI add-on', () => {
     update.mockImplementationOnce(async () => {
       fixture.setSubscription('sub_123', {
         ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
-        items: { data: [{ price: 'price_plus' }, { price: 'price_ai' }] },
+        items: { data: [
+          { id: 'si_base', price: 'price_plus', quantity: 1 },
+          { id: 'si_price_ai', price: 'price_ai', quantity: 1 },
+        ] },
       });
       throw new Error('transient failure');
     });
@@ -1298,8 +1424,14 @@ describe('billing webhook', () => {
     const { sqlite, env, handler, fixture } = billingSqlite();
     env.STRIPE_PRICE_AI = 'price_ai';
     env.STRIPE_LEGACY_PRICE_MAP = '{"price_old_plus":"pro"}';
-    const ai = { id: 'si_ai', price: { id: 'price_ai' }, current_period_end: 1_893_456_000 };
-    const base = { id: 'si_base', price: 'price_plus', current_period_end: 1_800_000_000 };
+    const ai = {
+      id: 'si_ai', price: { id: 'price_ai' }, quantity: 1,
+      current_period_start: 1_893_456_000 - 2_592_000, current_period_end: 1_893_456_000,
+    };
+    const base = {
+      id: 'si_base', price: 'price_plus', quantity: 1,
+      current_period_start: 1_800_000_000 - 2_592_000, current_period_end: 1_800_000_000,
+    };
     const signal = async (created: number, data: unknown[], status = 'active') => {
       fixture.setEvent(webhookEvent('customer.subscription.updated',
         subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_ultra'), `evt_${created}`, created));
@@ -1319,14 +1451,19 @@ describe('billing webhook', () => {
       await signal(200, [{ ...base, price: 'price_old_plus' }, ai], 'trialing');
       expect(stored.get()).toMatchObject({ plan: 'pro', ai_addon: 1, subscription_status: 'trialing' });
       await signal(300, [ai]);
+      // A subscription without exactly one base item is an invalid shape: entitlements are preserved, not widened.
       expect(stored.get()).toMatchObject({ plan: 'pro', ai_addon: 1 });
-      expect(warning).not.toHaveBeenCalled();
+      expect(warning.mock.calls).toEqual([['stripe_subscription_item_shape_invalid']]);
 
       await signal(400, [base]);
       expect(stored.get()).toMatchObject({ plan: 'plus', ai_addon: 0 });
       await signal(500, [ai, { ...base, price: 'price_unknown' }], 'past_due');
       expect(stored.get()).toMatchObject({ plan: 'plus', ai_addon: 1, subscription_status: 'past_due' });
-      expect(warning.mock.calls).toEqual([['stripe_unknown_price']]);
+      expect(warning.mock.calls).toEqual([
+        ['stripe_subscription_item_shape_invalid'],
+        ['stripe_unknown_price'],
+        ['stripe_subscription_item_shape_invalid'],
+      ]);
 
       await signal(600, [ai, base], 'canceled');
       expect(stored.get()).toEqual({
