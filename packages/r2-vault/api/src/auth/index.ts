@@ -1,4 +1,8 @@
-import { PLAN_QUOTA_BYTES } from 'r2-vault-contracts';
+import {
+  PLAN_LLM_MONTHLY_BUDGET_MICROUSD,
+  PLAN_MONTHLY_SYNC_LIMIT,
+  PLAN_QUOTA_BYTES,
+} from 'r2-vault-contracts';
 import type { AuthedUser, DeleteAccountRequest, PlanId, SubscriptionRecord, SubscriptionStore } from 'r2-vault-contracts';
 import type { Env } from '../env.js';
 
@@ -340,7 +344,8 @@ async function handleRegister(req: Request, env: Env): Promise<Response> {
 
   try {
     await env.DB.prepare(
-      'INSERT INTO users (id, email, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)',
+      `INSERT INTO users (id, email, password_hash, password_salt, created_at, plan, subscription_status)
+       VALUES (?, ?, ?, ?, ?, 'free', 'active')`,
     )
       .bind(userId, email, encodePasswordHash(salt, passwordHash), toHex(salt), createdAt)
       .run();
@@ -467,12 +472,24 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
     .bind(user.userId)
     .first<Pick<UserRow, 'id' | 'email' | 'plan' | 'subscription_status' | 'bytes_used'>>();
   if (!row) throw new AuthError(401, 'unauthorized', 'unauthorized');
+  const usage = await env.DB.prepare(
+    `SELECT sync_count FROM sync_usage
+     WHERE user_id = ? AND month_key = strftime('%Y-%m', 'now')`,
+  ).bind(user.userId).first<{ sync_count: number }>();
+  const plan = row.plan && Object.prototype.hasOwnProperty.call(PLAN_MONTHLY_SYNC_LIMIT, row.plan)
+    ? row.plan
+    : null;
   return Response.json({
     userId: row.id,
     email: row.email,
     plan: row.plan,
     subscriptionStatus: row.subscription_status,
     usage: { bytesUsed: row.bytes_used, quotaBytes: quotaFor(row.plan) },
+    limits: {
+      monthlySyncLimit: plan ? PLAN_MONTHLY_SYNC_LIMIT[plan] : 0,
+      syncsUsedThisMonth: usage?.sync_count ?? 0,
+      llmEnabled: plan !== null && PLAN_LLM_MONTHLY_BUDGET_MICROUSD[plan] > 0,
+    },
   });
 }
 

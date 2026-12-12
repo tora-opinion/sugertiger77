@@ -11,10 +11,13 @@ import {
 
 vi.mock('r2-vault-contracts', () => ({
   PLAN_QUOTA_BYTES: {
-    basic: 100 * 1024 ** 3,
-    plus: 500 * 1024 ** 3,
-    pro: 2 * 1024 ** 4,
+    free: 5 * 1024 ** 3,
+    plus: 100 * 1024 ** 3,
+    pro: 500 * 1024 ** 3,
+    ultra: 2 * 1024 ** 4,
   },
+  PLAN_MONTHLY_SYNC_LIMIT: { free: 1, plus: null, pro: null, ultra: null },
+  PLAN_LLM_MONTHLY_BUDGET_MICROUSD: { free: 0, plus: 0, pro: 10_000_000, ultra: 50_000_000 },
 }));
 
 const PASSWORD = 'correct horse battery';
@@ -65,6 +68,8 @@ describe('auth endpoints', () => {
     expect(response?.status).toBe(201);
     const body = await response!.json() as { userId: string; token: string };
     const row = setup.db.users.get(body.userId)!;
+    expect(row.plan).toBe('free');
+    expect(row.subscription_status).toBe('active');
     expect(row.email).toBe('user@example.test');
     expect(row.password_salt).toMatch(/^[0-9a-f]{32}$/);
     expect(row.password_hash).toMatch(/^pbkdf2-sha256\$100000\$[0-9a-f]{32}\$[0-9a-f]{64}$/);
@@ -80,6 +85,12 @@ describe('auth endpoints', () => {
     const tokenPayload = JSON.parse(atob(payloadPart + '='.repeat((4 - payloadPart.length % 4) % 4))) as { iat: number; exp: number };
     expect(tokenPayload.exp - tokenPayload.iat).toBe(7 * 24 * 60 * 60);
     expect(await authenticate(authRequest('/v1/me', { headers: bearer(body.token) }), setup.env)).toEqual({ userId: body.userId });
+    const profile = await handleAuth(authRequest('/v1/me', { headers: bearer(body.token) }), setup.env, executionContext());
+    expect(await profile!.json()).toMatchObject({
+      plan: 'free',
+      usage: { bytesUsed: 0, quotaBytes: 5 * 1024 ** 3 },
+      limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 0, llmEnabled: false },
+    });
 
     const duplicate = await postAuth(setup.env, '/v1/auth/register', { email: 'USER@example.test', password: PASSWORD });
     expect(duplicate?.status).toBe(400);
@@ -189,6 +200,7 @@ describe('auth endpoints', () => {
 
   it('returns the user profile and quota', async () => {
     const user = setup.db.addUser({ plan: 'plus', bytes_used: 1234, subscription_status: 'trialing' });
+    setup.db.recordSync(user.id);
     const registeredToken = await signedJwt(setup.env.JWT_SECRET, { alg: 'HS256', typ: 'JWT' }, {
       sub: user.id,
       iat: Math.floor(Date.now() / 1000),
@@ -202,6 +214,14 @@ describe('auth endpoints', () => {
       plan: 'plus',
       subscriptionStatus: 'trialing',
       usage: { bytesUsed: 1234, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, llmEnabled: false },
+    });
+
+    user.plan = 'pro';
+    const proProfile = await handleAuth(authRequest('/v1/me', { headers: bearer(registeredToken) }), setup.env, executionContext());
+    expect(await proProfile!.json()).toMatchObject({
+      usage: { quotaBytes: TEST_PLAN_QUOTA_BYTES.pro },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, llmEnabled: true },
     });
 
     user.plan = null;
@@ -481,7 +501,7 @@ describe('auth endpoints', () => {
 
   it('implements SubscriptionStore get, lookup, partial whitelisted update, and email lookup', async () => {
     const user = setup.db.addUser({
-      plan: 'basic',
+      plan: 'plus',
       stripe_customer_id: 'cus_test',
       current_period_end: null,
       subscription_status: 'past_due',
@@ -489,7 +509,7 @@ describe('auth endpoints', () => {
     const store = createSubscriptionStore(setup.env);
     expect(await store.get(user.id)).toEqual({
       userId: user.id,
-      plan: 'basic',
+      plan: 'plus',
       status: 'past_due',
       stripeCustomerId: 'cus_test',
       currentPeriodEnd: null,

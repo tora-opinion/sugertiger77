@@ -317,6 +317,7 @@ export function makeStorageEnv() {
       state.version += 1;
       state.object_key = String(objectKey);
       state.object_size = Number(objectSize);
+      setup.db.recordSync(userId);
       return result([], 1);
     }
 
@@ -332,6 +333,7 @@ export function makeStorageEnv() {
         object_key: String(objectKeyValue),
         object_size: Number(objectSizeValue),
       });
+      setup.db.recordSync(userId);
       return result([], 1);
     }
 

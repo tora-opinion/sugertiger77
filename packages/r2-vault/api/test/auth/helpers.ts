@@ -6,7 +6,7 @@ export interface FakeUser {
   password_hash: string;
   password_salt: string;
   created_at: string;
-  plan: 'basic' | 'plus' | 'pro' | null;
+  plan: 'free' | 'plus' | 'pro' | 'ultra' | null;
   subscription_status: 'none' | 'trialing' | 'active' | 'past_due' | 'canceled';
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
@@ -18,9 +18,10 @@ export interface FakeUser {
 }
 
 export const TEST_PLAN_QUOTA_BYTES = {
-  basic: 100 * 1024 ** 3,
-  plus: 500 * 1024 ** 3,
-  pro: 2 * 1024 ** 4,
+  free: 5 * 1024 ** 3,
+  plus: 100 * 1024 ** 3,
+  pro: 500 * 1024 ** 3,
+  ultra: 2 * 1024 ** 4,
 } as const;
 
 interface FakeAttempt {
@@ -107,6 +108,7 @@ export class FakeD1 {
   readonly objectUsage = new Map<string, FakeObjectUsage>();
   readonly multipartUploads = new Map<string, FakeMultipartUploadRow>();
   readonly llmUsage = new Map<string, { month_count: number; monthly_input_chars: number }>();
+  readonly syncUsage = new Map<string, number>();
   readonly llmCache = new Set<string>();
   lifecycleSweepState = {
     user_cursor: null as string | null,
@@ -129,6 +131,7 @@ export class FakeD1 {
     const objectUsage = copy(this.objectUsage);
     const multipartUploads = copy(this.multipartUploads);
     const llmUsage = copy(this.llmUsage);
+    const syncUsage = copy(this.syncUsage);
     try {
       return statements.map((statement) => this.execute(statement.boundSql, statement.boundValues));
     } catch (error) {
@@ -138,6 +141,7 @@ export class FakeD1 {
       this.replaceMap(this.objectUsage, objectUsage);
       this.replaceMap(this.multipartUploads, multipartUploads);
       this.replaceMap(this.llmUsage, llmUsage);
+      this.replaceMap(this.syncUsage, syncUsage);
       throw error;
     }
   }
@@ -149,7 +153,7 @@ export class FakeD1 {
       password_hash: '00'.repeat(32),
       password_salt: '11'.repeat(16),
       created_at: new Date().toISOString(),
-      plan: 'basic',
+      plan: 'plus',
       subscription_status: 'active',
       stripe_customer_id: null,
       stripe_subscription_id: null,
@@ -161,6 +165,19 @@ export class FakeD1 {
     };
     this.users.set(user.id, user);
     return user;
+  }
+
+  syncUsageKey(userId: string, monthKey = new Date().toISOString().slice(0, 7)): string {
+    return `${userId}\0${monthKey}`;
+  }
+
+  syncsUsed(userId: string, monthKey = new Date().toISOString().slice(0, 7)): number {
+    return this.syncUsage.get(this.syncUsageKey(userId, monthKey)) ?? 0;
+  }
+
+  recordSync(userId: string, monthKey = new Date().toISOString().slice(0, 7)): void {
+    const key = this.syncUsageKey(userId, monthKey);
+    this.syncUsage.set(key, (this.syncUsage.get(key) ?? 0) + 1);
   }
 
   execute(sql: string, values: unknown[]): FakeResult {
@@ -225,6 +242,11 @@ export class FakeD1 {
         subscription_status: user.subscription_status,
         bytes_used: user.bytes_used,
       }] : []);
+    }
+    if (normalized.startsWith('select sync_count from sync_usage where user_id = ?')) {
+      const userId = String(values[0]);
+      const count = this.syncsUsed(userId);
+      return result(count > 0 ? [{ sync_count: count }] : []);
     }
     if (normalized.startsWith('select id, plan, subscription_status, bytes_used, deletion_started_at from users')) {
       const user = this.users.get(String(values[0]));
@@ -441,8 +463,8 @@ export class FakeD1 {
         password_hash: passwordHash,
         password_salt: passwordSalt,
         created_at: createdAt,
-        plan: null,
-        subscription_status: 'none',
+        plan: 'free',
+        subscription_status: 'active',
         stripe_customer_id: null,
         stripe_subscription_id: null,
         current_period_end: null,
@@ -564,6 +586,9 @@ export class FakeD1 {
         }
         for (const [uploadId, upload] of this.multipartUploads) {
           if (upload.user_id === id) this.multipartUploads.delete(uploadId);
+        }
+        for (const key of this.syncUsage.keys()) {
+          if (key.startsWith(`${id}\0`)) this.syncUsage.delete(key);
         }
       }
       return result([], Number(changed));
@@ -779,9 +804,9 @@ export function makeEnv(): { env: Env; db: FakeD1; bucket: FakeBucket } {
     APP_URL: 'https://app.example.test',
     LLM_MODEL: 'test-model',
     LLM_MONTHLY_CALL_LIMIT: '100',
-    STRIPE_PRICE_BASIC: 'price-basic',
     STRIPE_PRICE_PLUS: 'price-plus',
     STRIPE_PRICE_PRO: 'price-pro',
+    STRIPE_PRICE_ULTRA: 'price-ultra',
   };
   return { env: env as unknown as Env, db, bucket };
 }

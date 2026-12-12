@@ -350,7 +350,7 @@ export async function registerAndLogin(
 }
 
 export async function activateSubscription(harness: RouterHarness, userId: string): Promise<void> {
-  await createSubscriptionStore(harness.env).update(userId, { plan: 'basic', status: 'active' });
+  await createSubscriptionStore(harness.env).update(userId, { plan: 'plus', status: 'active' });
 }
 
 export async function apiJson(
