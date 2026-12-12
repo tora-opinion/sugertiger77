@@ -25,6 +25,7 @@ import {
   type ManifestCommitRequest,
   type VaultApiClient,
 } from '../../src/sync/index.js';
+import { createClassifier } from '../../src/classify/index.js';
 
 import { createMemoryStateStore } from '../../src/sync/state-store.js';
 
@@ -651,6 +652,98 @@ describe('createApiClient', () => {
     })) });
     expect(lengths).toEqual([58, 42]);
     expect(results.map(({ index }) => index)).toEqual(Array.from({ length: 100 }, (_, index) => index));
+  });
+
+  it('splits a budget-rejected classify batch and uses the smaller batch results', async () => {
+    const requestSizes: number[] = [];
+    const fetch: typeof globalThis.fetch = async (_input, init) => {
+      const { items } = JSON.parse(String(init?.body)) as LlmClassifyRequest;
+      requestSizes.push(items.length);
+      if (items.length > 2) {
+        return jsonResponse({ error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' } }, 429);
+      }
+      return jsonResponse({ results: items.map((_, index) => ({ index, verdict: 'keep', confidence: 0.9 })) });
+    };
+    const client = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch });
+    const response = await client.classify({
+      items: Array.from({ length: 4 }, (_, index) => ({ ext: '.mystery', size: index + 1, parentDir: '/home/test/unknown' })),
+    });
+
+    expect(requestSizes).toEqual([4, 2, 2]);
+    expect(response.results.map(({ index }) => index)).toEqual([0, 1, 2, 3]);
+    expect(response.results.every(({ verdict }) => verdict === 'keep')).toBe(true);
+  });
+
+  it('stops classify requests after a one-item budget rejection', async () => {
+    const requestSizes: number[] = [];
+    const fetch: typeof globalThis.fetch = async (_input, init) => {
+      const { items } = JSON.parse(String(init?.body)) as LlmClassifyRequest;
+      requestSizes.push(items.length);
+      return jsonResponse({ error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' } }, 429);
+    };
+    const client = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch });
+    const items = Array.from({ length: 3 }, (_, index) => ({ ext: '.mystery', size: index + 1, parentDir: '/home/test/unknown' }));
+
+    await expect(client.classify({ items })).resolves.toEqual({ results: [] });
+    expect(requestSizes).toEqual([3, 2, 1]);
+
+    await expect(client.classify({ items: items.slice(0, 1) })).resolves.toEqual({ results: [] });
+    expect(requestSizes).toEqual([3, 2, 1]);
+  });
+
+  it('caps classify split requests when only singleton requests fit the budget', async () => {
+    let calls = 0;
+    const fetch: typeof globalThis.fetch = async (_input, init) => {
+      calls += 1;
+      const { items } = JSON.parse(String(init?.body)) as LlmClassifyRequest;
+      if (items.length > 1) {
+        return jsonResponse({ error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' } }, 429);
+      }
+      return jsonResponse({ results: [{ index: 0, verdict: 'keep', confidence: 0.9 }] });
+    };
+    const client = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch });
+    const response = await client.classify({
+      items: Array.from({ length: 100 }, (_, index) => ({ ext: '.mystery', size: index + 1, parentDir: '/home/test/unknown' })),
+    });
+
+    expect(calls).toBe(64);
+    expect(response.results.length).toBeLessThan(100);
+  });
+
+  it('reviews and therefore preserves a file whose singleton classify request is budget-rejected', async () => {
+    const fetch: typeof globalThis.fetch = async (_input, init) => {
+      const { items } = JSON.parse(String(init?.body)) as LlmClassifyRequest;
+      if (items.length !== 2) {
+        return jsonResponse({ error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' } }, 429);
+      }
+      return jsonResponse({ results: items.map((_, index) => ({ index, verdict: 'keep', confidence: 0.9 })) });
+    };
+    const llm = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/Users/me', fetch });
+    const results = await createClassifier({ platform: 'darwin', homeDir: '/Users/me', llm }).classify([
+      { path: '/Volumes/data/a/first.mystery', size: 7, mtimeMs: 1, isSymlink: false },
+      { path: '/Volumes/data/b/second.mystery', size: 7, mtimeMs: 1, isSymlink: false },
+      { path: '/Volumes/data/c/third.mystery', size: 7, mtimeMs: 1, isSymlink: false },
+    ]);
+
+    expect(results.map(({ verdict, reason }) => [verdict, reason])).toEqual([
+      ['keep', 'llm'],
+      ['keep', 'llm'],
+      ['review', 'low-confidence'],
+    ]);
+  });
+
+  it('does not split or retry a plan_not_allowed classify response', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => jsonResponse(
+      { error: { code: 'plan_not_allowed', message: 'Plan does not allow AI classification' } },
+      403,
+    ));
+    const client = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch });
+
+    await expect(client.classify({
+      items: Array.from({ length: 4 }, (_, index) => ({ ext: '.mystery', size: index + 1, parentDir: '/home/test/unknown' })),
+    })).rejects.toMatchObject({ code: 'plan_not_allowed' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((JSON.parse(String(fetch.mock.calls[0]?.[1]?.body)) as LlmClassifyRequest).items).toHaveLength(4);
   });
 
   it('rejects malformed and unrelated missing keys in a commit response', async () => {
