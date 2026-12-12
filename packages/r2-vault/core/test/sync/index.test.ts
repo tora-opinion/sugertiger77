@@ -675,6 +675,30 @@ describe('createApiClient', () => {
     expect(response.results.every(({ verdict }) => verdict === 'keep')).toBe(true);
   });
 
+  it('stops starting split classify requests at the shared deadline and returns partial results', async () => {
+    const requestSizes: number[] = [];
+    let clock = 0;
+    const fetch: typeof globalThis.fetch = async (_input, init) => {
+      const { items } = JSON.parse(String(init?.body)) as LlmClassifyRequest;
+      requestSizes.push(items.length);
+      clock += 16_000; // 各リクエストに 16 秒かかる
+      if (items.length > 2) {
+        return jsonResponse({ error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' } }, 429);
+      }
+      return jsonResponse({ results: items.map((_, index) => ({ index, verdict: 'keep', confidence: 0.9 })) });
+    };
+    const client = createApiClient({
+      baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch, nowMs: () => clock,
+    });
+    const response = await client.classify({
+      items: Array.from({ length: 4 }, (_, index) => ({ ext: '.mystery', size: index + 1, parentDir: '/home/test/unknown' })),
+    });
+
+    // 4件→拒否(16s)→前半2件(32s)で締め切り(25s)を過ぎたので、後半2件は問い合わせない
+    expect(requestSizes).toEqual([4, 2]);
+    expect(response.results.map(({ index }) => index)).toEqual([0, 1]);
+  });
+
   it('stops classify requests after a one-item budget rejection', async () => {
     const requestSizes: number[] = [];
     const fetch: typeof globalThis.fetch = async (_input, init) => {

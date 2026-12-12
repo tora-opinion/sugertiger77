@@ -69,6 +69,9 @@ const MAX_RETRIES = 3;
 const MAX_MANIFEST_CONFLICT_ATTEMPTS = 5;
 const MAX_LLM_SPLIT_DEPTH = 7;
 const MAX_LLM_CLASSIFY_REQUESTS_PER_CALL = 64;
+// 分類器は classify() 全体を 30 秒で打ち切り、結果を捨てる。その手前で新しい問い合わせを止め、
+// 取れた分だけ返すことで、使われない分類に月間予算を使わない。
+const LLM_CLASSIFY_DEADLINE_MS = 25_000;
 
 export type DownloadUrlMap = Map<string, string> & { manifestVersion: number; manifestDeletionEpoch?: number };
 export type ManifestCommitRequest = NonNullable<CommitRequest['manifest']> & Pick<PendingManifest, 'deletionEpoch'>;
@@ -257,6 +260,8 @@ export function createApiClient(opts: {
   platform?: NodeJS.Platform;
   /** テストで再試行待ちを即時化する */
   sleep?: Sleep;
+  /** テストで分類の締め切りを検証する（ミリ秒の現在時刻） */
+  nowMs?: () => number;
 }): VaultApiClient {
   const fetchImpl: FetchLike = opts.fetch ?? globalThis.fetch;
   const sleep = opts.sleep ?? defaultSleep;
@@ -500,9 +505,13 @@ export function createApiClient(opts: {
     }
     const results: LlmClassifyResponse['results'] = [];
     let requestCount = 0;
+    const nowMs = opts.nowMs ?? Date.now;
+    const deadline = nowMs() + LLM_CLASSIFY_DEADLINE_MS;
+    const stopped = (): boolean =>
+      llmBudgetExceeded || requestCount >= MAX_LLM_CLASSIFY_REQUESTS_PER_CALL || nowMs() >= deadline;
 
     async function classifyChunk(sourceChunk: LlmClassifyItem[], start: number, depth: number): Promise<void> {
-      if (sourceChunk.length === 0 || llmBudgetExceeded || requestCount >= MAX_LLM_CLASSIFY_REQUESTS_PER_CALL) return;
+      if (sourceChunk.length === 0 || stopped()) return;
       const request: LlmClassifyRequest = { items: sourceChunk };
       if (!isSafeLlmClassifyRequest(request, platform)) {
         throw new VaultApiError('invalid_request', 'Invalid classify request');
@@ -531,7 +540,7 @@ export function createApiClient(opts: {
 
     let start = 0;
     for (const sourceChunk of batchLlmItems(sourceItems, (item) => item)) {
-      if (llmBudgetExceeded || requestCount >= MAX_LLM_CLASSIFY_REQUESTS_PER_CALL) break;
+      if (stopped()) break;
       await classifyChunk(sourceChunk, start, 0);
       start += sourceChunk.length;
     }
