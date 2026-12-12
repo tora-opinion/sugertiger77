@@ -681,6 +681,8 @@ function serviceErrorText(code: VaultServiceError['code']): { message: string; n
     case 'sync_limit_exceeded': return { message: 'Free は月1回まで。プランを上げるか来月まで待ってください。 r2vault billing checkout plus', exitCode: 4 };
     case 'plan_not_allowed': return { message: AI_ADDON_GUIDANCE, next: 'r2vault billing ai on', exitCode: 4 };
     case 'billing_unavailable': return { message: '支払いの受付を準備中です（サーバー側の課金設定が未完了）。', next: 'しばらくしてから再実行してください。', exitCode: 4 };
+    case 'payment_method_required': return { message: '支払い方法を確認してください（決済できませんでした。契約は変わっていません）。', next: 'r2vault billing portal で支払い方法を更新してから再実行してください。', exitCode: 4 };
+    case 'ai_addon_period_ending': return { message: '課金期間の終わりが近いため、今は AI オプションを追加できません。', next: '次の期間が始まってから r2vault billing ai on を実行してください。', exitCode: 4 };
     case 'network': return { message: 'ネットワークに接続できませんでした。', next: '接続を確認してから再実行してください。', exitCode: 5 };
     case 'cancelled': return { message: '処理を中断しました。', exitCode: 130 };
     case 'busy': return { message: '別の処理が実行中です。', next: '完了してから再実行してください。', exitCode: 1 };

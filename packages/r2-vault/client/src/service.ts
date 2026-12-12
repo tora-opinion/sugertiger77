@@ -306,7 +306,7 @@ function isBackupResult(value: unknown): value is BackupResult {
 function decodeApiErrorCode(value: unknown): ApiErrorCode | undefined {
   if (!isRecord(value) || !isRecord(value.error) || typeof value.error.code !== 'string') return undefined;
   const code = value.error.code;
-  const valid: readonly string[] = ['unauthorized', 'invalid_request', 'subscription_inactive', 'quota_exceeded', 'sync_limit_exceeded', 'plan_not_allowed', 'rate_limited', 'llm_budget_exceeded', 'billing_unavailable', 'not_found', 'internal'];
+  const valid: readonly string[] = ['unauthorized', 'invalid_request', 'subscription_inactive', 'quota_exceeded', 'sync_limit_exceeded', 'plan_not_allowed', 'rate_limited', 'llm_budget_exceeded', 'billing_unavailable', 'payment_method_required', 'ai_addon_period_ending', 'not_found', 'internal'];
   return valid.includes(code) ? code as ApiErrorCode : undefined;
 }
 
@@ -320,6 +320,8 @@ function apiErrorToService(error: unknown): VaultServiceError {
     case 'plan_not_allowed': return new VaultServiceError('plan_not_allowed', 'この機能は現在のプランでは利用できません。');
     case 'billing_unavailable':
       return new VaultServiceError('billing_unavailable', '支払いの受付を準備中です。しばらくしてからお試しください。');
+    case 'payment_method_required': return new VaultServiceError('payment_method_required', '支払い方法を確認してください。管理ポータルで支払い方法を更新してから、もう一度お試しください。');
+    case 'ai_addon_period_ending': return new VaultServiceError('ai_addon_period_ending', '課金期間の終わりが近いため、今は追加できません。次の期間が始まってから追加してください。');
     case 'invalid_request': return invalidInput();
     case 'internal':
       return error.status === undefined || error.status >= 500
@@ -349,6 +351,8 @@ function errorFromHttp(status: number, body: unknown, authEndpoint = false, acco
   if (apiCode === 'billing_unavailable') {
     return new VaultServiceError('billing_unavailable', '支払いの受付を準備中です。しばらくしてからお試しください。');
   }
+  if (apiCode === 'payment_method_required') return new VaultServiceError('payment_method_required', '支払い方法を確認してください。管理ポータルで支払い方法を更新してから、もう一度お試しください。');
+  if (apiCode === 'ai_addon_period_ending') return new VaultServiceError('ai_addon_period_ending', '課金期間の終わりが近いため、今は追加できません。次の期間が始まってから追加してください。');
   if (status >= 500 || status === 429 || apiCode === 'rate_limited') {
     return new VaultServiceError('network', 'サーバーに接続できませんでした。');
   }

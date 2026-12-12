@@ -17,7 +17,7 @@ const IPC_CHANNEL_PREFIX = 'r2-vault:invoke:';
 
 const ERROR_CODES = new Set([
   'not_signed_in', 'no_key', 'bad_credentials', 'subscription_inactive', 'quota_exceeded',
-  'sync_limit_exceeded', 'plan_not_allowed', 'billing_unavailable',
+  'sync_limit_exceeded', 'plan_not_allowed', 'billing_unavailable', 'payment_method_required', 'ai_addon_period_ending',
   'network', 'cancelled', 'busy', 'invalid_input', 'internal',
 ]);
 

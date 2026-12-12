@@ -121,6 +121,8 @@ const API_ERROR_CODES: readonly ApiErrorCode[] = [
   'rate_limited',
   'llm_budget_exceeded',
   'billing_unavailable',
+  'payment_method_required',
+  'ai_addon_period_ending',
   'not_found',
   'internal',
 ];

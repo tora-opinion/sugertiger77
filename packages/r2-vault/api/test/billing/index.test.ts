@@ -1669,7 +1669,8 @@ describe('billing webhook', () => {
       await signal(400, [base]);
       expect(stored.get()).toMatchObject({ plan: 'plus', ai_addon: 0 });
       await signal(500, [ai, { ...base, price: 'price_unknown' }], 'past_due');
-      expect(stored.get()).toMatchObject({ plan: 'plus', ai_addon: 1, subscription_status: 'past_due' });
+      // An unknown base Price makes the AI interpretation undecidable: keep the previous ai_addon=0, never widen it.
+      expect(stored.get()).toMatchObject({ plan: 'plus', ai_addon: 0, subscription_status: 'past_due' });
       expect(warning.mock.calls).toEqual([
         ['stripe_subscription_item_shape_invalid'],
         ['stripe_unknown_price'],

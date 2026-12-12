@@ -118,6 +118,8 @@ export type VaultErrorCode =
   | 'sync_limit_exceeded'
   | 'plan_not_allowed'
   | 'billing_unavailable'
+  | 'payment_method_required'
+  | 'ai_addon_period_ending'
   | 'network'
   | 'cancelled'
   | 'busy'
