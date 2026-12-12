@@ -3,7 +3,6 @@ import { FakeD1 } from '../auth/helpers.js';
 import { createSqliteD1 } from '../auth/sqlite.js';
 import type Stripe from 'stripe';
 import type { SubscriptionRecord } from 'r2-vault-contracts';
-import type { Env } from '../../src/env.js';
 import {
   createSubscriptionStore,
   type InternalSubscriptionRecord,
@@ -16,6 +15,7 @@ import {
   createMemoryStripeEventStore,
   type BillingClock,
   type BillingDependencies,
+  type BillingEnv,
   type StripeLikeClient,
 } from '../../src/billing/index.js';
 
@@ -32,7 +32,7 @@ function billingStateDb(deletionStartedAt: string | null = null, customerId = ''
   return { db, user, binding: db as unknown as D1Database };
 }
 
-function makeEnv(overrides: Partial<Env> = {}): Env {
+function makeEnv(overrides: Partial<BillingEnv> = {}): BillingEnv {
   return {
     DB: billingStateDb().binding,
     BUCKET: {} as R2Bucket,
@@ -380,7 +380,7 @@ async function billingResponse(
   return response;
 }
 
-function makeDeletionEnv(customerId: string, subscriptionId: string | null): Env {
+function makeDeletionEnv(customerId: string, subscriptionId: string | null): BillingEnv {
   return makeEnv({ DB: billingStateDb('2026-12-01T00:00:00.000Z', customerId, subscriptionId).binding });
 }
 
@@ -695,7 +695,13 @@ describe('billing AI add-on', () => {
     const toggle = (enabled: boolean) => billingResponse(handler, request(path, { enabled }), env);
     const update = vi.spyOn(fixture.stripe.subscriptions, 'update');
     const stored = () => sqlite.prepare('SELECT plan, ai_addon, subscription_status, stripe_subscription_id FROM users').get();
-    return { sqlite, env, fixture, handler, toggle, update, stored };
+    const sync = async (created: number) => {
+      fixture.setEvent(webhookEvent('customer.subscription.updated',
+        { id: 'sub_123', customer: TEST_CUSTOMER_ID }, `evt_ai_${created}`, created));
+      const response = await billingResponse(handler, request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }), env);
+      expect(response.status).toBe(200);
+    };
+    return { sqlite, env, fixture, handler, toggle, update, stored, sync };
   }
 
   it('requires authentication and a boolean enabled field before contacting Stripe', async () => {
@@ -743,7 +749,8 @@ describe('billing AI add-on', () => {
         plan, ai_addon: Number(enabled), subscription_status: 'trialing', stripe_subscription_id: 'sub_123',
       });
     }
-    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123', 'sub_123', 'sub_123']);
+    // Every removal checks for lingering Stripe charges, even on a retry.
+    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123', 'sub_123', 'sub_123', 'sub_123']);
     expect(update.mock.calls.map(([, params]) => params.items)).toEqual([
       [{ price: 'price_ai', quantity: 1 }],
       [{ id: 'si_price_ai', deleted: true }],
@@ -766,13 +773,110 @@ describe('billing AI add-on', () => {
     expect((await toggle(true)).status).toBe(500);
     env.STRIPE_PRICE_AI = 'price_pro';
     expect((await toggle(true)).status).toBe(500);
-    expect(fixture.calls.retrievedSubscriptionIds).toEqual([]);
+    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123', 'sub_123']);
+    expect(update).not.toHaveBeenCalled();
     env.STRIPE_PRICE_AI = 'price_ai';
     expect((await toggle(true)).status).toBe(200);
     delete env.STRIPE_PRICE_AI;
     expect((await toggle(false)).status).toBe(200);
     expect(update.mock.calls[1][1].items).toEqual([{ id: 'si_price_ai', deleted: true }]);
     expect(stored()?.ai_addon).toBe(0);
+  });
+
+  it('removes the saved AI Price after rotation, syncs the removal and sells only the new Price', async () => {
+    const { sqlite, env, fixture, toggle, update, stored, sync } = setup();
+    env.STRIPE_PRICE_AI = 'price_ai_v1';
+    expect((await toggle(true)).status).toBe(200);
+    env.STRIPE_PRICE_AI = 'price_ai_v2';
+    expect((await toggle(false)).status).toBe(200);
+    expect(update.mock.calls.map(([, params]) => params.items)).toEqual([
+      [{ price: 'price_ai_v1', quantity: 1 }],
+      [{ id: 'si_price_ai_v1', deleted: true }],
+    ]);
+    expect(stored()?.ai_addon).toBe(0);
+    const removed = await fixture.stripe.subscriptions.retrieve('sub_123');
+    expect(removed).not.toHaveProperty('metadata.aiPriceId');
+    expect(removed).toMatchObject({ items: { data: [{ price: { id: 'price_plus' } }] } });
+
+    // A delayed webhook must reconcile even a stale local grant against the latest items.
+    sqlite.exec('UPDATE users SET ai_addon = 1');
+    await sync(100);
+    expect(stored()).toMatchObject({ plan: 'plus', ai_addon: 0 });
+    expect((await toggle(true)).status).toBe(200);
+    expect(await fixture.stripe.subscriptions.retrieve('sub_123')).toMatchObject({
+      metadata: { aiPriceId: 'price_ai_v2' },
+      items: { data: [{ price: { id: 'price_plus' } }, { price: { id: 'price_ai_v2' } }] },
+    });
+  });
+
+  it.each(['price_ai_v2', undefined])('reconciles an existing AI item without adding a second one with sale Price %j', async (salePrice) => {
+    const { env, fixture, toggle, update, stored } = setup();
+    env.STRIPE_PRICE_AI = salePrice;
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      metadata: { aiPriceId: 'price_ai_v1' },
+      items: { data: [{ id: 'si_base', price: 'price_plus' }, { id: 'si_old', price: { id: 'price_ai_v1' } }] },
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await json(await toggle(true))).toEqual({ aiAddon: true });
+      expect(stored()?.ai_addon).toBe(1);
+    }
+    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123']);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it.each(['price_ai_v2', undefined])('tracks the saved Price and portal removal with sale Price %j', async (salePrice) => {
+    const { sqlite, env, fixture, toggle, stored, sync } = setup();
+    env.STRIPE_PRICE_AI = 'price_ai_v1';
+    expect((await toggle(true)).status).toBe(200);
+    env.STRIPE_PRICE_AI = salePrice;
+    sqlite.exec('UPDATE users SET ai_addon = 0');
+    await sync(100);
+    expect(stored()?.ai_addon).toBe(1);
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      metadata: { aiPriceId: 'price_ai_v1' },
+    });
+    await sync(200);
+    expect(stored()).toMatchObject({ plan: 'plus', ai_addon: 0 });
+  });
+
+  it('removes all saved, legacy and current AI items even if the DB already says off', async () => {
+    const { env, fixture, toggle, update, stored } = setup();
+    env.STRIPE_LEGACY_PRICE_AI = 'price_ai_v0, price_ai_v1';
+    const base = { id: 'si_base', price: { id: 'price_plus' } };
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      metadata: { aiPriceId: 'price_ai_v2' },
+      items: { data: [
+        { id: 'si_legacy', price: 'price_ai_v1' }, base,
+        { id: 'si_saved', price: 'price_ai_v2' }, { id: 'si_current', price: 'price_ai' },
+      ] },
+    });
+    expect(stored()?.ai_addon).toBe(0);
+    expect(await json(await toggle(false))).toEqual({ aiAddon: false });
+    expect(update.mock.calls.map(([, params]) => params.items)).toEqual([[
+      { id: 'si_legacy', deleted: true }, { id: 'si_saved', deleted: true }, { id: 'si_current', deleted: true },
+    ]]);
+    expect(await fixture.stripe.subscriptions.retrieve('sub_123')).toMatchObject({ items: { data: [base] } });
+  });
+
+  it('syncs a legacy AI item without a sale Price and never treats a saved base Price as AI', async () => {
+    const { env, fixture, toggle, update, stored, sync } = setup();
+    delete env.STRIPE_PRICE_AI;
+    env.STRIPE_LEGACY_PRICE_AI = 'price_ai_v0,price_ai_v1';
+    env.STRIPE_LEGACY_PRICE_MAP = '{"price_old_plus":"plus"}';
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_old_plus'),
+      metadata: { aiPriceId: 'price_old_plus' },
+      items: { data: [{ id: 'si_base', price: 'price_old_plus' }, { id: 'si_old', price: 'price_ai_v0' }] },
+    });
+    await sync(100);
+    expect(stored()).toMatchObject({ plan: 'plus', ai_addon: 1 });
+    expect((await toggle(false)).status).toBe(200);
+    expect(update.mock.calls[0][1].items).toEqual([{ id: 'si_old', deleted: true }]);
+    expect((await toggle(true)).status).toBe(500);
+    expect(update).toHaveBeenCalledTimes(1);
   });
 
   it('does not remove an unknown item or report cancellation without an identifiable AI Price', async () => {
@@ -789,6 +893,44 @@ describe('billing AI add-on', () => {
     expect((await toggle(false)).status).toBe(409);
     expect(update).not.toHaveBeenCalled();
     expect(stored()?.ai_addon).toBe(1);
+  });
+
+  it('preserves AI on an unknown item and refuses to cancel or double bill even with a sale Price', async () => {
+    const { sqlite, fixture, toggle, update, stored, sync } = setup();
+    sqlite.exec('UPDATE users SET ai_addon = 1');
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      items: { data: [{ id: 'si_base', price: 'price_plus' }, { id: 'si_unknown', price: 'price_unknown' }] },
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    onTestFinished(() => warn.mockRestore());
+    expect((await toggle(false)).status).toBe(409);
+    expect(stored()?.ai_addon).toBe(1);
+    await sync(100);
+    expect(stored()?.ai_addon).toBe(1);
+    sqlite.exec('UPDATE users SET ai_addon = 0');
+    expect((await toggle(true)).status).toBe(409);
+    expect((await toggle(false)).status).toBe(409);
+    expect(stored()?.ai_addon).toBe(0);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('recognizes a known AI item but refuses partial cancellation alongside an unknown charge', async () => {
+    const { fixture, toggle, update, stored, sync } = setup();
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      items: { data: [
+        { id: 'si_base', price: 'price_plus' }, { id: 'si_ai', price: 'price_ai' },
+        { id: 'si_unknown', price: 'price_unknown' },
+      ] },
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    onTestFinished(() => warn.mockRestore());
+    await sync(100);
+    expect(stored()?.ai_addon).toBe(1);
+    expect((await toggle(false)).status).toBe(409);
+    expect(stored()?.ai_addon).toBe(1);
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('reconciles drift in both directions without a second Stripe mutation', async () => {
@@ -1149,12 +1291,17 @@ describe('billing webhook', () => {
     }
   });
 
-  it.each<Partial<Env>>([
+  it.each<Partial<BillingEnv>>([
     { STRIPE_PRICE_PRO: 'price_plus' },
     { STRIPE_PRICE_AI: 'price_plus' },
     { STRIPE_PRICE_AI: 'price_pro' },
     { STRIPE_PRICE_AI: 'price_ultra' },
     { STRIPE_PRICE_AI: 'price_old', STRIPE_LEGACY_PRICE_MAP: '{"price_old":"pro"}' },
+    { STRIPE_LEGACY_PRICE_AI: 'price_plus' },
+    { STRIPE_LEGACY_PRICE_AI: 'price_old', STRIPE_LEGACY_PRICE_MAP: '{"price_old":"plus"}' },
+    { STRIPE_LEGACY_PRICE_AI: 'price_old, price_ai', STRIPE_PRICE_AI: 'price_ai' },
+    { STRIPE_LEGACY_PRICE_AI: 'price_old, price_old' },
+    { STRIPE_LEGACY_PRICE_AI: 'price_old,,price_older' },
     { STRIPE_LEGACY_PRICE_MAP: '{"price_ultra":"pro"}' },
     { STRIPE_LEGACY_PRICE_MAP: '{"price_old":"free"}' },
     { STRIPE_LEGACY_PRICE_MAP: '[' },
@@ -1201,7 +1348,7 @@ describe('billing webhook', () => {
         stripe_customer_id: TEST_CUSTOMER_ID, bytes_used: 6_000_000_000,
       });
       await signal('customer.subscription.updated', 'sub_current', 'past_due', 150);
-      expect(current.get()).toMatchObject({ plan: 'pro', ai_addon: 1, subscription_status: 'past_due', stripe_subscription_id: 'sub_current' });
+      expect(current.get()).toMatchObject({ plan: 'pro', ai_addon: 0, subscription_status: 'past_due', stripe_subscription_id: 'sub_current' });
       await signal('customer.subscription.updated', 'sub_current', 'incomplete_expired', 200);
       expect(current.get()).toEqual({
         plan: 'free', ai_addon: 0, subscription_status: 'active', stripe_subscription_id: null,
@@ -1340,6 +1487,7 @@ describe('billing webhook', () => {
         patch: {
           stripeCustomerId: 'cus_from_metadata',
           plan: 'pro',
+          aiAddon: false,
           status: 'active',
           currentPeriodEnd: '2027-01-15T08:00:00.000Z',
         },
@@ -1390,8 +1538,8 @@ describe('billing webhook', () => {
     expect(await store.current()).toMatchObject({ plan: 'free', status: 'active', currentPeriodEnd: null });
     expect(store.stripeSubscriptionIds.get(TEST_USER_ID)).toBeNull();
     expect(store.updates.map((item) => item.patch)).toEqual([
-      { plan: 'plus', status: 'active', currentPeriodEnd: '2027-01-15T08:00:00.000Z', stripeCustomerId: TEST_CUSTOMER_ID },
-      { plan: 'pro', status: 'past_due', currentPeriodEnd: '2027-05-11T01:46:40.000Z', stripeCustomerId: TEST_CUSTOMER_ID },
+      { plan: 'plus', aiAddon: false, status: 'active', currentPeriodEnd: '2027-01-15T08:00:00.000Z', stripeCustomerId: TEST_CUSTOMER_ID },
+      { plan: 'pro', aiAddon: false, status: 'past_due', currentPeriodEnd: '2027-05-11T01:46:40.000Z', stripeCustomerId: TEST_CUSTOMER_ID },
       { plan: 'free', aiAddon: false, status: 'active', currentPeriodEnd: null, stripeCustomerId: TEST_CUSTOMER_ID },
     ]);
   });

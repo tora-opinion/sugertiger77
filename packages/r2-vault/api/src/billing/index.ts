@@ -14,6 +14,11 @@ import { authenticate, createSubscriptionStore, type InternalSubscriptionStore }
 import { isAccountUnavailable } from '../auth/account-state.js';
 import type { Env } from '../env.js';
 
+export interface BillingEnv extends Env {
+  /** Comma-separated AI Price IDs for existing subscriptions only. */
+  STRIPE_LEGACY_PRICE_AI?: string;
+}
+
 const STATE_EVENT_TYPES = new Set([
   'customer.subscription.created',
   'customer.subscription.updated',
@@ -111,7 +116,7 @@ export interface BillingDependencies {
 
 export type BillingHandler = (
   req: Request,
-  env: Env,
+  env: BillingEnv,
   ctx: ExecutionContext,
 ) => Promise<Response | null>;
 
@@ -156,7 +161,7 @@ function ok(): Response {
   return Response.json({ received: true }, { status: 200 });
 }
 
-function priceConfiguration(env: Env) {
+function priceConfiguration(env: BillingEnv) {
   const salePrices: Record<PaidPlanId, string> = {
     plus: env.STRIPE_PRICE_PLUS,
     pro: env.STRIPE_PRICE_PRO,
@@ -188,18 +193,26 @@ function priceConfiguration(env: Env) {
       addPrice(id, plan);
     }
   }
-  const aiPrice = isNonEmptyString(env.STRIPE_PRICE_AI) ? env.STRIPE_PRICE_AI : undefined;
-  if (aiPrice && (aiPrice !== aiPrice.trim() || plansByPrice.has(aiPrice))) {
-    throw new BillingConfigurationError('stripe AI price is invalid or configured more than once');
+  const aiSalePrice = isNonEmptyString(env.STRIPE_PRICE_AI) ? env.STRIPE_PRICE_AI : undefined;
+  const aiPriceIds = new Set<string>();
+  function addAiPrice(id: string) {
+    if (!isNonEmptyString(id) || id !== id.trim() || plansByPrice.has(id) || aiPriceIds.has(id)) {
+      throw new BillingConfigurationError('stripe AI price is invalid or configured more than once');
+    }
+    aiPriceIds.add(id);
   }
-  return { salePrices, plansByPrice, aiPrice };
+  if (aiSalePrice) addAiPrice(aiSalePrice);
+  if (isNonEmptyString(env.STRIPE_LEGACY_PRICE_AI)) {
+    for (const id of env.STRIPE_LEGACY_PRICE_AI.split(',')) addAiPrice(id.trim());
+  }
+  return { salePrices, plansByPrice, aiSalePrice, aiPriceIds };
 }
 
 type PriceConfiguration = ReturnType<typeof priceConfiguration>;
 
-function requireAiPrice(prices: PriceConfiguration): string {
-  if (!prices.aiPrice) throw new BillingConfigurationError('stripe AI price is not configured');
-  return prices.aiPrice;
+function requireAiSalePrice(prices: PriceConfiguration): string {
+  if (!prices.aiSalePrice) throw new BillingConfigurationError('stripe AI price is not configured');
+  return prices.aiSalePrice;
 }
 
 function appUrl(env: Env, path: string): string {
@@ -472,7 +485,7 @@ async function checkout(
   }
   const prices = priceConfiguration(env);
   const price = prices.salePrices[plan];
-  const aiPrice = body.aiAddon ? requireAiPrice(prices) : undefined;
+  const aiPrice = body.aiAddon ? requireAiSalePrice(prices) : undefined;
   const successUrl = appUrl(env, '/billing/success');
   const cancelUrl = appUrl(env, '/billing/cancel');
   const record = await deps.store.get(user.userId);
@@ -612,9 +625,9 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
     }
     if (!isSubscriptionUsable(record.status) || !isNonEmptyString(subscriptionId)) return inactiveSubscription();
     const prices = priceConfiguration(env);
-    const price = enabled ? requireAiPrice(prices) : undefined;
     const response: AiAddonResponse = { aiAddon: enabled };
-    if (record.aiAddon === enabled) return Response.json(response);
+    // An earlier webhook may have cleared the local flag while Stripe still bills an old Price.
+    if (enabled && record.aiAddon) return Response.json(response);
 
     // Serialize with webhook reads as well, so an older snapshot cannot land after our update.
     if (customerId) {
@@ -624,13 +637,15 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
     const current = await retrieveSubscriptionState(subscriptionId, deps, prices);
     if (!current || !isSubscriptionUsable(current.status)) return inactiveSubscription();
     if (customerId && current.customerId !== customerId) return internalError();
-    if (!current.aiPrice && current.unknownPrice) {
-      // No saved AI Price either. Do not delete an unrelated item or claim billing stopped.
+    const hasAi = subscriptionAiAddon(current);
+    if (hasAi === undefined || (!enabled && current.unknownPrice)) {
+      // An unidentified item could be another AI charge. Never guess which items to remove or add to.
       return apiError(409, 'invalid_request', 'Unable to identify the AI subscription item');
     }
 
     const guard = [userId, subscriptionId, customerId, plan, leaseId];
-    if (enabled !== (current.aiItems.length > 0)) {
+    if (enabled !== hasAi) {
+      const price = enabled ? requireAiSalePrice(prices) : undefined;
       const items: Stripe.SubscriptionUpdateParams.Item[] = price
         ? [{ price, quantity: 1 }]
         : current.aiItems.map(({ id }) => {
@@ -652,10 +667,10 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
         maxNetworkRetries: 1,
       });
       updating = false;
-      // Removal also clears metadata. Verify against the Price identified before the change.
-      const confirmed = parseRetrievedSubscription(updated, { ...prices, aiPrice: current.aiPrice });
+      // Removal clears metadata, so verify against all Prices known before the change.
+      const confirmed = parseRetrievedSubscription(updated, { ...prices, aiPriceIds: current.aiPriceIds });
       if (confirmed.id !== subscriptionId || confirmed.customerId !== current.customerId ||
-        (confirmed.aiItems.length > 0) !== enabled) return internalError();
+        subscriptionAiAddon(confirmed) !== enabled) return internalError();
       if (!isSubscriptionUsable(confirmed.status)) return inactiveSubscription();
     }
     const saved = await env.DB.prepare(`UPDATE users SET ai_addon = ?7 WHERE ${ADDON_WRITE_CONDITION}`)
@@ -712,11 +727,17 @@ interface RetrievedSubscriptionState {
   id: string;
   customerId: string;
   plan?: PaidPlanId;
-  aiPrice?: string;
+  aiPriceIds: Set<string>;
   aiItems: Record<string, unknown>[];
   unknownPrice: boolean;
   status: SubscriptionStatus;
   currentPeriodEnd: string | null;
+}
+
+function subscriptionAiAddon({ aiItems, unknownPrice }: RetrievedSubscriptionState): boolean | undefined {
+  if (aiItems.length > 0) return true;
+  // Only an unidentified item can make the absence of AI uncertain.
+  return unknownPrice ? undefined : false;
 }
 
 function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration): RetrievedSubscriptionState {
@@ -739,11 +760,10 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
   if (!isRecord(items) || !Array.isArray(items.data) || items.has_more === true) {
     throw new Error('invalid Stripe subscription response');
   }
-  // Remember the Price on subscriptions we sell so a removal is still possible
-  // after new AI sales have been disabled. Never treat a base Price as an add-on.
+  // A saved Price belongs to this subscription only, even after sales rotate or stop.
+  const aiPriceIds = new Set(prices.aiPriceIds);
   const savedPrice = isRecord(value.metadata) ? value.metadata.aiPriceId : undefined;
-  const aiPrice = prices.aiPrice ??
-    (isNonEmptyString(savedPrice) && !prices.plansByPrice.has(savedPrice) ? savedPrice : undefined);
+  if (isNonEmptyString(savedPrice) && !prices.plansByPrice.has(savedPrice)) aiPriceIds.add(savedPrice);
   const aiItems: Record<string, unknown>[] = [];
   let plan: PaidPlanId | undefined;
   let baseItem: Record<string, unknown> | undefined;
@@ -751,7 +771,7 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
   for (const item of items.data) {
     if (!isRecord(item)) throw new Error('invalid Stripe subscription item');
     const price = priceIdFromItem(item);
-    if (price === aiPrice) {
+    if (aiPriceIds.has(price)) {
       aiItems.push(item);
       continue;
     }
@@ -778,7 +798,7 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
     id,
     customerId,
     ...(plan === undefined ? {} : { plan }),
-    aiPrice,
+    aiPriceIds,
     aiItems,
     unknownPrice,
     status: subscriptionStatus(status),
@@ -845,7 +865,7 @@ async function persistSubscriptionSignal(
 
   const applied = await deps.store.applyStripeSubscription(user.userId, input.subscriptionId, {
     ...(current?.plan === undefined ? {} : { plan: current.plan }),
-    ...(prices.aiPrice && current ? { aiAddon: current.aiItems.length > 0 } : {}),
+    aiAddon: current ? subscriptionAiAddon(current) : undefined,
     status,
     currentPeriodEnd: current?.currentPeriodEnd ?? null,
     stripeCustomerId: customerId,
@@ -1336,7 +1356,7 @@ export async function cancelStripeSubscriptionsForAccount(
 /** POST /v1/billing/checkout, /ai-addon, /portal, /webhook を担当 */
 export async function handleBilling(
   req: Request,
-  env: Env,
+  env: BillingEnv,
   ctx: ExecutionContext,
 ): Promise<Response | null> {
   if (!isBillingPath(new URL(req.url).pathname)) return null;
