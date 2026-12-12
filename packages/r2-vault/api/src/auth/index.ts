@@ -519,7 +519,7 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
     limits: {
       monthlySyncLimit: plan === null ? null : PLAN_MONTHLY_SYNC_LIMIT[plan],
       syncsUsedThisMonth: usage?.sync_count ?? 0,
-      llmEnabled: plan !== null && PLAN_LLM_MONTHLY_BUDGET_MICROUSD[plan] > 0 &&
+      llmEnabled: Boolean(env.OPENAI_API_KEY?.trim()) && plan !== null && PLAN_LLM_MONTHLY_BUDGET_MICROUSD[plan] > 0 &&
         isSubscriptionUsable(row.subscription_status),
     },
   });

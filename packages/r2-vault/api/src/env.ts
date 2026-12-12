@@ -14,6 +14,7 @@ export interface Env {
   // vars
   R2_ACCOUNT_ID: string;
   R2_BUCKET_NAME: string;
+  DOWNLOAD_MODE?: string;
   APP_URL: string;
   LLM_MODEL: string;
   STRIPE_PRICE_PLUS: string;

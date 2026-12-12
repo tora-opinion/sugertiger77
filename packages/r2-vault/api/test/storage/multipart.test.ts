@@ -42,9 +42,9 @@ async function tokenFor(secret: string, userId: string): Promise<string> {
   return `${input}.${btoa(binary).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_')}`;
 }
 
-async function postFor(setup: ReturnType<typeof makeEnv>, userId: string, path: string, body: unknown): Promise<Response | null> {
+async function postFor(setup: ReturnType<typeof makeEnv>, userId: string, path: string, body: unknown, origin = 'https://api.example.test'): Promise<Response | null> {
   const token = await tokenFor(setup.env.JWT_SECRET, userId);
-  return handleStorage(new Request(`https://api.example.test${path}`, {
+  return handleStorage(new Request(`${origin}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...bearer(token) },
     body: JSON.stringify(body),
@@ -75,6 +75,26 @@ function partLength(size: number, partSize: number, partCount: number, partNumbe
 }
 
 describe('multipart storage endpoints', () => {
+  it.each([
+    ['http://localhost:8787', 'http://localhost:8787'],
+    ['http://127.0.0.1:8787', 'http://127.0.0.1:8787'],
+    ['http://[::1]:8787', 'http://[::1]:8787'],
+    ['https://localhost:8787', 'https://localhost:8787'],
+    ['http://localhost.example.test:8787', 'https://localhost.example.test:8787'],
+  ])('generates multipart part URLs from %s with origin %s', async (requestOrigin, expectedOrigin) => {
+    const setup = makeEnv();
+    const user = setup.db.addUser();
+    const objectKey = 'large.enc';
+    const { uploadId } = await createUpload(setup, user.id, objectKey);
+    const response = await postFor(setup, user.id, '/v1/storage/multipart/part-urls', {
+      objectKey, uploadId, partNumbers: [1],
+    }, requestOrigin);
+    expect(response?.status).toBe(200);
+    const { urls } = await response!.json() as { urls: { url: string }[] };
+    expect(new URL(urls[0]!.url).origin).toBe(expectedOrigin);
+    expect((await putPart(setup, urls[0]!.url, String(TEST_PART_SIZE)))?.status).toBe(200);
+  });
+
   it('rejects an exhausted Free plan before creating an R2 multipart upload', async () => {
     const setup = makeEnv();
     const user = setup.db.addUser({ plan: 'free' });

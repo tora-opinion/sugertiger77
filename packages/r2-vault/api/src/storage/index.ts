@@ -42,7 +42,8 @@ const MAX_PENDING_MULTIPARTS = 10;
 const MAX_MULTIPART_ETAG_LENGTH = 1024;
 const MULTIPART_PART_DOMAIN = 'r2-vault/multipart-part/v1';
 const OBJECT_PUT_DOMAIN = 'r2-vault/object-put/v1';
-const OBJECT_PUT_PATH = '/v1/storage/object';
+const OBJECT_GET_DOMAIN = 'r2-vault/object-get/v1';
+const OBJECT_PATH = '/v1/storage/object';
 const OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}(?:\.enc)?$/;
 const VERSION_OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const MANIFEST_STAGING_KEY_PATTERN = /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/;
@@ -486,11 +487,8 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
       userId, objectKey, reservationId: reservation.id, size: reservation.reserved_size,
       expiresAt: Date.parse(reservation.expires_at),
     };
-    const payload = base64UrlEncode(encoder.encode(JSON.stringify(claims)));
-    const signature = await crypto.subtle.sign('HMAC', signingKey, encoder.encode(payload));
-    const url = new URL(OBJECT_PUT_PATH, req.url);
-    url.searchParams.set('token', `${payload}.${base64UrlEncode(new Uint8Array(signature))}`);
-    return { objectKey, url: url.toString(), expiresAt: reservation.expires_at };
+    const url = await signObjectUrl(req.url, signingKey, claims);
+    return { objectKey, url, expiresAt: reservation.expires_at };
   }));
   return Response.json({ urls });
 }
@@ -506,25 +504,26 @@ async function handleDownloadUrls(req: Request, env: Env): Promise<Response> {
      FROM users LEFT JOIN manifest_state AS manifest ON manifest.user_id = users.id WHERE users.id = ?`,
   ).bind(userId).first<Pick<ManifestStateRow, 'version' | 'object_key'> & { manifest_deletion_epoch: number }>();
   if (!manifestState) throw new StorageError(404, 'not_found', 'account not found');
-  const client = awsClient(env);
-  const expiresAt = new Date(Date.now() + URL_TTL_SECONDS * 1000).toISOString();
+  const expiration = Date.now() + URL_TTL_SECONDS * 1000;
+  const expiresAt = new Date(expiration).toISOString();
+  let signUrl: (objectKey: string) => Promise<string>;
+  if (env.DOWNLOAD_MODE === 'worker') {
+    const signingKey = await storageSigningKey(env.JWT_SECRET, OBJECT_GET_DOMAIN, ['sign']);
+    signUrl = (objectKey) => signObjectUrl(req.url, signingKey, { userId, objectKey, expiresAt: expiration });
+  } else {
+    const client = awsClient(env);
+    signUrl = (objectKey) => presign(client, env, userId, objectKey);
+  }
   const resolved = await Promise.all(objectKeys.map(async (objectKey) => {
+    let actualKey = objectKey;
     if (objectKey === MANIFEST_OBJECT_KEY) {
-      const actualKey = manifestState?.object_key;
-      if (!actualKey || !OBJECT_KEY_PATTERN.test(actualKey)) return null;
+      const manifestKey = manifestState.object_key;
+      if (!manifestKey || !OBJECT_KEY_PATTERN.test(manifestKey)) return null;
+      actualKey = manifestKey;
       const object = await env.BUCKET.head(`u/${userId}/${actualKey}`);
       if (!object) return null;
-      return {
-        objectKey: MANIFEST_OBJECT_KEY,
-        url: await presign(client, env, userId, actualKey),
-        expiresAt,
-      };
     }
-    return {
-      objectKey,
-      url: await presign(client, env, userId, objectKey),
-      expiresAt,
-    };
+    return { objectKey, url: await signUrl(actualKey), expiresAt };
   }));
   return Response.json({
     urls: resolved.filter((item): item is NonNullable<typeof item> => item !== null),
@@ -1199,8 +1198,15 @@ async function storageSigningKey(secret: string, domain: string, usages: KeyUsag
   return crypto.subtle.importKey('raw', derived, { name: 'HMAC', hash: 'SHA-256' }, false, usages);
 }
 
-async function verifyObjectPutToken(req: Request, env: Env) {
-  const invalid = new StorageError(403, 'unauthorized', 'invalid upload token');
+async function signObjectUrl(requestUrl: string, signingKey: CryptoKey, claims: object): Promise<string> {
+  const payload = base64UrlEncode(encoder.encode(JSON.stringify(claims)));
+  const signature = await crypto.subtle.sign('HMAC', signingKey, encoder.encode(payload));
+  const url = new URL(OBJECT_PATH, requestUrl);
+  url.searchParams.set('token', `${payload}.${base64UrlEncode(new Uint8Array(signature))}`);
+  return url.toString();
+}
+
+async function verifyObjectToken(req: Request, env: Env, domain: string, invalid: StorageError) {
   const token = singleQueryParam(new URL(req.url), 'token');
   if (!token || token.length > 1024) throw invalid;
   const [payload, encodedSignature, extra] = token.split('.');
@@ -1208,7 +1214,7 @@ async function verifyObjectPutToken(req: Request, env: Env) {
   const bytes = base64UrlDecode(payload);
   const signature = base64UrlDecode(encodedSignature);
   if (!bytes || !signature || signature.byteLength !== 32) throw invalid;
-  const key = await storageSigningKey(env.JWT_SECRET, OBJECT_PUT_DOMAIN, ['verify']);
+  const key = await storageSigningKey(env.JWT_SECRET, domain, ['verify']);
   if (!await crypto.subtle.verify('HMAC', key, new Uint8Array(signature), encoder.encode(payload))) throw invalid;
 
   let claims: unknown;
@@ -1220,16 +1226,35 @@ async function verifyObjectPutToken(req: Request, env: Env) {
   if (
     !isRecord(claims) || typeof claims.userId !== 'string' || !UUID_PATTERN.test(claims.userId) ||
     typeof claims.objectKey !== 'string' || !OBJECT_KEY_PATTERN.test(claims.objectKey) ||
-    typeof claims.reservationId !== 'string' || !UUID_PATTERN.test(claims.reservationId) ||
-    typeof claims.size !== 'number' || !Number.isSafeInteger(claims.size) ||
-    claims.size < 1 || claims.size > MULTIPART_THRESHOLD_BYTES ||
     typeof claims.expiresAt !== 'number' || !Number.isSafeInteger(claims.expiresAt) || claims.expiresAt <= Date.now()
   ) throw invalid;
   if (req.headers.has('Authorization') && (await authenticate(req, env))?.userId !== claims.userId) throw invalid;
-  return {
-    userId: claims.userId, objectKey: claims.objectKey, reservationId: claims.reservationId,
-    size: claims.size, expiresAt: claims.expiresAt,
-  };
+  return { claims, userId: claims.userId, objectKey: claims.objectKey, expiresAt: claims.expiresAt };
+}
+
+async function verifyObjectPutToken(req: Request, env: Env) {
+  const invalid = new StorageError(403, 'unauthorized', 'invalid upload token');
+  const { claims, userId, objectKey, expiresAt } = await verifyObjectToken(req, env, OBJECT_PUT_DOMAIN, invalid);
+  if (
+    typeof claims.reservationId !== 'string' || !UUID_PATTERN.test(claims.reservationId) ||
+    typeof claims.size !== 'number' || !Number.isSafeInteger(claims.size) ||
+    claims.size < 1 || claims.size > MULTIPART_THRESHOLD_BYTES
+  ) throw invalid;
+  return { userId, objectKey, reservationId: claims.reservationId, size: claims.size, expiresAt };
+}
+
+async function handleObjectGet(req: Request, env: Env): Promise<Response> {
+  const invalid = new StorageError(403, 'unauthorized', 'invalid download token');
+  const { userId, objectKey } = await verifyObjectToken(req, env, OBJECT_GET_DOMAIN, invalid);
+  const object = await env.BUCKET.get(`u/${userId}/${objectKey}`);
+  if (!object) throw new StorageError(404, 'not_found', 'object not found');
+  return new Response(object.body, {
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(object.size),
+      'Cache-Control': 'no-store',
+    },
+  });
 }
 
 function exactLengthBody(body: ReadableStream<Uint8Array>, size: number): ReadableStream<Uint8Array> {
@@ -1435,10 +1460,12 @@ async function handleMultipartPartUrls(req: Request, env: Env): Promise<Response
   const partNumbers = requirePartNumbers(value.partNumbers, upload.part_count);
   const exp = Math.floor(Date.now() / 1000) + MULTIPART_URL_TTL_SECONDS;
   const requestUrl = new URL(req.url);
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(requestUrl.hostname);
+  const protocol = loopback ? requestUrl.protocol : 'https:';
   const urls = await Promise.all(partNumbers.map(async (partNumber) => {
     const length = expectedPartLength(upload, partNumber);
     const sig = await signMultipartPart(env, multipartMessage(userId, objectKey, uploadId, partNumber, exp, length));
-    const url = new URL('/v1/storage/multipart/part', `https://${requestUrl.host}`);
+    const url = new URL('/v1/storage/multipart/part', `${protocol}//${requestUrl.host}`);
     url.searchParams.set('uid', userId);
     url.searchParams.set('k', objectKey);
     url.searchParams.set('u', uploadId);
@@ -1985,7 +2012,8 @@ export async function handleStorage(req: Request, env: Env, _ctx: ExecutionConte
   const { pathname } = new URL(req.url);
   const { method } = req;
   try {
-    if (pathname === OBJECT_PUT_PATH && method === 'PUT') return await handleObjectPut(req, env);
+    if (pathname === OBJECT_PATH && method === 'PUT') return await handleObjectPut(req, env);
+    if (pathname === OBJECT_PATH && method === 'GET' && env.DOWNLOAD_MODE === 'worker') return await handleObjectGet(req, env);
     if (pathname === '/v1/storage/multipart/part' && method === 'PUT') return await handleMultipartPart(req, env);
     if (pathname === '/v1/storage/upload-urls' && method === 'POST') return await handleUploadUrls(req, env);
     if (pathname === '/v1/storage/download-urls' && method === 'POST') return await handleDownloadUrls(req, env);

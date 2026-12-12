@@ -178,6 +178,12 @@ export function makeRouterHarness(): RouterHarness {
     return originalExecute(sql, values);
   }) as typeof setup.db.execute;
 
+  Object.assign(setup.bucket, {
+    async get(key: string) {
+      const bytes = objectBytes.get(key);
+      return bytes ? { size: bytes.byteLength, body: new Response(bytes.slice()).body } : null;
+    },
+  });
   setup.bucket.put = async (key, body) => {
     const bytes = await readPutBytes(body);
     setup.bucket.objects.set(key, { size: bytes.byteLength, uploaded: new Date() });
