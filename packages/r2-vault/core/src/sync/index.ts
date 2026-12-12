@@ -67,6 +67,8 @@ const MAX_PENDING_DELETED = 5_000;
 const UPLOAD_COMMIT_DELAY_MS = 60_000;
 const MAX_RETRIES = 3;
 const MAX_MANIFEST_CONFLICT_ATTEMPTS = 5;
+const MAX_LLM_SPLIT_DEPTH = 7;
+const MAX_LLM_CLASSIFY_REQUESTS_PER_CALL = 64;
 
 export type DownloadUrlMap = Map<string, string> & { manifestVersion: number; manifestDeletionEpoch?: number };
 export type ManifestCommitRequest = NonNullable<CommitRequest['manifest']> & Pick<PendingManifest, 'deletionEpoch'>;
@@ -495,24 +497,40 @@ export function createApiClient(opts: {
       sourceItems.push(projectLlmClassifyItem({ ext: item.ext, size: item.size, parentDir: item.parentDir }, opts.homeDir, platform));
     }
     const results: LlmClassifyResponse['results'] = [];
-    let start = 0;
-    for (const sourceChunk of batchLlmItems(sourceItems, (item) => item)) {
+    let requestCount = 0;
+
+    async function classifyChunk(sourceChunk: LlmClassifyItem[], start: number, depth: number): Promise<void> {
+      if (sourceChunk.length === 0 || llmBudgetExceeded || requestCount >= MAX_LLM_CLASSIFY_REQUESTS_PER_CALL) return;
       const request: LlmClassifyRequest = { items: sourceChunk };
       if (!isSafeLlmClassifyRequest(request, platform)) {
         throw new VaultApiError('invalid_request', 'Invalid classify request');
       }
+      requestCount += 1;
       let raw: unknown;
       try {
         raw = await requestJson('/v1/llm/classify', request);
       } catch (error) {
         if (!(error instanceof VaultApiError) || error.code !== 'llm_budget_exceeded') throw error;
-        llmBudgetExceeded = true;
-        break;
+        if (sourceChunk.length === 1) {
+          llmBudgetExceeded = true;
+          return;
+        }
+        if (depth >= MAX_LLM_SPLIT_DEPTH) return;
+        const midpoint = Math.ceil(sourceChunk.length / 2);
+        await classifyChunk(sourceChunk.slice(0, midpoint), start, depth + 1);
+        await classifyChunk(sourceChunk.slice(midpoint), start + midpoint, depth + 1);
+        return;
       }
       const response = validateLlmResponse(raw);
       results.push(...response.results
         .filter((result) => result.index >= 0 && result.index < sourceChunk.length)
         .map((result) => ({ ...result, index: result.index + start })));
+    }
+
+    let start = 0;
+    for (const sourceChunk of batchLlmItems(sourceItems, (item) => item)) {
+      if (llmBudgetExceeded || requestCount >= MAX_LLM_CLASSIFY_REQUESTS_PER_CALL) break;
+      await classifyChunk(sourceChunk, start, 0);
       start += sourceChunk.length;
     }
     return { results };
