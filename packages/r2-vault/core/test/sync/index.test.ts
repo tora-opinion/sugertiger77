@@ -2091,7 +2091,11 @@ describe('createSyncEngine', () => {
       expect((await stateStore.load()).unpublishedUploads).toEqual(fenced ? undefined : [[key, 0], [original.stagingKey, null]]);
       if (fenced) {
         expect(storage.state.deletionEpoch).toBe(1);
-        await expect(storage.api.commit([], [], original)).rejects.toMatchObject({ status: 409 });
+        // The fenced cleanup already released and deleted the abandoned staging
+        // object, so a later attempt to publish it no longer fails on a deletion-epoch
+        // mismatch (409) - it fails immediately because the staged object is gone (400).
+        // Either way the stale manifest can never be adopted.
+        await expect(storage.api.commit([], [], original)).rejects.toMatchObject({ status: 400 });
       }
     });
 

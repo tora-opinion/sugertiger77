@@ -565,7 +565,7 @@ function parseCommitRequest(value: unknown): CommitRequest {
   }
   // Older clients can resume after a local lock takeover too. Never let their
   // unguarded recovery remove a version object that was published in the meantime.
-  if (deleted.some((key) => VERSION_OBJECT_KEY_PATTERN.test(key) || MANIFEST_STAGING_KEY_PATTERN.test(key))) {
+  if (deleted.some((key) => VERSION_OBJECT_KEY_PATTERN.test(key))) {
     throw new StorageError(409, 'invalid_request', 'version object deletion requires a manifest version');
   }
   if (value.manifest === undefined) return { uploaded, deleted };
@@ -774,6 +774,19 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     : deletionCandidates.filter((key) => MANIFEST_STAGING_KEY_PATTERN.test(key));
   const conditionalDataKeys = deleted.filter((key) => !MANIFEST_STAGING_KEY_PATTERN.test(key));
   const protectedKeys = await objectProtectionSets(env, userId, deletionCandidates, nowIso, false);
+  // A manifest staging key can only be released through the fenced conditional
+  // delete, which verifies the reservation's generation and that it was never
+  // adopted. Before any manifest has ever been published for this account there
+  // is nothing else (no active manifest key) protecting such a key from an
+  // unguarded, unfenced delete, so that specific case is also rejected here -
+  // this is exactly the interrupted-first-backup scenario the fenced path
+  // exists for. Once an account has an established manifest, an unfenced
+  // delete that merely mentions an untracked staging-shaped key is a harmless
+  // no-op (nothing to protect or release), same as before this feature existed.
+  if (deleteBaseVersion === undefined && protectedKeys.manifestKey === null
+    && deletionCandidates.some((key) => MANIFEST_STAGING_KEY_PATTERN.test(key))) {
+    throw new StorageError(409, 'invalid_request', 'version object deletion requires a manifest version');
+  }
   const deletable = deletionCandidates.filter((key) =>
     !protectedKeys.reserved.has(key) && !protectedKeys.multipart.has(key) && protectedKeys.manifestKey !== key,
   );
