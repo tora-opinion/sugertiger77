@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('r2-vault-contracts', () => ({
-  PLAN_QUOTA_BYTES: { free: 1, plus: 1, pro: 1, ultra: 1 },
+  PLAN_IDS: ['free', 'plus', 'pro', 'ultra'],
+  PLAN_LLM_MONTHLY_BUDGET_MICROUSD: {
+    free: 0,
+    plus: 0,
+    pro: 10_000_000,
+    ultra: 50_000_000,
+  },
   isSubscriptionUsable: (status: string) => status === 'active' || status === 'trialing',
 }));
 
@@ -16,7 +22,7 @@ import {
   LLM_PROMPT_VERSION,
   MAX_REQUEST_BODY_BYTES,
   MAX_REQUEST_INPUT_CHARS,
-  MONTHLY_INPUT_CHAR_BUDGET,
+  estimateMaximumRequestCostMicroUsd,
   type LlmCacheEntry,
   type LlmCacheStore,
   type LlmHandlerDeps,
@@ -37,8 +43,7 @@ interface FetchCall {
 }
 
 interface MonthUsage {
-  count: number;
-  inputChars: number;
+  costMicroUsd: number;
 }
 
 class MemoryCacheStore implements LlmCacheStore {
@@ -62,9 +67,10 @@ class MemoryUsageStore implements LlmUsageStore {
   readonly months = new Map<string, MonthUsage>();
   readonly minutes = new Map<string, number>();
   reserveCalls = 0;
+  settlementCalls = 0;
 
-  seedMonth(userId: string, monthKey: string, count: number, inputChars = 0): void {
-    this.months.set(this.monthId(userId, monthKey), { count, inputChars });
+  seedMonth(userId: string, monthKey: string, costMicroUsd: number): void {
+    this.months.set(this.monthId(userId, monthKey), { costMicroUsd });
   }
 
   seedMinute(userId: string, monthKey: string, minuteKey: string, count: number): void {
@@ -72,7 +78,7 @@ class MemoryUsageStore implements LlmUsageStore {
   }
 
   monthUsage(userId = 'user-1', monthKey = MONTH_KEY): MonthUsage {
-    return this.months.get(this.monthId(userId, monthKey)) ?? { count: 0, inputChars: 0 };
+    return this.months.get(this.monthId(userId, monthKey)) ?? { costMicroUsd: 0 };
   }
 
   minuteUsage(
@@ -87,28 +93,41 @@ class MemoryUsageStore implements LlmUsageStore {
     userId: string;
     monthKey: string;
     minuteKey: string;
-    monthlyLimit: number;
-    inputChars: number;
-    monthlyInputBudget: number;
+    monthlyBudgetMicroUsd: number;
+    reservationCostMicroUsd: number;
     minuteLimit: number;
     now: number;
   }): Promise<UsageReservation> {
     this.reserveCalls += 1;
     const monthId = this.monthId(input.userId, input.monthKey);
     const minuteId = this.minuteId(input.userId, input.monthKey, input.minuteKey);
-    const month = this.months.get(monthId) ?? { count: 0, inputChars: 0 };
+    const month = this.months.get(monthId) ?? { costMicroUsd: 0 };
     const minuteCount = this.minutes.get(minuteId) ?? 0;
 
-    if (month.count >= input.monthlyLimit) return 'monthly';
-    if (month.inputChars + input.inputChars > input.monthlyInputBudget) return 'input_budget';
+    if (month.costMicroUsd + input.reservationCostMicroUsd > input.monthlyBudgetMicroUsd) return 'budget';
     if (minuteCount >= input.minuteLimit) return 'minute';
 
-    this.months.set(monthId, {
-      count: month.count + 1,
-      inputChars: month.inputChars + input.inputChars,
-    });
+    this.months.set(monthId, { costMicroUsd: month.costMicroUsd + input.reservationCostMicroUsd });
     this.minutes.set(minuteId, minuteCount + 1);
     return 'ok';
+  }
+
+  async settle(input: {
+    userId: string;
+    monthKey: string;
+    reservedCostMicroUsd: number;
+    actualCostMicroUsd: number;
+    monthlyBudgetMicroUsd: number;
+    now: number;
+  }): Promise<void> {
+    this.settlementCalls += 1;
+    const monthId = this.monthId(input.userId, input.monthKey);
+    const month = this.months.get(monthId);
+    if (!month) return;
+    const settledCost = month.costMicroUsd - input.reservedCostMicroUsd + input.actualCostMicroUsd;
+    if (settledCost >= 0 && settledCost <= input.monthlyBudgetMicroUsd) {
+      this.months.set(monthId, { costMicroUsd: settledCost });
+    }
   }
 
   private monthId(userId: string, monthKey: string): string {
@@ -122,7 +141,7 @@ class MemoryUsageStore implements LlmUsageStore {
 
 function makeSubscriptionStore(
   status: SubscriptionStatus = 'active',
-  plan: SubscriptionRecord['plan'] = 'plus',
+  plan: SubscriptionRecord['plan'] = 'pro',
   userId = 'user-1',
 ): SubscriptionStore {
   const record: SubscriptionRecord = {
@@ -140,7 +159,7 @@ function makeSubscriptionStore(
   };
 }
 
-function makeEnv(monthlyLimit = '10'): Env {
+function makeEnv(): Env {
   return {
     DB: {} as D1Database,
     BUCKET: {} as R2Bucket,
@@ -154,7 +173,6 @@ function makeEnv(monthlyLimit = '10'): Env {
     R2_BUCKET_NAME: 'test-placeholder',
     APP_URL: 'https://example.invalid',
     LLM_MODEL: 'test-model',
-    LLM_MONTHLY_CALL_LIMIT: monthlyLimit,
     STRIPE_PRICE_PLUS: 'test-placeholder',
     STRIPE_PRICE_PRO: 'test-placeholder',
     STRIPE_PRICE_ULTRA: 'test-placeholder',
@@ -177,19 +195,23 @@ function responseWithBody(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status });
 }
 
-function openaiResponse(results: unknown[] = [CLASSIFICATION], status = 200): Response {
+function openaiResponse(
+  results: unknown[] = [CLASSIFICATION],
+  status = 200,
+  usage?: { input_tokens: number; output_tokens: number },
+): Response {
   return responseWithBody({
     status: 'completed',
     output: [{
       type: 'message',
       content: [{ type: 'output_text', text: JSON.stringify({ results }) }],
     }],
+    ...(usage ? { usage } : {}),
   }, status);
 }
 
 function makeHandler(options: {
   status?: SubscriptionStatus;
-  monthlyLimit?: string;
   usage?: MemoryUsageStore;
   cache?: MemoryCacheStore;
   fetch?: typeof fetch;
@@ -209,7 +231,7 @@ function makeHandler(options: {
     authenticate: options.authenticate ?? (async () => ({ userId })),
     subscriptionStore: makeSubscriptionStore(
       options.status ?? 'active',
-      options.plan === undefined ? 'plus' : options.plan,
+      options.plan === undefined ? 'pro' : options.plan,
       userId,
     ),
     fetch,
@@ -267,6 +289,14 @@ async function responseJson(response: Response): Promise<unknown> {
 
 function item(parentDir = 'safe/folder', ext = '.txt', size = 1) {
   return { ext, size, parentDir };
+}
+
+async function estimateCostForRequest(body: unknown = { items: [VALID_ITEM] }): Promise<number> {
+  const upstream = makeFetch(() => openaiResponse([]));
+  const { handler } = makeHandler({ fetch: upstream.fetch });
+  const response = await invoke(handler, body);
+  expect(response.status).toBe(200);
+  return estimateMaximumRequestCostMicroUsd(String(upstream.calls[0].init?.body));
 }
 
 describe('LLM proxy contract and validation', () => {
@@ -336,9 +366,41 @@ describe('LLM proxy contract and validation', () => {
   it.each([
     ['null', null],
     ['unknown', 'enterprise'],
-  ])('returns 402 for an active subscription with a %s plan', async (_label, plan) => {
-    const { handler } = makeHandler({ plan: plan as SubscriptionRecord['plan'] });
-    expect((await invoke(handler, { items: [] })).status).toBe(402);
+  ])('returns 403 for an active subscription with a %s plan', async (_label, plan) => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { handler, usage } = makeHandler({
+      plan: plan as SubscriptionRecord['plan'],
+      fetch: upstream.fetch,
+    });
+    const response = await invoke(handler, { items: [VALID_ITEM] });
+    expect(response.status).toBe(403);
+    expect(await responseJson(response)).toEqual({
+      error: { code: 'plan_not_allowed', message: 'Plan does not allow AI classification' },
+    });
+    expect(usage.reserveCalls).toBe(0);
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it.each(['free', 'plus'] as const)(
+    'denies %s with plan_not_allowed before calling OpenAI', async (plan) => {
+      const upstream = makeFetch(() => openaiResponse([]));
+      const { handler, usage } = makeHandler({ plan, fetch: upstream.fetch });
+      const response = await invoke(handler, { items: [VALID_ITEM] });
+      expect(response.status).toBe(403);
+      expect(await responseJson(response)).toEqual({
+        error: { code: 'plan_not_allowed', message: 'Plan does not allow AI classification' },
+      });
+      expect(usage.reserveCalls).toBe(0);
+      expect(upstream.calls).toHaveLength(0);
+    },
+  );
+
+  it.each(['pro', 'ultra'] as const)('allows %s through the AI budget gate', async (plan) => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { handler, usage } = makeHandler({ plan, fetch: upstream.fetch });
+    expect((await invoke(handler, { items: [VALID_ITEM] })).status).toBe(200);
+    expect(usage.monthUsage().costMicroUsd).toBeGreaterThan(0);
+    expect(upstream.calls).toHaveLength(1);
   });
 
   it('rejects malformed JSON with 400', async () => {
@@ -475,7 +537,7 @@ describe('LLM proxy contract and validation', () => {
     const exactLengthItem = item('x'.repeat(596), '.txt');
     const response = await invoke(handler, { items: new Array(100).fill(exactLengthItem) });
     expect(response.status).toBe(200);
-    expect(usage.monthUsage().inputChars).toBe(MAX_REQUEST_INPUT_CHARS);
+    expect(usage.monthUsage().costMicroUsd).toBeGreaterThan(0);
     expect(upstream.calls).toHaveLength(1);
   });
 
@@ -511,32 +573,49 @@ describe('LLM proxy contract and validation', () => {
 });
 
 describe('LLM usage budgets', () => {
-  it('rejects exhausted monthly invocation budget before upstream fetch', async () => {
+  it.each([
+    ['pro', 10_000_000],
+    ['ultra', 50_000_000],
+  ] as const)('allows a %s reservation that lands exactly on its monthly dollar budget', async (plan, budget) => {
+    const cost = await estimateCostForRequest();
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
-    usage.seedMonth('user-1', MONTH_KEY, 1);
-    const { handler } = makeHandler({ fetch: upstream.fetch, usage });
-    const response = await invoke(handler, { items: [VALID_ITEM] }, undefined, undefined, makeEnv('1'));
-    expect(response.status).toBe(429);
-    expect(await responseJson(response)).toEqual({
-      error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' },
-    });
-    expect(upstream.calls).toHaveLength(0);
+    usage.seedMonth('user-1', MONTH_KEY, budget - cost);
+    const { handler } = makeHandler({ fetch: upstream.fetch, usage, plan });
+    const response = await invoke(handler, { items: [VALID_ITEM] });
+    expect(response.status).toBe(200);
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: budget });
+    expect(upstream.calls).toHaveLength(1);
   });
 
-  it('rejects the monthly input character budget without consuming either reservation', async () => {
+  it('rejects a reservation that would exceed the monthly dollar budget', async () => {
+    const cost = await estimateCostForRequest();
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
-    usage.seedMonth('user-1', MONTH_KEY, 0, MONTHLY_INPUT_CHAR_BUDGET - 1);
+    usage.seedMonth('user-1', MONTH_KEY, 10_000_000 - cost + 1);
     const { handler } = makeHandler({ fetch: upstream.fetch, usage });
     const response = await invoke(handler, { items: [VALID_ITEM] });
     expect(response.status).toBe(429);
     expect(await responseJson(response)).toEqual({
       error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' },
     });
-    expect(usage.monthUsage()).toEqual({ count: 0, inputChars: MONTHLY_INPUT_CHAR_BUDGET - 1 });
     expect(usage.minuteUsage()).toBe(0);
     expect(upstream.calls).toHaveLength(0);
+  });
+
+  it('does not let concurrent reservations exceed the plan budget', async () => {
+    const cost = await estimateCostForRequest();
+    const upstream = makeFetch(() => openaiResponse([]));
+    const usage = new MemoryUsageStore();
+    usage.seedMonth('user-1', MONTH_KEY, 10_000_000 - cost);
+    const { handler } = makeHandler({ fetch: upstream.fetch, usage });
+    const responses = await Promise.all([
+      invoke(handler, { items: [VALID_ITEM] }),
+      invoke(handler, { items: [VALID_ITEM] }),
+    ]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 429]);
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: 10_000_000 });
+    expect(upstream.calls).toHaveLength(1);
   });
 
   it('rejects a full per-minute bucket before upstream fetch', async () => {
@@ -552,38 +631,60 @@ describe('LLM usage budgets', () => {
     expect(upstream.calls).toHaveLength(0);
   });
 
-  it('does not consume minute usage when monthly invocation reservation is rejected', async () => {
-    const upstream = makeFetch(() => openaiResponse([]));
-    const usage = new MemoryUsageStore();
-    usage.seedMonth('user-1', MONTH_KEY, 1);
-    const { handler } = makeHandler({ fetch: upstream.fetch, usage });
-    const response = await invoke(handler, { items: [VALID_ITEM] }, undefined, undefined, makeEnv('1'));
-    expect(response.status).toBe(429);
-    expect(usage.monthUsage()).toEqual({ count: 1, inputChars: 0 });
-    expect(usage.minuteUsage()).toBe(0);
-  });
-
-  it('does not consume monthly usage when minute reservation is rejected', async () => {
+  it('does not reserve monthly cost when minute reservation is rejected', async () => {
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
     usage.seedMinute('user-1', MONTH_KEY, MINUTE_KEY, 1);
     const { handler } = makeHandler({ fetch: upstream.fetch, usage, minuteLimit: 1 });
     const response = await invoke(handler, { items: [VALID_ITEM] });
     expect(response.status).toBe(429);
-    expect(usage.monthUsage()).toEqual({ count: 0, inputChars: 0 });
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: 0 });
     expect(usage.minuteUsage()).toBe(1);
   });
 
-  it('keeps month usage while opening a new minute bucket', async () => {
+  it('keeps monthly cost while opening a new minute bucket', async () => {
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
     const first = makeHandler({ fetch: upstream.fetch, usage, minuteLimit: 1, now: NOW });
     const nextMinute = makeHandler({ fetch: upstream.fetch, usage, minuteLimit: 1, now: NOW + 60_000 });
     expect((await invoke(first.handler, { items: [item('one')] })).status).toBe(200);
     expect((await invoke(nextMinute.handler, { items: [item('two')] })).status).toBe(200);
-    expect(usage.monthUsage()).toEqual({ count: 2, inputChars: 14 });
+    expect(usage.monthUsage().costMicroUsd).toBeGreaterThan(0);
     expect(usage.minuteUsage()).toBe(1);
     expect(usage.minuteUsage('user-1', MONTH_KEY, '2026-12-10T12:35Z')).toBe(1);
+  });
+
+  it('settles from actual usage and returns the unused reservation', async () => {
+    const upstream = makeFetch(() => openaiResponse([CLASSIFICATION], 200, {
+      input_tokens: 123,
+      output_tokens: 45,
+    }));
+    const { handler, usage } = makeHandler({ fetch: upstream.fetch });
+    const response = await invoke(handler, { items: [VALID_ITEM] });
+    expect(response.status).toBe(200);
+    expect(usage.settlementCalls).toBe(1);
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: 35 });
+  });
+
+  it('keeps the maximum estimate when the upstream response has no usage', async () => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { handler, usage } = makeHandler({ fetch: upstream.fetch });
+    expect((await invoke(handler, { items: [VALID_ITEM] })).status).toBe(200);
+    const reserved = estimateMaximumRequestCostMicroUsd(String(upstream.calls[0].init?.body));
+    expect(usage.monthUsage()).toEqual({ costMicroUsd: reserved });
+    expect(usage.settlementCalls).toBe(0);
+  });
+
+  it('resets the dollar budget at the UTC calendar month boundary', async () => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const usage = new MemoryUsageStore();
+    const december = makeHandler({ fetch: upstream.fetch, usage, now: Date.UTC(2026, 11, 31, 23, 59) });
+    const january = makeHandler({ fetch: upstream.fetch, usage, now: Date.UTC(2027, 0, 1, 0, 0) });
+    expect((await invoke(december.handler, { items: [item('december')] })).status).toBe(200);
+    const decemberCost = usage.monthUsage('user-1', '2026-12').costMicroUsd;
+    expect((await invoke(january.handler, { items: [item('january')] })).status).toBe(200);
+    expect(usage.monthUsage('user-1', '2027-01').costMicroUsd).toBeGreaterThan(0);
+    expect(usage.monthUsage('user-1', '2026-12').costMicroUsd).toBe(decemberCost);
   });
 });
 
@@ -606,6 +707,18 @@ describe('LLM caching', () => {
     expect(usage.reserveCalls).toBe(2);
     expect([...cache.rows.keys()].some((key) => key.startsWith('u:user-1:'))).toBe(true);
     expect([...cache.rows.keys()].some((key) => key.startsWith('u:user-2:'))).toBe(true);
+  });
+
+  it('does not reserve or charge again on a cache hit', async () => {
+    const upstream = makeFetch(() => openaiResponse([CLASSIFICATION]));
+    const usage = new MemoryUsageStore();
+    const { handler } = makeHandler({ fetch: upstream.fetch, usage });
+    await invoke(handler, { items: [VALID_ITEM] });
+    const firstCharge = usage.monthUsage().costMicroUsd;
+    await invoke(handler, { items: [VALID_ITEM] });
+    expect(usage.reserveCalls).toBe(1);
+    expect(usage.monthUsage().costMicroUsd).toBe(firstCharge);
+    expect(upstream.calls).toHaveLength(1);
   });
 
   it('expires cache entries after 30 days', async () => {
@@ -1029,18 +1142,9 @@ describe('LLM upstream failure handling', () => {
   });
 });
 
-describe('LLM monthly limit configuration', () => {
-  it.each(['invalid', '0', '-1', '1.5', '9007199254740992', '']) (
-    'fails closed for invalid monthly limit %j before reservation or upstream fetch', async (limit) => {
-      const upstream = makeFetch(() => openaiResponse([]));
-      const { handler, usage } = makeHandler({ fetch: upstream.fetch });
-      const response = await invoke(handler, { items: [VALID_ITEM] }, undefined, undefined, makeEnv(limit));
-      expect(response.status).toBe(429);
-      expect(await responseJson(response)).toEqual({
-        error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' },
-      });
-      expect(usage.reserveCalls).toBe(0);
-      expect(upstream.calls).toHaveLength(0);
-    },
-  );
+describe('LLM dollar price estimation', () => {
+  it('rounds estimated input token counts and microUSD cost upward', () => {
+    // Two UTF-8 bytes are charged as two input tokens; output reserves all 8,000 tokens.
+    expect(estimateMaximumRequestCostMicroUsd('é')).toBe(4_001);
+  });
 });
