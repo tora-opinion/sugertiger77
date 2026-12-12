@@ -216,6 +216,13 @@ export class FakeD1 {
       const attempt = this.attempts.get(String(values[0]));
       return result(attempt ? [{ count: attempt.count, window_started_at: attempt.window_started_at }] : []);
     }
+    const countRegistrations = (lower: unknown, upper: unknown, since: unknown) =>
+      [...this.attempts].filter(([key, attempt]) =>
+        key >= String(lower) && key < String(upper) && attempt.window_started_at > Number(since)).length;
+    if (normalized.startsWith('select count(*) as count from login_attempts')) {
+      const [lower, upper, since] = values;
+      return result([{ count: countRegistrations(lower, upper, since) }]);
+    }
     if (normalized.startsWith('select key from login_attempts')) {
       return result([...this.attempts.keys()].map((key) => ({ key })));
     }
@@ -296,10 +303,27 @@ export class FakeD1 {
       return result(user ? [{ email: user.email }] : []);
     }
     if (normalized.startsWith('insert into checkout_in_progress')) {
-      const [leaseId, expiresAt, userId] = values;
+      const [leaseId, expiresAt, userId, now] = values;
       const user = this.users.get(String(userId));
       if (!user || user.deletion_started_at !== null) return result();
+      if (user.stripe_subscription_id && ['active', 'trialing', 'past_due'].includes(user.subscription_status)) {
+        return result();
+      }
+      if ([...this.checkoutLeases.values()].some((lease) =>
+        lease.user_id === userId && lease.expires_at > Number(now))) return result();
       this.checkoutLeases.set(String(leaseId), { user_id: user.id, expires_at: Number(expiresAt) });
+      return result([], 1);
+    }
+    if (normalized.startsWith('update checkout_in_progress set expires_at')) {
+      const [expiresAt, userId, leaseId, now] = values;
+      const user = this.users.get(String(userId));
+      const lease = this.checkoutLeases.get(String(leaseId));
+      if (!lease || lease.user_id !== userId || lease.expires_at <= Number(now) ||
+        !user || user.deletion_started_at !== null ||
+        (user.stripe_subscription_id && ['active', 'trialing', 'past_due'].includes(user.subscription_status))) {
+        return result();
+      }
+      lease.expires_at = Number(expiresAt);
       return result([], 1);
     }
     if (normalized.startsWith('select 1 as in_progress from checkout_in_progress')) {
@@ -461,6 +485,9 @@ export class FakeD1 {
     }
     if (normalized.startsWith('insert into users')) {
       const [id, email, passwordHash, passwordSalt, createdAt] = values.map(String);
+      const [, , , , , lower, upper, since, max] = values;
+      if (normalized.includes('select count(*) as count from login_attempts') &&
+        countRegistrations(lower, upper, since) >= Number(max)) return result();
       if ([...this.users.values()].some((user) => user.email === email)) {
         throw new Error('UNIQUE constraint failed: users.email');
       }
@@ -482,6 +509,12 @@ export class FakeD1 {
       return result([], 1);
     }
     if (normalized.startsWith('insert into login_attempts')) {
+      if (normalized.includes('where exists (select 1 from users')) {
+        const [key, now, userId] = values;
+        if (!this.users.has(String(userId))) return result();
+        this.attempts.set(String(key), { count: 1, window_started_at: Number(now) });
+        return result([], 1);
+      }
       const [keyValue, insertedAt, resetAt, windowCheckAt, resetStartedAt] = values;
       const key = String(keyValue);
       const now = Number(insertedAt);
@@ -499,6 +532,9 @@ export class FakeD1 {
       const cutoff = Number(values[0]);
       let changes = 0;
       for (const [key, attempt] of this.attempts) {
+        const isRegistration = key >= 'register:' && key < 'register;';
+        if (normalized.includes("and key >= 'register:'") && !isRegistration) continue;
+        if (values.length > 1 && isRegistration && attempt.window_started_at > Number(values[1])) continue;
         if (attempt.window_started_at <= cutoff) {
           this.attempts.delete(key);
           changes += 1;
