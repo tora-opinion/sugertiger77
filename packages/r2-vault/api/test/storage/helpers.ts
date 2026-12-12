@@ -307,46 +307,41 @@ export function makeStorageEnv() {
       return result(state ? [{ object_key: state.object_key }] : []);
     }
 
-    if (normalized.startsWith('update manifest_state set version = version + 1, object_key = ?, object_size = ?')) {
-      const [objectKey, objectSize, userIdValue, versionValue, activeUserId] = values;
+    if (normalized.startsWith('insert into manifest_state (user_id, version, object_key, object_size)')) {
+      const [userIdValue, versionValue, objectKeyValue, objectSizeValue, guardUserId, commitId] = values;
       const userId = String(userIdValue);
-      const state = manifestStates.get(userId);
-      const user = setup.db.users.get(userId);
-      if (!state || state.version !== Number(versionValue) || !user || userId !== activeUserId
-        || user.deletion_started_at !== null || (user.subscription_status !== 'active' && user.subscription_status !== 'trialing')) return result();
-      state.version += 1;
-      state.object_key = String(objectKey);
-      state.object_size = Number(objectSize);
-      setup.db.recordSync(userId);
-      return result([], 1);
-    }
-
-    if (normalized.startsWith('insert or ignore into manifest_state (user_id, version, object_key, object_size) select ?, 1, ?, ? where ? = 0')) {
-      const [userIdValue, objectKeyValue, objectSizeValue, baseVersionValue, activeUserId] = values;
-      const userId = String(userIdValue);
-      const user = setup.db.users.get(userId);
-      if (Number(baseVersionValue) !== 0 || !user || userId !== activeUserId || user.deletion_started_at !== null
-        || (user.subscription_status !== 'active' && user.subscription_status !== 'trialing') || manifestStates.has(userId)) return result();
+      if (setup.db.users.get(String(guardUserId))?.storage_commit_id !== commitId) return result();
+      const version = Number(versionValue);
+      const object_key = String(objectKeyValue);
+      const prior = manifestStates.get(userId);
       manifestStates.set(userId, {
         user_id: userId,
-        version: 1,
-        object_key: String(objectKeyValue),
+        version,
+        object_key,
         object_size: Number(objectSizeValue),
       });
-      setup.db.recordSync(userId);
-      return result([], 1);
+      const recordsSync = prior?.version !== version;
+      if (recordsSync) setup.db.recordSync(userId);
+      // D1 reports total_changes(), which also counts the sync_usage trigger.
+      const rows = normalized.endsWith('returning version, object_key') ? [{ version, object_key }] : [];
+      return result(rows, recordsSync ? 2 : 1);
     }
 
-    if (normalized.startsWith("update users set bytes_used = max(0, bytes_used + ?) where id = ? and deletion_started_at is null and subscription_status in ('active', 'trialing') and (")) {
-      const [deltaValue, userIdValue, baseVersionValue, noRowUserIdValue, versionUserIdValue, versionValue] = values;
+    if (normalized.startsWith('update users set bytes_used = max(0, bytes_used + ?), storage_commit_id = ?')) {
+      const [delta, commitId, userIdValue, matchesSnapshot, actualSize, quotaDelta, baseVersion,
+        noRowUserId, versionUserId, expectedVersion] = values;
       const userId = String(userIdValue);
       const user = setup.db.users.get(userId);
       if (!user || user.deletion_started_at !== null || (user.subscription_status !== 'active' && user.subscription_status !== 'trialing')) return result();
       const state = manifestStates.get(userId);
-      const canApply = (Number(baseVersionValue) === 0 && !state && String(noRowUserIdValue) === userId)
-        || (state?.version === Number(versionValue) && String(versionUserIdValue) === userId);
-      if (!canApply) return result();
-      user.bytes_used = Math.max(0, user.bytes_used + Number(deltaValue));
+      const matchesBase = (Number(baseVersion) === 0 && !state && noRowUserId === userId)
+        || (state?.version === Number(expectedVersion) && versionUserId === userId);
+      const quota = user.plan ? TEST_PLAN_QUOTA_BYTES[user.plan] : 0;
+      const withinQuota = Number(actualSize) <= MANIFEST_QUOTA_ALLOWANCE_BYTES
+        || Math.max(0, user.bytes_used + Number(quotaDelta)) <= quota;
+      if (matchesSnapshot !== 1 || !matchesBase || !withinQuota) return result();
+      user.bytes_used = Math.max(0, user.bytes_used + Number(delta));
+      user.storage_commit_id = String(commitId);
       return result([], 1);
     }
 
@@ -408,7 +403,7 @@ export function makeStorageEnv() {
       }
       const generations = normalized.includes('json_extract(item.value');
       const entries = JSON.parse(String(keysJson)) as Array<string | { object_key: string; id: string | null; created_at: string }>;
-      let changes = 0;
+      const removed: Array<{ object_key: string }> = [];
       for (const [key, reservation] of reservations) {
         const matches = entries.some((entry) => typeof entry === 'string'
           ? !generations && entry === reservation.object_key
@@ -416,10 +411,10 @@ export function makeStorageEnv() {
             && entry.id === (reservation.id ?? null) && entry.created_at === reservation.created_at);
         if (reservation.user_id === userId && matches) {
           reservations.delete(key);
-          changes += 1;
+          removed.push({ object_key: reservation.object_key });
         }
       }
-      return result([], changes);
+      return result(normalized.endsWith('returning object_key') ? removed : [], removed.length);
     }
 
     if (normalized.startsWith('with outstanding as (')) {
