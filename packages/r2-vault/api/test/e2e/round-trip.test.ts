@@ -4,7 +4,13 @@ import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MANIFEST_OBJECT_KEY, type Classification, type FileEntry, type Platform } from 'r2-vault-contracts';
+import {
+  AI_ADDON_MONTHLY_BUDGET_MICROUSD,
+  MANIFEST_OBJECT_KEY,
+  type Classification,
+  type FileEntry,
+  type Platform,
+} from 'r2-vault-contracts';
 import { createClassifier, scan } from '../../../core/src/classify/index.js';
 import { vaultCrypto } from '../../../core/src/crypto/index.js';
 import { createApiClient, createSyncEngine } from '../../../core/src/sync/index.js';
@@ -338,6 +344,13 @@ describe('real router + core end-to-end round trips', () => {
     const harness = makeRouterHarness();
     const account = await registerAndLogin(harness, 'llm@e2e.invalid');
     await createSubscriptionStore(harness.env).update(account.userId, { plan: 'pro', status: 'active', aiAddon: true });
+    // The add-on flag alone is not enough: the budget only exists inside a paid-up billing
+    // period, so grant one explicitly the way a real Stripe-confirmed add-on purchase would.
+    const futurePeriodEnd = '2099-01-15T00:00:00.000Z';
+    const budgetedUser = harness.db.users.get(account.userId)!;
+    budgetedUser.current_period_end = futurePeriodEnd;
+    budgetedUser.ai_budget_period_end = futurePeriodEnd;
+    budgetedUser.ai_budget_granted_microusd = AI_ADDON_MONTHLY_BUDGET_MICROUSD;
     const openAiRequests: Array<{ url: string; body: string }> = [];
     const fakeOpenAi: typeof fetch = async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);

@@ -1057,7 +1057,9 @@ describe('billing AI add-on', () => {
       expect(await json(await toggle(true))).toEqual({ aiAddon: true });
       expect(stored()?.ai_addon).toBe(1);
     }
-    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123']);
+    // Every request, including the no-op second attempt, re-confirms the latest Stripe
+    // state before deciding there is nothing to change (see the no-op serialization fix).
+    expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123', 'sub_123']);
     expect(update).not.toHaveBeenCalled();
   });
 
@@ -1128,9 +1130,11 @@ describe('billing AI add-on', () => {
     });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     onTestFinished(() => warn.mockRestore());
-    // The webhook must not adopt the malformed plan or AI item.
+    // The webhook must not adopt the malformed plan or AI item: it keeps whatever was
+    // already stored (here, the plus plan and no add-on seeded by setup()) rather than
+    // widening or narrowing entitlement from an unreadable item shape.
     await sync(100);
-    expect(stored()?.plan).toBe('free');
+    expect(stored()?.plan).toBe('plus');
     expect(stored()?.ai_addon).toBe(0);
     // The AI API refuses both directions rather than guessing.
     for (const enabled of [true, false]) {

@@ -870,9 +870,15 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
       if (baseItemCount !== 1 || !quantityValid) invalidItems = true;
     }
   }
-  if (baseItemCount !== 1 || aiItems.length > 1) invalidItems = true;
+  if (aiItems.length > 1) invalidItems = true;
+  // A missing base item is only a real shape violation when it is masked by nothing at all
+  // identifiable: a lone unrecognized item (price rotation, legacy Price) is handled by
+  // unknownPrice below and must not also be flagged invalid, or entitlements would be
+  // revoked on a benign Price change. But a base item missing while an AI item is present
+  // is a shape worth logging either way, even though it does not revoke entitlements.
+  const incompleteBaseShape = baseItemCount === 0 && aiItems.length > 0;
   if (unknownPrice || items.data.length === 0) console.warn('stripe_unknown_price');
-  if (invalidItems) console.warn('stripe_subscription_item_shape_invalid');
+  if (invalidItems || incompleteBaseShape) console.warn('stripe_subscription_item_shape_invalid');
 
   const rawPeriodStart = value.current_period_start ?? baseItem?.current_period_start;
   const rawPeriodEnd = value.current_period_end ?? baseItem?.current_period_end;

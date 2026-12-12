@@ -1,4 +1,4 @@
-import { AI_ADDON_MONTHLY_BUDGET_MICROUSD } from 'r2-vault-contracts';
+import { AI_ADDON_MONTHLY_BUDGET_MICROUSD, DEFAULT_LLM_MODEL } from 'r2-vault-contracts';
 import type { Env } from '../../src/env.js';
 
 export interface FakeUser {
@@ -928,7 +928,7 @@ export function makeEnv(): { env: Env; db: FakeD1; bucket: FakeBucket } {
     R2_ACCOUNT_ID: 'abc123def456',
     R2_BUCKET_NAME: 'test-vault',
     APP_URL: 'https://app.example.test',
-    LLM_MODEL: 'test-model',
+    LLM_MODEL: DEFAULT_LLM_MODEL,
     STRIPE_PRICE_PLUS: 'price-plus',
     STRIPE_PRICE_PRO: 'price-pro',
     STRIPE_PRICE_ULTRA: 'price-ultra',
