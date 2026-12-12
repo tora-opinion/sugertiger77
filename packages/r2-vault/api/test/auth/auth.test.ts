@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AI_ADDON_MONTHLY_BUDGET_MICROUSD } from 'r2-vault-contracts';
 import { cancelStripeSubscriptionsForAccount } from '../../src/billing/index.js';
 import { authenticate, createAuthHandler, createSubscriptionStore, handleAuth } from '../../src/auth/index.js';
 import { handleStorage } from '../../src/storage/index.js';
@@ -258,6 +259,10 @@ describe('auth endpoints', () => {
 
     user.plan = 'pro';
     user.ai_addon = 1;
+    // llmEnabled additionally requires a paid-up billing period with granted AI budget.
+    user.current_period_end = '2099-01-01T00:00:00.000Z';
+    user.ai_budget_period_end = '2099-01-01T00:00:00.000Z';
+    user.ai_budget_granted_microusd = AI_ADDON_MONTHLY_BUDGET_MICROUSD;
     const proProfile = await handleAuth(authRequest('/v1/me', { headers: bearer(registeredToken) }), setup.env, executionContext());
     expect(await proProfile!.json()).toMatchObject({
       usage: { quotaBytes: TEST_PLAN_QUOTA_BYTES.pro },
@@ -625,6 +630,8 @@ describe('auth endpoints', () => {
       stripeCustomerId: 'cus_test',
       currentPeriodEnd: null,
       stripeSubscriptionId: null,
+      aiBudgetPeriodEnd: null,
+      aiBudgetGrantedMicroUsd: 0,
     });
     expect(await store.findByStripeCustomerId('cus_test')).toMatchObject({ userId: user.id });
     expect(await store.findByStripeCustomerId('missing')).toBeNull();
@@ -646,6 +653,8 @@ describe('auth endpoints', () => {
       stripeCustomerId: 'cus_updated',
       currentPeriodEnd: '2027-01-01T00:00:00.000Z',
       stripeSubscriptionId: null,
+      aiBudgetPeriodEnd: null,
+      aiBudgetGrantedMicroUsd: 0,
     });
     expect(setup.db.executed.at(-1)?.sql).toContain('current_period_end');
     expect(setup.db.executed.at(-1)?.values.at(-1)).toBe(user.id);
@@ -658,7 +667,8 @@ describe('auth endpoints', () => {
     try {
       const { userId, token } = await registerUser(env, 'addon@example.test', PASSWORD);
       const store = createSubscriptionStore(env);
-      const state = { status: 'active', stripeCustomerId: 'cus_current', currentPeriodEnd: null } as const;
+      // A usable billing period is required for the AI budget (and thus llmEnabled).
+      const state = { status: 'active', stripeCustomerId: 'cus_current', currentPeriodEnd: '2099-01-01T00:00:00.000Z' } as const;
       expect(await store.applyStripeSubscription(userId, 'sub_current', {
         ...state, plan: 'plus', aiAddon: true,
       }, null)).toBe(true);

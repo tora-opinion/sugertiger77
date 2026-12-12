@@ -1,7 +1,10 @@
 import {
+  AI_ADDON_MONTHLY_BUDGET_MICROUSD,
   PLAN_MONTHLY_SYNC_LIMIT,
   PLAN_QUOTA_BYTES,
+  effectiveLlmModel,
   isSubscriptionUsable,
+  llmModelPriceUsdPerMillionTokens,
   llmMonthlyBudgetMicroUsd,
   type MeResponse,
 } from 'r2-vault-contracts';
@@ -52,6 +55,8 @@ interface UserRow {
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
   current_period_end: string | null;
+  ai_budget_period_end: string | null;
+  ai_budget_granted_microusd: number;
   bytes_used: number;
   tokens_valid_after: number | null;
 }
@@ -501,10 +506,13 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
   const user = await authenticateRequest(req, env);
   if (!user) throw new AuthError(401, 'unauthorized', 'unauthorized');
   const row = await env.DB.prepare(
-    'SELECT id, email, plan, ai_addon, subscription_status, stripe_customer_id, bytes_used FROM users WHERE id = ?',
+    `SELECT id, email, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end,
+            ai_budget_period_end, ai_budget_granted_microusd, bytes_used
+     FROM users WHERE id = ?`,
   )
     .bind(user.userId)
-    .first<Pick<UserRow, 'id' | 'email' | 'plan' | 'ai_addon' | 'subscription_status' | 'stripe_customer_id' | 'bytes_used'>>();
+    .first<Pick<UserRow, 'id' | 'email' | 'plan' | 'ai_addon' | 'subscription_status' | 'stripe_customer_id' |
+      'current_period_end' | 'ai_budget_period_end' | 'ai_budget_granted_microusd' | 'bytes_used'>>();
   if (!row) throw new AuthError(401, 'unauthorized', 'unauthorized');
   const plan = row.plan && Object.prototype.hasOwnProperty.call(PLAN_MONTHLY_SYNC_LIMIT, row.plan)
     ? row.plan
@@ -514,6 +522,12 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
     `SELECT sync_count FROM sync_usage
      WHERE user_id = ? AND month_key = strftime('%Y-%m', 'now')`,
   ).bind(user.userId).first<{ sync_count: number }>();
+  const modelPriced = llmModelPriceUsdPerMillionTokens(effectiveLlmModel(env.LLM_MODEL)) !== null;
+  const periodEndMs = row.current_period_end === null ? Number.NaN : Date.parse(row.current_period_end);
+  const aiBudgetAvailable = row.current_period_end !== null &&
+    row.ai_budget_period_end === row.current_period_end &&
+    Number.isFinite(periodEndMs) && periodEndMs > Date.now() &&
+    Number.isSafeInteger(row.ai_budget_granted_microusd) && row.ai_budget_granted_microusd > 0;
   return Response.json({
     userId: row.id,
     email: row.email,
@@ -527,7 +541,8 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
       monthlySyncLimit: plan === null ? null : PLAN_MONTHLY_SYNC_LIMIT[plan],
       syncsUsedThisMonth: usage?.sync_count ?? 0,
       aiAddon,
-      llmEnabled: Boolean(env.OPENAI_API_KEY?.trim()) && llmMonthlyBudgetMicroUsd(plan, aiAddon) > 0 &&
+      llmEnabled: Boolean(env.OPENAI_API_KEY?.trim()) && modelPriced &&
+        llmMonthlyBudgetMicroUsd(plan, aiAddon) > 0 && aiBudgetAvailable &&
         isSubscriptionUsable(row.subscription_status),
     },
   } satisfies MeResponse & { billing: { portalAvailable: boolean } });
@@ -668,6 +683,8 @@ export async function authenticate(req: Request, env: Env): Promise<AuthedUser |
 
 export interface InternalSubscriptionRecord extends SubscriptionRecord {
   stripeSubscriptionId: string | null;
+  aiBudgetPeriodEnd: string | null;
+  aiBudgetGrantedMicroUsd: number;
 }
 
 export interface InternalSubscriptionStore extends SubscriptionStore {
@@ -690,12 +707,13 @@ export interface InternalSubscriptionStore extends SubscriptionStore {
 export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
   const find = async (where: 'id' | 'stripe_customer_id', value: string): Promise<InternalSubscriptionRecord | null> => {
     const row = await env.DB.prepare(
-      `SELECT id, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end, stripe_subscription_id
+      `SELECT id, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end,
+              ai_budget_period_end, ai_budget_granted_microusd, stripe_subscription_id
        FROM users WHERE ${where} = ?`,
     )
       .bind(value)
       .first<Pick<UserRow, 'id' | 'plan' | 'ai_addon' | 'subscription_status' | 'stripe_customer_id' |
-        'current_period_end' | 'stripe_subscription_id'>>();
+        'current_period_end' | 'ai_budget_period_end' | 'ai_budget_granted_microusd' | 'stripe_subscription_id'>>();
     if (!row) return null;
     return {
       userId: row.id,
@@ -705,6 +723,8 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
       stripeCustomerId: row.stripe_customer_id,
       currentPeriodEnd: row.current_period_end,
       stripeSubscriptionId: row.stripe_subscription_id,
+      aiBudgetPeriodEnd: row.ai_budget_period_end,
+      aiBudgetGrantedMicroUsd: row.ai_budget_granted_microusd,
     };
   };
 
@@ -747,7 +767,17 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
         `UPDATE users
          SET plan = COALESCE(?1, plan), subscription_status = ?2, stripe_subscription_id = ?3,
              stripe_customer_id = COALESCE(CASE WHEN ?3 IS NULL THEN stripe_customer_id END, ?4, stripe_customer_id),
-             current_period_end = ?5, ai_addon = COALESCE(?6, ai_addon)
+             current_period_end = ?5, ai_addon = COALESCE(?6, ai_addon),
+             ai_budget_period_end = CASE
+               WHEN ?3 IS NULL THEN ai_budget_period_end
+               WHEN ?6 = 1 AND ?5 IS NOT NULL AND current_period_end IS NOT ?5 THEN ?5
+               ELSE ai_budget_period_end
+             END,
+             ai_budget_granted_microusd = CASE
+               WHEN ?3 IS NULL THEN ai_budget_granted_microusd
+               WHEN ?6 = 1 AND ?5 IS NOT NULL AND current_period_end IS NOT ?5 THEN ${AI_ADDON_MONTHLY_BUDGET_MICROUSD}
+               ELSE ai_budget_granted_microusd
+             END
          WHERE id = ?7 AND deletion_started_at IS NULL AND stripe_subscription_id IS ?8`,
       ).bind(
         ended ? 'free' : state.plan ?? null,

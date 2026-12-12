@@ -106,6 +106,7 @@ it('migrates populated 0013 data through 0014 and 0015 and defaults legacy regis
     expect(db.prepare('SELECT * FROM users ORDER BY id').all()).toEqual(users.map((row, index) => ({
       ...row, plan: oldAccounts[index].nextPlan, ai_addon: 0,
       subscription_status: oldAccounts[index].nextStatus, manifest_deletion_epoch: 0,
+      ai_budget_period_end: null, ai_budget_granted_microusd: 0,
     })));
     const newUserId = '00000000-0000-4000-8000-000000000099';
     db.prepare('INSERT INTO users (id, email, password_hash, password_salt, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -128,6 +129,43 @@ it('migrates populated 0013 data through 0014 and 0015 and defaults legacy regis
     for (const [index, table] of childTables.entries()) {
       expect(db.prepare(`SELECT * FROM ${table} ORDER BY user_id`).all()).toEqual(expectedChildren[index].slice(1));
     }
+  } finally {
+    db.close();
+  }
+});
+
+it('normalizes a canceled paid user without deletion in progress to Free but keeps the Stripe customer id', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    seedLegacySchema(db);
+    const userId = '00000000-0000-4000-8000-0000000000c1';
+    // A legacy paid user who canceled (but never started account deletion) still carries Stripe ids.
+    db.prepare(`INSERT INTO users (
+      id, email, password_hash, password_salt, created_at, plan, subscription_status, stripe_customer_id,
+      current_period_end, bytes_used, stripe_subscription_id, deletion_started_at, tokens_valid_after, storage_commit_id
+    ) VALUES (?, 'canceled-paid@example.test', 'fixture-hash', 'fixture-salt', '2026-12-01T00:00:00Z',
+      'pro', 'canceled', 'customer-canceled', '2027-01-01T00:00:00Z', 42, 'subscription-canceled', NULL, 123, NULL)`)
+      .run(userId);
+
+    applyMigrations(db, ['0014_plans_free_ultra.sql', '0015_llm_budget_microusd.sql']);
+    expect(db.prepare('SELECT * FROM users WHERE id = ?').get(userId)).toMatchObject({
+      plan: 'free',
+      subscription_status: 'active',
+      ai_addon: 0,
+      stripe_customer_id: 'customer-canceled',
+      stripe_subscription_id: null,
+      current_period_end: null,
+      ai_budget_period_end: null,
+      ai_budget_granted_microusd: 0,
+    });
+
+    // A canceled user whose deletion already started keeps the pre-migration representation.
+    const deleting = db.prepare("SELECT * FROM users WHERE subscription_status = 'canceled'").all() as Array<Record<string, unknown>>;
+    expect(deleting.length).toBeGreaterThan(0);
+    for (const row of deleting) {
+      expect(row.deletion_started_at).not.toBeNull();
+    }
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   } finally {
     db.close();
   }

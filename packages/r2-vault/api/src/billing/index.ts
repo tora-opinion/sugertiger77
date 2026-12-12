@@ -1,6 +1,11 @@
 // 担当E: Stripe課金。このファイルと billing/ 配下だけ編集してよい。
 import Stripe from 'stripe';
-import { AI_ADDON_ELIGIBLE_PLANS, PAID_PLAN_IDS, isSubscriptionUsable } from 'r2-vault-contracts';
+import {
+  AI_ADDON_ELIGIBLE_PLANS,
+  AI_ADDON_MONTHLY_BUDGET_MICROUSD,
+  PAID_PLAN_IDS,
+  isSubscriptionUsable,
+} from 'r2-vault-contracts';
 import type {
   AiAddonResponse,
   ApiErrorCode,
@@ -23,6 +28,7 @@ const STATE_EVENT_TYPES = new Set([
   'customer.subscription.created',
   'customer.subscription.updated',
   'customer.subscription.deleted',
+  'invoice.paid',
   'invoice.payment_failed',
 ]);
 const BILLING_PATHS = new Set([
@@ -386,6 +392,7 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
         deleted: event.type === 'customer.subscription.deleted',
       };
     }
+    case 'invoice.paid':
     case 'invoice.payment_failed': {
       const customerId = readCustomerId(event.object.customer, false);
       const subscriptionId = invoiceSubscriptionId(event.object);
@@ -625,6 +632,22 @@ const ADDON_WRITE_CONDITION = `
   AND EXISTS (SELECT 1 FROM checkout_in_progress
               WHERE user_id = ?1 AND lease_id = ?5 AND expires_at > ?6)`;
 
+export function aiAddonBudgetForRemainingPeriodMicroUsd(
+  periodStartIso: string | null,
+  periodEndIso: string | null,
+  nowMs: number,
+): number | null {
+  if (periodStartIso === null || periodEndIso === null || !Number.isFinite(nowMs)) return null;
+  const startMs = Date.parse(periodStartIso);
+  const endMs = Date.parse(periodEndIso);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
+  const remainingMs = Math.max(0, endMs - nowMs);
+  return Math.min(
+    AI_ADDON_MONTHLY_BUDGET_MICROUSD,
+    Math.floor(AI_ADDON_MONTHLY_BUDGET_MICROUSD * remainingMs / (endMs - startMs)),
+  );
+}
+
 async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promise<Response> {
   const user = await authenticatedUser(req, env, deps);
   if (user instanceof Response) return user;
@@ -651,10 +674,8 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
     if (!isSubscriptionUsable(record.status) || !isNonEmptyString(subscriptionId)) return inactiveSubscription();
     const prices = priceConfiguration(env);
     const response: AiAddonResponse = { aiAddon: enabled };
-    // An earlier webhook may have cleared the local flag while Stripe still bills an old Price.
-    if (enabled && record.aiAddon) return Response.json(response);
 
-    // Serialize with webhook reads as well, so an older snapshot cannot land after our update.
+    // Serialize even no-op requests with webhook reads and opposite-direction changes.
     if (customerId) {
       customerLocked = await acquireStripeCustomerLock(env.DB, customerId, lockId, (deps.clock ?? systemClock).now());
       if (!customerLocked) return addonConflict();
@@ -667,6 +688,15 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
       // An unidentified item could be another AI charge. Never guess which items to remove or add to.
       return apiError(409, 'invalid_request', 'Unable to identify the AI subscription item');
     }
+
+    // Enabling the add-on bills the remaining period immediately, so the
+    // usage budget is granted in proportion to the time actually billed.
+    const nowMs = (deps.clock ?? systemClock).now();
+    const budgetPeriodEnd = enabled && !record.aiAddon ? current.currentPeriodEnd : null;
+    const budgetGrant = budgetPeriodEnd !== null
+      ? aiAddonBudgetForRemainingPeriodMicroUsd(current.currentPeriodStart, current.currentPeriodEnd, nowMs)
+      : null;
+    if (enabled && !record.aiAddon && budgetGrant === null) return internalError();
 
     const guard = [userId, subscriptionId, customerId, plan, leaseId];
     if (enabled !== hasAi) {
@@ -684,7 +714,9 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
       updating = true;
       const updated = await deps.stripe.subscriptions.update(subscriptionId, {
         items,
-        proration_behavior: 'create_prorations',
+        // Enabling bills the remaining period at once. Disabling never
+        // refunds or credits the unused remainder.
+        proration_behavior: enabled ? 'always_invoice' : 'none',
         metadata: { aiPriceId: price ?? '' },
       }, {
         idempotencyKey: `r2-vault-${lockId}`,
@@ -698,8 +730,26 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
         subscriptionAiAddon(confirmed) !== enabled) return internalError();
       if (!isSubscriptionUsable(confirmed.status)) return inactiveSubscription();
     }
-    const saved = await env.DB.prepare(`UPDATE users SET ai_addon = ?7 WHERE ${ADDON_WRITE_CONDITION}`)
-      .bind(...guard, Date.now(), Number(enabled)).run();
+    // The budget key is the Stripe period end. Re-adding the add-on within
+    // the same period accumulates the prorated remainder, capped at $1.
+    const saved = await env.DB.prepare(
+      `UPDATE users SET ai_addon = ?7,
+       ai_budget_period_end = CASE WHEN ?8 IS NULL THEN ai_budget_period_end ELSE ?9 END,
+       ai_budget_granted_microusd = CASE
+         WHEN ?8 IS NULL THEN ai_budget_granted_microusd
+         WHEN ai_budget_period_end IS ?9 THEN MIN(ai_budget_granted_microusd + ?8, ?10)
+         ELSE ?8
+       END
+       WHERE ${ADDON_WRITE_CONDITION}`,
+    )
+      .bind(
+        ...guard,
+        Date.now(),
+        Number(enabled),
+        budgetGrant,
+        budgetPeriodEnd,
+        AI_ADDON_MONTHLY_BUDGET_MICROUSD,
+      ).run();
     if (saved.meta.changes !== 1) return addonConflict();
     return Response.json(response);
   } finally {
@@ -755,11 +805,14 @@ interface RetrievedSubscriptionState {
   aiPriceIds: Set<string>;
   aiItems: Record<string, unknown>[];
   unknownPrice: boolean;
+  invalidItems: boolean;
   status: SubscriptionStatus;
+  currentPeriodStart: string | null;
   currentPeriodEnd: string | null;
 }
 
-function subscriptionAiAddon({ aiItems, unknownPrice }: RetrievedSubscriptionState): boolean | undefined {
+function subscriptionAiAddon({ aiItems, unknownPrice, invalidItems }: RetrievedSubscriptionState): boolean | undefined {
+  if (invalidItems) return undefined;
   if (aiItems.length > 0) return true;
   // Only an unidentified item can make the absence of AI uncertain.
   return unknownPrice ? undefined : false;
@@ -792,28 +845,41 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
   const aiItems: Record<string, unknown>[] = [];
   let plan: PaidPlanId | undefined;
   let baseItem: Record<string, unknown> | undefined;
+  let baseItemCount = 0;
   let unknownPrice = false;
+  let invalidItems = false;
   for (const item of items.data) {
     if (!isRecord(item)) throw new Error('invalid Stripe subscription item');
+    const quantityValid = item.quantity === 1;
     const price = priceIdFromItem(item);
     if (aiPriceIds.has(price)) {
       aiItems.push(item);
+      if (!quantityValid) invalidItems = true;
       continue;
     }
     const matchedPlan = prices.plansByPrice.get(price);
     if (matchedPlan === undefined) {
       unknownPrice = true;
       baseItem ??= item;
-    } else if (plan === undefined) {
-      plan = matchedPlan;
-      baseItem = item;
+    } else {
+      baseItemCount += 1;
+      if (baseItemCount === 1) {
+        plan = matchedPlan;
+        baseItem = item;
+      }
+      if (baseItemCount !== 1 || !quantityValid) invalidItems = true;
     }
   }
+  if (baseItemCount !== 1 || aiItems.length > 1) invalidItems = true;
   if (unknownPrice || items.data.length === 0) console.warn('stripe_unknown_price');
+  if (invalidItems) console.warn('stripe_subscription_item_shape_invalid');
 
+  const rawPeriodStart = value.current_period_start ?? baseItem?.current_period_start;
   const rawPeriodEnd = value.current_period_end ?? baseItem?.current_period_end;
+  let currentPeriodStart: string | null;
   let currentPeriodEnd: string | null;
   try {
+    currentPeriodStart = periodEnd(rawPeriodStart);
     currentPeriodEnd = periodEnd(rawPeriodEnd);
   } catch {
     throw new Error('invalid Stripe subscription response');
@@ -822,11 +888,13 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
   return {
     id,
     customerId,
-    ...(plan === undefined ? {} : { plan }),
+    ...(plan === undefined || invalidItems ? {} : { plan }),
     aiPriceIds,
     aiItems,
     unknownPrice,
+    invalidItems,
     status: subscriptionStatus(status),
+    currentPeriodStart,
     currentPeriodEnd,
   };
 }

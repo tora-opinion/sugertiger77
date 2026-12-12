@@ -12,7 +12,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('routes authenticated AI requests and returns the stored state without Stripe on a retry', async () => {
+it('routes authenticated AI requests and serializes even a no-op retry against Stripe state', async () => {
   const harness = makeRouterHarness();
   const { userId, token } = await registerAndLogin(harness, 'addon-retry@e2e.invalid');
   const route = '/v1/billing/ai-addon';
@@ -25,10 +25,11 @@ it('routes authenticated AI requests and returns the stored state without Stripe
   await createSubscriptionStore(harness.env).applyStripeSubscription(userId, 'sub_paid', {
     plan: 'plus', status: 'active', stripeCustomerId: 'cus_paid', aiAddon: true, currentPeriodEnd: null,
   }, null);
+  // Even though the local flag already says enabled, the no-op path must confirm the
+  // latest Stripe subscription. Without network access to Stripe it cannot silently succeed.
   const response = await retry();
-  expect(response.status).toBe(200);
-  expect(await response.json()).toEqual({ aiAddon: true });
-  expect(outbound).not.toHaveBeenCalled();
+  expect(response.status).not.toBe(200);
+  expect(outbound).toHaveBeenCalled();
 });
 
 it('keeps profile and AI access in sync while upload access only requires a usable subscription', async () => {
@@ -72,6 +73,12 @@ it('keeps profile and AI access in sync while upload access only requires a usab
   expect(harness.db.llmUsage.size).toBe(0);
 
   await store.update(userId, { aiAddon: true });
+  // The add-on flag alone is not enough: the budget only exists inside a paid-up billing period.
+  const futurePeriodEnd = '2099-01-15T00:00:00.000Z';
+  const budgetedUser = harness.db.users.get(userId)!;
+  budgetedUser.current_period_end = futurePeriodEnd;
+  budgetedUser.ai_budget_period_end = futurePeriodEnd;
+  budgetedUser.ai_budget_granted_microusd = AI_ADDON_MONTHLY_BUDGET_MICROUSD;
   expect(await (await profile()).json()).toMatchObject({ limits: { aiAddon: true, llmEnabled: true } });
   expect((await classify()).status).toBe(200);
   expect(upstream).toHaveBeenCalledTimes(1);
@@ -109,12 +116,17 @@ it('disables classification without an OpenAI key even for active Ultra accounts
 
 it.each(['plus', 'pro', 'ultra'] as const)('admits one of two concurrent %s requests when only one estimate fits the AI add-on budget', async (plan) => {
   const budget = AI_ADDON_MONTHLY_BUDGET_MICROUSD;
-  const month = '2026-12';
   vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(new Date(`${month}-15T01:02:03Z`));
+  vi.setSystemTime(new Date('2026-12-15T01:02:03Z'));
   const harness = makeRouterHarness();
   const { userId, token } = await registerAndLogin(harness, 'llm-budget@e2e.invalid');
   await createSubscriptionStore(harness.env).update(userId, { plan, status: 'active', aiAddon: true });
+  // Usage is keyed by the Stripe billing period end, and the granted budget caps it.
+  const month = '2027-01-15T00:00:00.000Z';
+  const budgetedUser = harness.db.users.get(userId)!;
+  budgetedUser.current_period_end = month;
+  budgetedUser.ai_budget_period_end = month;
+  budgetedUser.ai_budget_granted_microusd = budget;
   const classify = () => apiJson(harness, token, '/v1/llm/classify', llmRequest);
   let upstreamBody = '';
   const upstream = vi.fn<typeof fetch>(async (input, init) => {

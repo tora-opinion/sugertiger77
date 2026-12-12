@@ -25,7 +25,9 @@ import {
 } from '../../src/llm/index.js';
 
 const NOW = Date.UTC(2026, 11, 10, 12, 34, 56);
-const MONTH_KEY = '2026-12';
+// The usage bucket key is the Stripe billing period end (ISO), not a calendar month.
+// It must sit after every clock time used in these tests.
+const MONTH_KEY = '2027-03-01T00:00:00.000Z';
 const MINUTE_KEY = '2026-12-10T12:34Z';
 const CONTEXT = {} as ExecutionContext;
 const VALID_ITEM = { ext: '.txt', size: 1, parentDir: 'safe/folder' };
@@ -134,6 +136,7 @@ function makeSubscriptionStore(
   plan: SubscriptionRecord['plan'] = 'pro',
   userId = 'user-1',
   aiAddon = true,
+  periodEnd: string | null = MONTH_KEY,
 ): SubscriptionStore {
   const record: SubscriptionRecord = {
     userId,
@@ -141,7 +144,7 @@ function makeSubscriptionStore(
     aiAddon,
     status,
     stripeCustomerId: null,
-    currentPeriodEnd: null,
+    currentPeriodEnd: periodEnd,
   };
   return {
     get: async () => record,
@@ -164,7 +167,7 @@ function makeEnv(): Env {
     R2_ACCOUNT_ID: 'test-placeholder',
     R2_BUCKET_NAME: 'test-placeholder',
     APP_URL: 'https://example.invalid',
-    LLM_MODEL: 'test-model',
+    LLM_MODEL: 'gpt-6-luna',
     STRIPE_PRICE_PLUS: 'test-placeholder',
     STRIPE_PRICE_PRO: 'test-placeholder',
     STRIPE_PRICE_ULTRA: 'test-placeholder',
@@ -215,6 +218,7 @@ function makeHandler(options: {
   isAccountUnavailable?: LlmHandlerDeps['isAccountUnavailable'];
   userId?: string;
   now?: number;
+  periodEnd?: string | null;
 } = {}) {
   const usage = options.usage ?? new MemoryUsageStore();
   const cache = options.cache ?? new MemoryCacheStore();
@@ -227,6 +231,7 @@ function makeHandler(options: {
       options.plan === undefined ? 'pro' : options.plan,
       userId,
       options.aiAddon,
+      options.periodEnd === undefined ? MONTH_KEY : options.periodEnd,
     ),
     fetch,
     clock: () => options.now ?? NOW,
@@ -299,9 +304,10 @@ function sqliteLlm(options: Partial<Pick<LlmHandlerDeps, 'clock' | 'cacheStore' 
   const { sqlite, binding } = createSqliteD1();
   const env = { ...makeEnv(), DB: binding };
   sqlite.prepare(
-    `INSERT INTO users (id, email, password_hash, password_salt, created_at, plan, subscription_status, ai_addon)
-     VALUES (?, 'llm@example.test', 'hash-placeholder', 'salt-placeholder', '2026-12-01', 'pro', 'active', 1)`,
-  ).run(DB_USER);
+    `INSERT INTO users (id, email, password_hash, password_salt, created_at, plan, subscription_status, ai_addon,
+                        current_period_end, ai_budget_period_end, ai_budget_granted_microusd)
+     VALUES (?, 'llm@example.test', 'hash-placeholder', 'salt-placeholder', '2026-12-01', 'pro', 'active', 1, ?, ?, ?)`,
+  ).run(DB_USER, MONTH_KEY, MONTH_KEY, AI_ADDON_MONTHLY_BUDGET_MICROUSD);
   const usageStore = new D1LlmUsageStore(binding);
   const seed = (cost: number) => sqlite.prepare(
     `INSERT INTO llm_usage (user_id, month_key, monthly_cost_microusd, minute_key, minute_count, updated_at)
@@ -701,16 +707,68 @@ describe('LLM usage budgets', () => {
     expect(usage.settlementCalls).toBe(0);
   });
 
-  it('resets the dollar budget at the UTC calendar month boundary', async () => {
+  it('does not reset the dollar budget at the UTC calendar month boundary inside one billing period', async () => {
     const upstream = makeFetch(() => openaiResponse([]));
     const usage = new MemoryUsageStore();
     const december = makeHandler({ fetch: upstream.fetch, usage, now: Date.UTC(2026, 11, 31, 23, 59) });
     const january = makeHandler({ fetch: upstream.fetch, usage, now: Date.UTC(2027, 0, 1, 0, 0) });
     expect((await invoke(december.handler, { items: [item('december')] })).status).toBe(200);
-    const decemberCost = usage.monthUsage('user-1', '2026-12').costMicroUsd;
+    const decemberCost = usage.monthUsage('user-1', MONTH_KEY).costMicroUsd;
+    expect(decemberCost).toBeGreaterThan(0);
     expect((await invoke(january.handler, { items: [item('january')] })).status).toBe(200);
-    expect(usage.monthUsage('user-1', '2027-01').costMicroUsd).toBeGreaterThan(0);
-    expect(usage.monthUsage('user-1', '2026-12').costMicroUsd).toBe(decemberCost);
+    // The calendar month turned over, but the billing period key did not: one shared budget bucket.
+    expect(usage.monthUsage('user-1', MONTH_KEY).costMicroUsd).toBeGreaterThan(decemberCost);
+    expect(upstream.calls).toHaveLength(2);
+  });
+
+  it('uses a fresh budget bucket when the billing period end advances', async () => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const usage = new MemoryUsageStore();
+    const firstPeriod = makeHandler({ fetch: upstream.fetch, usage });
+    const renewed = makeHandler({ fetch: upstream.fetch, usage, periodEnd: '2027-04-01T00:00:00.000Z' });
+    expect((await invoke(firstPeriod.handler, { items: [item('first')] })).status).toBe(200);
+    const firstCost = usage.monthUsage('user-1', MONTH_KEY).costMicroUsd;
+    expect(firstCost).toBeGreaterThan(0);
+    expect((await invoke(renewed.handler, { items: [item('renewed')] })).status).toBe(200);
+    expect(usage.monthUsage('user-1', '2027-04-01T00:00:00.000Z').costMicroUsd).toBeGreaterThan(0);
+    expect(usage.monthUsage('user-1', MONTH_KEY).costMicroUsd).toBe(firstCost);
+  });
+
+  it.each([
+    ['a null billing period end', null],
+    ['a billing period end in the past', '2026-12-01T00:00:00.000Z'],
+  ])('fails closed with 429 for %s even with budget left', async (_label, periodEnd) => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const usage = new MemoryUsageStore();
+    const { handler } = makeHandler({ fetch: upstream.fetch, usage, periodEnd });
+    const response = await invoke(handler, { items: [VALID_ITEM] });
+    expect(response.status).toBe(429);
+    expect(await responseJson(response)).toEqual({
+      error: { code: 'llm_budget_exceeded', message: 'LLM budget exceeded' },
+    });
+    expect(usage.reserveCalls).toBe(0);
+    expect(upstream.calls).toHaveLength(0);
+  });
+
+  it('refuses classification with 503 when the configured model has no price table entry', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const upstream = makeFetch(() => openaiResponse([]));
+      const usage = new MemoryUsageStore();
+      const { handler } = makeHandler({ fetch: upstream.fetch, usage });
+      const response = await invoke(handler, { items: [VALID_ITEM] }, undefined, undefined, {
+        ...makeEnv(), LLM_MODEL: 'unpriced-model-x',
+      });
+      expect(response.status).toBe(503);
+      expect(await responseJson(response)).toEqual({
+        error: { code: 'internal', message: 'Classification unavailable' },
+      });
+      expect(usage.reserveCalls).toBe(0);
+      expect(upstream.calls).toHaveLength(0);
+      expect(warning.mock.calls).toEqual([['llm_model_unpriced']]);
+    } finally {
+      warning.mockRestore();
+    }
   });
 });
 
@@ -875,7 +933,7 @@ describe('D1 LLM reservation and settlement', () => {
     }
   });
 
-  it('uses the UTC month at reservation and settles that month even after another rollover', async () => {
+  it('uses the billing period key at reservation and settles that key even after calendar rollovers', async () => {
     let now = Date.UTC(2026, 11, 31, 23, 59, 59);
     const cache = new MemoryCacheStore();
     vi.spyOn(cache, 'get').mockImplementation(async () => {
@@ -893,8 +951,46 @@ describe('D1 LLM reservation and settlement', () => {
     try {
       expect((await classify()).status).toBe(200);
       expect(readUsage()).toEqual([{
-        month_key: '2027-01', monthly_cost_microusd: 35, minute_key: '2027-01-01T00:00Z', minute_count: 1,
+        month_key: MONTH_KEY, monthly_cost_microusd: 35, minute_key: '2027-01-01T00:00Z', minute_count: 1,
       }]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it.each([
+    ['the granted budget is exhausted below the plan cap', `ai_budget_granted_microusd = 100`],
+    ['the budget key does not match the current period', `ai_budget_period_end = '2027-04-01T00:00:00.000Z'`],
+    ['the budget period has expired without a renewal webhook', `ai_budget_period_end = '2026-12-01T00:00:00.000Z'`],
+  ])('fails closed when %s', async (_label, change) => {
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { sqlite, classify, readUsage } = sqliteLlm({ fetch: upstream.fetch });
+    try {
+      sqlite.exec(`UPDATE users SET ${change}`);
+      const response = await classify();
+      expect(response.status).toBe(429);
+      expect(await responseJson(response)).toMatchObject({ error: { code: 'llm_budget_exceeded' } });
+      expect(readUsage()).toEqual([]);
+      expect(upstream.calls).toHaveLength(0);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('caps usage at the granted budget when it is lower than the plan budget', async () => {
+    // No usage in the upstream response, so the full reservation is held.
+    const upstream = makeFetch(() => openaiResponse([]));
+    const { sqlite, readUsage, classify } = sqliteLlm({ fetch: upstream.fetch });
+    try {
+      const reserved = await estimateCostForRequest();
+      // The user paid for only part of the period, so the granted budget is small.
+      sqlite.prepare('UPDATE users SET ai_budget_granted_microusd = ?').run(reserved);
+      expect((await classify()).status).toBe(200);
+      expect((await classify()).status).toBe(429);
+      expect(readUsage()).toEqual([{
+        month_key: MONTH_KEY, monthly_cost_microusd: reserved, minute_key: MINUTE_KEY, minute_count: 1,
+      }]);
+      expect(upstream.calls).toHaveLength(1);
     } finally {
       sqlite.close();
     }
@@ -1003,14 +1099,14 @@ describe('LLM caching', () => {
       ext: '.txt',
       parentDir: 'path/safe/folder',
       sizeBand: '0-1k',
-      model: 'test-model',
+      model: 'gpt-6-luna',
       promptVersion: LLM_PROMPT_VERSION,
     });
     expect(materialText).not.toContain('basename');
     expect(materialText).not.toContain('"path"');
   });
 
-  it('includes model id and prompt version in cache material and separates model variants', async () => {
+  it('includes the trimmed model id and prompt version in cache material', async () => {
     const hashInputs: string[] = [];
     const hash: NonNullable<LlmHandlerDeps['hash']> = async (value) => {
       hashInputs.push(value);
@@ -1021,17 +1117,17 @@ describe('LLM caching', () => {
     const cache = new MemoryCacheStore();
     const { handler } = makeHandler({ fetch: upstream.fetch, cache, hash });
     const body = { items: [VALID_ITEM] };
-    await invoke(handler, body, undefined, undefined, { ...makeEnv(), LLM_MODEL: 'model-one' });
-    await invoke(handler, body, undefined, undefined, { ...makeEnv(), LLM_MODEL: '  model-two  ' });
-    await invoke(handler, body, undefined, undefined, { ...makeEnv(), LLM_MODEL: 'model-one' });
+    await invoke(handler, body, undefined, undefined, { ...makeEnv(), LLM_MODEL: 'gpt-6-luna' });
+    // Whitespace-only variants of the same configured model share one cache entry.
+    await invoke(handler, body, undefined, undefined, { ...makeEnv(), LLM_MODEL: '  gpt-6-luna  ' });
 
     const materials = hashInputs
       .filter((value) => value.includes('promptVersion'))
       .map((value) => JSON.parse(value) as Record<string, unknown>);
-    expect(materials.some((value) => value.model === 'model-one')).toBe(true);
-    expect(materials.some((value) => value.model === 'model-two')).toBe(true);
+    expect(materials.length).toBeGreaterThan(0);
+    expect(materials.every((value) => value.model === 'gpt-6-luna')).toBe(true);
     expect(materials.every((value) => value.promptVersion === LLM_PROMPT_VERSION)).toBe(true);
-    expect(upstream.calls).toHaveLength(2);
+    expect(upstream.calls).toHaveLength(1);
   });
 
   it('normalizes redacted Windows and macOS home directories to the same cache entry', async () => {
@@ -1102,7 +1198,7 @@ describe('OpenAI Responses API projection and parsing', () => {
     const env = {
       ...makeEnv(),
       OPENAI_API_KEY: 'test-openai-key',
-      LLM_MODEL: '  configured-model  ',
+      LLM_MODEL: '  gpt-6-luna  ',
     };
     const response = await invoke(handler, { items: [VALID_ITEM] }, undefined, undefined, env);
     expect(response.status).toBe(200);
@@ -1136,7 +1232,7 @@ describe('OpenAI Responses API projection and parsing', () => {
       } };
       max_output_tokens: number;
     };
-    expect(body.model).toBe('configured-model');
+    expect(body.model).toBe('gpt-6-luna');
     expect(body.store).toBe(false);
     expect(body.reasoning).toEqual({ effort: 'low' });
     expect(body.max_output_tokens).toBe(8_000);

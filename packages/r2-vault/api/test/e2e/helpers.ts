@@ -121,26 +121,31 @@ export function makeRouterHarness(): RouterHarness {
         subscription_status: user.subscription_status,
         deletion_started_at: user.deletion_started_at,
         ai_addon: user.ai_addon,
+        ai_budget_period_end: user.ai_budget_period_end,
+        ai_budget_granted_microusd: user.ai_budget_granted_microusd,
         monthly_cost_microusd: row?.monthly_cost_microusd ?? 0,
       }]);
     }
     if (normalized.startsWith('insert into llm_usage')) {
-      const [userId, monthKey, minuteKeyValue, now, cost, budget, minuteLimit, plan, aiAddon] = values;
+      const [userId, monthKey, minuteKeyValue, now, cost, budget, minuteLimit, plan, aiAddon, nowIso] = values;
       const key = `${String(userId)}\0${String(monthKey)}`;
-      // 予約時点のプラン・AI オプション・購読・削除状態と、翌月以降の予約の有無を照合する。
+      // 予約時点のプラン・AI オプション・購読・削除状態と、翌期間以降の予約の有無を照合する。
       const user = setup.db.users.get(String(userId));
       if (!user || user.plan !== plan || user.ai_addon !== aiAddon
         || !['active', 'trialing'].includes(user.subscription_status) || user.deletion_started_at !== null
+        || user.ai_budget_period_end !== String(monthKey)
+        || user.ai_budget_period_end === null || user.ai_budget_period_end <= String(nowIso)
         || [...llmUsage.keys()].some((id) => id.startsWith(`${String(userId)}\0`) && id > key)) {
         return result();
       }
+      // 本物の SQL と同じく: 付与額とプラン予算の小さい方が上限。期間キー不一致・期限切れは上で弾く
+      const cap = Math.min(user.ai_budget_granted_microusd, Number(budget));
       const prior = llmUsage.get(key);
       const minuteKey = String(minuteKeyValue);
       const monthlyCost = (prior?.monthly_cost_microusd ?? 0) + Number(cost);
       const sameMinute = prior?.minute_key === minuteKey;
-      // 本物の SQL と同じく: 予算0は不可、予算超過・同一分の上限・古い分への巻き戻りは予約しない
-      if (Number(budget) <= 0 || Number(cost) > Number(budget)) return result();
-      if (prior && (monthlyCost > Number(budget)
+      if (cap <= 0 || Number(cost) > cap) return result();
+      if (prior && (monthlyCost > cap
         || (sameMinute && prior.minute_count >= Number(minuteLimit))
         || prior.minute_key > minuteKey)) {
         return result();

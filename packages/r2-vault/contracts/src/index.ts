@@ -230,8 +230,22 @@ export const PLAN_LLM_MONTHLY_BUDGET_MICROUSD: Record<PlanId, number> = {
  * 月間予算は gpt-6-luna の最悪コスト上限（約1,300回の分類呼び出し分）。
  */
 export const AI_ADDON_PRICE_JPY = 300; // 税込・月額
-export const AI_ADDON_MONTHLY_BUDGET_MICROUSD = 1_000_000; // $1
+export const AI_ADDON_MONTHLY_BUDGET_MICROUSD = 1_000_000; // $1（課金期間の満額。期間途中の追加は残り期間分）
 export const AI_ADDON_ELIGIBLE_PLANS: readonly PlanId[] = ['plus', 'pro', 'ultra'];
+
+/** サーバーがコスト計算できる LLM モデルの単価表（USD / 1M tokens）。表にないモデルでは AI 分類を動かさない */
+export const DEFAULT_LLM_MODEL = 'gpt-6-luna';
+export const LLM_MODEL_PRICE_USD_PER_MILLION_TOKENS: Readonly<Record<string, { input: number; output: number }>> = {
+  [DEFAULT_LLM_MODEL]: { input: 0.1, output: 0.5 },
+};
+
+export function effectiveLlmModel(value: unknown): string {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : DEFAULT_LLM_MODEL;
+}
+
+export function llmModelPriceUsdPerMillionTokens(model: string): { input: number; output: number } | null {
+  return LLM_MODEL_PRICE_USD_PER_MILLION_TOKENS[model] ?? null;
+}
 
 /** そのプラン・オプション状態での LLM 月間予算（microUSD）。0 なら AI 分類は使えない */
 export function llmMonthlyBudgetMicroUsd(plan: PlanId | null, aiAddon: boolean): number {

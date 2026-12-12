@@ -1,3 +1,4 @@
+import { AI_ADDON_MONTHLY_BUDGET_MICROUSD } from 'r2-vault-contracts';
 import type { Env } from '../../src/env.js';
 
 export interface FakeUser {
@@ -12,6 +13,8 @@ export interface FakeUser {
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
   current_period_end: string | null;
+  ai_budget_period_end: string | null;
+  ai_budget_granted_microusd: number;
   bytes_used: number;
   deletion_started_at: string | null;
   storage_commit_id?: string;
@@ -170,6 +173,8 @@ export class FakeD1 {
       stripe_customer_id: null,
       stripe_subscription_id: null,
       current_period_end: null,
+      ai_budget_period_end: null,
+      ai_budget_granted_microusd: 0,
       bytes_used: 0,
       deletion_started_at: null,
       tokens_valid_after: null,
@@ -240,7 +245,7 @@ export class FakeD1 {
         tokens_valid_after: user.tokens_valid_after,
       }] : []);
     }
-    if (normalized.startsWith('select id, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end, stripe_subscription_id from users')) {
+    if (normalized.startsWith('select id, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end, ai_budget_period_end, ai_budget_granted_microusd, stripe_subscription_id from users')) {
       const user = normalized.includes('where stripe_customer_id')
         ? [...this.users.values()].find((item) => item.stripe_customer_id === values[0])
         : this.users.get(String(values[0]));
@@ -251,10 +256,12 @@ export class FakeD1 {
         subscription_status: user.subscription_status,
         stripe_customer_id: user.stripe_customer_id,
         current_period_end: user.current_period_end,
+        ai_budget_period_end: user.ai_budget_period_end,
+        ai_budget_granted_microusd: user.ai_budget_granted_microusd,
         stripe_subscription_id: user.stripe_subscription_id,
       }] : []);
     }
-    if (normalized.startsWith('select id, email, plan, ai_addon, subscription_status, stripe_customer_id, bytes_used from users')) {
+    if (normalized.startsWith('select id, email, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end, ai_budget_period_end, ai_budget_granted_microusd, bytes_used from users')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{
         id: user.id,
@@ -263,6 +270,9 @@ export class FakeD1 {
         ai_addon: user.ai_addon,
         subscription_status: user.subscription_status,
         stripe_customer_id: user.stripe_customer_id,
+        current_period_end: user.current_period_end,
+        ai_budget_period_end: user.ai_budget_period_end,
+        ai_budget_granted_microusd: user.ai_budget_granted_microusd,
         bytes_used: user.bytes_used,
       }] : []);
     }
@@ -365,8 +375,8 @@ export class FakeD1 {
       return result([], changes);
     }
     if (normalized.startsWith('select 1 as ready from users where') ||
-        normalized.startsWith('update users set ai_addon = ?7 where')) {
-      const [userId, subscriptionId, customerId, plan, leaseId, now, enabled] = values;
+        normalized.startsWith('update users set ai_addon = ?7,')) {
+      const [userId, subscriptionId, customerId, plan, leaseId, now, enabled, grant, periodEnd, cap] = values;
       const user = this.users.get(String(userId));
       const lease = this.checkoutLeases.get(String(leaseId));
       if (!user || user.stripe_subscription_id !== subscriptionId || user.stripe_customer_id !== customerId ||
@@ -374,6 +384,13 @@ export class FakeD1 {
           !lease || lease.user_id !== userId || lease.expires_at <= Number(now)) return result();
       if (normalized.startsWith('select')) return result([{ ready: 1 }]);
       user.ai_addon = Number(enabled);
+      if (grant !== null && grant !== undefined) {
+        const key = periodEnd as string | null;
+        user.ai_budget_granted_microusd = user.ai_budget_period_end === key
+          ? Math.min(user.ai_budget_granted_microusd + Number(grant), Number(cap))
+          : Number(grant);
+        user.ai_budget_period_end = key;
+      }
       return result([], 1);
     }
     if (normalized.startsWith('select stripe_customer_id, stripe_subscription_id from users where id')) {
@@ -539,6 +556,8 @@ export class FakeD1 {
         stripe_customer_id: null,
         stripe_subscription_id: null,
         current_period_end: null,
+        ai_budget_period_end: null,
+        ai_budget_granted_microusd: 0,
         bytes_used: 0,
         deletion_started_at: null,
         tokens_valid_after: null,
@@ -706,6 +725,9 @@ export class FakeD1 {
       const [plan, status, subscriptionId, customerId, periodEnd, aiAddon, userId, expectedId] = values;
       const user = this.users.get(String(userId));
       if (!user || user.deletion_started_at !== null || user.stripe_subscription_id !== expectedId) return result();
+      // The production SQL compares the old current_period_end in the same statement.
+      const renewsBudget = subscriptionId !== null && Number(aiAddon) === 1 &&
+        periodEnd !== null && user.current_period_end !== (periodEnd as string | null);
       if (plan !== null) user.plan = plan as FakeUser['plan'];
       user.subscription_status = status as FakeUser['subscription_status'];
       user.stripe_subscription_id = subscriptionId as string | null;
@@ -714,6 +736,10 @@ export class FakeD1 {
       }
       user.current_period_end = periodEnd as string | null;
       if (aiAddon !== null) user.ai_addon = Number(aiAddon);
+      if (renewsBudget) {
+        user.ai_budget_period_end = periodEnd as string;
+        user.ai_budget_granted_microusd = AI_ADDON_MONTHLY_BUDGET_MICROUSD;
+      }
       return result([], 1);
     }
     if (normalized.startsWith('update users set ')) {
