@@ -2,7 +2,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { FakeD1 } from '../auth/helpers.js';
 import { createSqliteD1 } from '../auth/sqlite.js';
 import type Stripe from 'stripe';
-import type { SubscriptionRecord } from 'r2-vault-contracts';
+import { DEFAULT_LLM_MODEL, type SubscriptionRecord } from 'r2-vault-contracts';
 import {
   createSubscriptionStore,
   handleAuth,
@@ -46,7 +46,7 @@ function makeEnv(overrides: Partial<BillingEnv> = {}): BillingEnv {
     R2_ACCOUNT_ID: 'account-test-only',
     R2_BUCKET_NAME: 'bucket-test-only',
     APP_URL: 'https://app.example.test/',
-    LLM_MODEL: 'model-test-only',
+    LLM_MODEL: DEFAULT_LLM_MODEL,
     STRIPE_PRICE_PLUS: 'price_plus',
     STRIPE_PRICE_PRO: 'price_pro',
     STRIPE_PRICE_ULTRA: 'price_ultra',
@@ -402,6 +402,37 @@ function subscriptionObject(
         current_period_end: currentPeriodEnd,
       }],
     },
+  };
+}
+
+function invoiceLine(
+  id: string,
+  price: string,
+  amount: number,
+  periodEnd: number,
+): Record<string, unknown> {
+  return {
+    id,
+    amount,
+    price: { id: price },
+    period: { start: periodEnd - 2_592_000, end: periodEnd },
+  };
+}
+
+function invoiceObject(
+  customer: string,
+  subscriptionId: string,
+  lines: Record<string, unknown>[],
+  overrides: object = {},
+): Record<string, unknown> {
+  return {
+    id: 'in_test',
+    customer,
+    subscription: subscriptionId,
+    status: 'paid',
+    amount_remaining: 0,
+    lines: { data: lines, has_more: false },
+    ...overrides,
   };
 }
 
@@ -912,38 +943,27 @@ describe('billing AI add-on', () => {
     expect(fixture.calls.retrievedSubscriptionIds).toEqual([]);
   });
 
-  it.each(['plus', 'pro', 'ultra'])('adds and removes AI on an existing %s trial without touching its base item', async (plan) => {
+  it.each(['plus', 'pro', 'ultra'])('rejects enabling AI on a %s trial because no paid invoice exists yet', async (plan) => {
     const { sqlite, fixture, toggle, update, stored } = setup();
     sqlite.prepare("UPDATE users SET plan = ?, subscription_status = 'trialing'").run(plan);
     fixture.setSubscription('sub_123', subscriptionObject(TEST_CUSTOMER_ID, 'trialing', `price_${plan}`));
     for (const enabled of [true, true, false, false, true]) {
       const response = await toggle(enabled);
-      expect(response.status).toBe(200);
-      expect(await json(response)).toEqual({ aiAddon: enabled });
+      expect(response.status).toBe(enabled ? 402 : 200);
+      expect(await json(response)).toEqual(enabled
+        ? expect.objectContaining({ error: expect.objectContaining({ code: 'subscription_inactive' }) })
+        : { aiAddon: false });
       expect(stored()).toEqual({
-        plan, ai_addon: Number(enabled), subscription_status: 'trialing', stripe_subscription_id: 'sub_123',
+        plan, ai_addon: 0, subscription_status: 'trialing', stripe_subscription_id: 'sub_123',
       });
     }
-    // Every request — including no-ops — confirms the latest Stripe subscription state.
     expect(fixture.calls.retrievedSubscriptionIds).toEqual(['sub_123', 'sub_123', 'sub_123', 'sub_123', 'sub_123']);
-    expect(update.mock.calls.map(([, params]) => params.items)).toEqual([
-      [{ price: 'price_ai', quantity: 1 }],
-      [{ id: 'si_price_ai', deleted: true }],
-      [{ price: 'price_ai', quantity: 1 }],
-    ]);
-    const keys = update.mock.calls.map(([id, params, options], index) => {
-      expect(id).toBe('sub_123');
-      // Enabling bills the remainder of the period at once; disabling never refunds.
-      expect(params.proration_behavior).toBe(index === 1 ? 'none' : 'always_invoice');
-      expect(options?.idempotencyKey).toMatch(/^r2-vault-ai-addon-/);
-      return options?.idempotencyKey;
-    });
-    expect(new Set(keys).size).toBe(3);
+    expect(update).not.toHaveBeenCalled();
     expect(fixture.calls.checkoutParams).toBeNull();
   });
 
-  it('grants a prorated AI budget on enable, keeps it on disable, caps re-enable, and resets it on renewal', async () => {
-    const { sqlite, fixture, toggle, sync } = setup();
+  it('does not grant budget from subscription state, then records paid invoice lines only once', async () => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
     // The fixed clock is 1_700_000_000_000 ms; this period ends exactly halfway through.
     const end = 1_700_000_000 + 1_296_000;
     const start = end - 2_592_000;
@@ -960,29 +980,36 @@ describe('billing AI add-on', () => {
     const budgetRow = () => sqlite.prepare(
       'SELECT ai_addon, ai_budget_period_end, ai_budget_granted_microusd FROM users',
     ).get() as { ai_addon: number; ai_budget_period_end: string | null; ai_budget_granted_microusd: number };
+    const zeroBudget = { ai_addon: 0, ai_budget_period_end: null, ai_budget_granted_microusd: 0 };
 
-    // Enabling mid-period bills half the period, so only half the dollar budget is granted.
     expect((await toggle(true)).status).toBe(200);
+    expect(budgetRow()).toEqual({ ...zeroBudget, ai_addon: 1 });
+    expect((await toggle(false)).status).toBe(200);
+    expect(budgetRow()).toEqual(zeroBudget);
+    expect((await toggle(true)).status).toBe(200);
+    expect(budgetRow()).toEqual({ ...zeroBudget, ai_addon: 1 });
+
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_ai_prorated', 'price_ai', 150, end),
+      invoiceLine('li_ai_zero', 'price_ai', 0, end),
+    ]);
+    for (const eventNumber of [1, 2]) {
+      fixture.setEvent(webhookEvent('invoice.paid', invoice, `evt_invoice_paid_${eventNumber}`, eventNumber));
+      const response = await billingResponse(
+        handler,
+        request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+        env,
+      );
+      expect(response.status).toBe(200);
+    }
     expect(budgetRow()).toEqual({
       ai_addon: 1, ai_budget_period_end: endIso, ai_budget_granted_microusd: 500_000,
     });
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 2 });
 
-    // Disabling never refunds, and the grant record is kept for a same-period re-enable.
-    expect((await toggle(false)).status).toBe(200);
-    expect(budgetRow()).toEqual({
-      ai_addon: 0, ai_budget_period_end: endIso, ai_budget_granted_microusd: 500_000,
-    });
-
-    // Re-enabling accumulates the prorated remainder but never exceeds the full dollar.
-    expect((await toggle(true)).status).toBe(200);
-    expect(budgetRow()).toEqual({
-      ai_addon: 1, ai_budget_period_end: endIso, ai_budget_granted_microusd: 1_000_000,
-    });
-
-    // Renewal (the period end advanced with the AI item present) resets the grant to the full dollar.
+    // Renewal grants the newly paid line under the advanced period key; subscription sync alone does not reset it.
     const nextEnd = end + 2_592_000;
     const nextEndIso = new Date(nextEnd * 1000).toISOString();
-    sqlite.prepare('UPDATE users SET ai_budget_granted_microusd = 123').run();
     fixture.setSubscription('sub_123', {
       ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
       current_period_start: end,
@@ -996,9 +1023,123 @@ describe('billing AI add-on', () => {
       ], },
       metadata: { aiPriceId: 'price_ai' },
     });
-    await sync(100);
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_ai_renewal', 'price_ai', 300, nextEnd),
+    ], { id: 'in_renewal' }), 'evt_invoice_renewal', 3));
+    const renewalResponse = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(renewalResponse.status).toBe(200);
     expect(budgetRow()).toEqual({
       ai_addon: 1, ai_budget_period_end: nextEndIso, ai_budget_granted_microusd: 1_000_000,
+    });
+  });
+
+  it('caps paid grants for one billing period at one dollar across multiple invoices', async () => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    for (const [eventId, lineId, created] of [
+      ['evt_cap_first', 'li_cap_first', 10],
+      ['evt_cap_second', 'li_cap_second', 11],
+    ] as const) {
+      fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+        invoiceLine(lineId, 'price_ai', 300, 1_800_000_000),
+      ], { id: `in_${lineId}` }), eventId, created));
+      expect((await billingResponse(
+        handler,
+        request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+        env,
+      )).status).toBe(200);
+    }
+    expect(sqlite.prepare('SELECT ai_budget_period_end, ai_budget_granted_microusd FROM users').get()).toEqual({
+      ai_budget_period_end: new Date(1_800_000_000 * 1000).toISOString(),
+      ai_budget_granted_microusd: 1_000_000,
+    });
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 2 });
+  });
+
+  it.each([
+    ['an unpaid invoice', { status: 'open', amount_remaining: 300 }],
+    ['a partially paid invoice', { status: 'paid', amount_remaining: 1 }],
+  ] as const)('does not grant AI budget from %s', async (_label, overrides) => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_unpaid_ai', 'price_ai', 300, 1_800_000_000),
+    ], overrides), `evt_unpaid_${String(overrides.amount_remaining)}`, 20));
+    const response = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(sqlite.prepare('SELECT ai_budget_period_end, ai_budget_granted_microusd FROM users').get())
+      .toEqual({ ai_budget_period_end: null, ai_budget_granted_microusd: 0 });
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
+  });
+
+  it('records a zero-yen paid AI line once without granting budget', async () => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_zero_only', 'price_ai', 0, 1_800_000_000),
+    ], { id: 'in_zero_only' }), 'evt_zero_only', 21));
+    const response = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(sqlite.prepare('SELECT ai_budget_period_end, ai_budget_granted_microusd FROM users').get()).toEqual({
+      ai_budget_period_end: new Date(1_800_000_000 * 1000).toISOString(),
+      ai_budget_granted_microusd: 0,
+    });
+    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').get()).toEqual({
+      paid_jpy: 0, granted_microusd: 0,
+    });
+  });
+
+  it('ignores a credit AI line without granting budget', async () => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_credit_ai', 'price_ai', -100, 1_800_000_000),
+    ], { id: 'in_credit' }), 'evt_credit', 22));
+    const response = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
+    expect(sqlite.prepare('SELECT ai_budget_period_end, ai_budget_granted_microusd FROM users').get())
+      .toEqual({ ai_budget_period_end: null, ai_budget_granted_microusd: 0 });
+  });
+
+  it('grants only the discounted amount from a modern invoice line', async () => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const line = invoiceLine('li_discounted_ai', 'price_ai', 300, 1_800_000_000);
+    line.price = null;
+    line.pricing = { price_details: { price: 'price_ai' }, type: 'price_details' };
+    line.parent = { type: 'subscription_item_details', subscription_item_details: { proration: true } };
+    line.discount_amounts = [{ amount: 60, discount: 'di_test' }];
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      line,
+    ], { id: 'in_discounted' }), 'evt_discounted', 22));
+    const response = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').get()).toEqual({
+      paid_jpy: 240, granted_microusd: 800_000,
+    });
+    expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get()).toEqual({
+      ai_budget_granted_microusd: 800_000,
     });
   });
 
@@ -1145,6 +1286,25 @@ describe('billing AI add-on', () => {
     void sqlite;
   });
 
+  it.each([
+    ['an AI-only subscription', [
+      { id: 'si_ai', price: 'price_ai', quantity: 1 },
+    ]],
+    ['an unknown base item with AI', [
+      { id: 'si_base', price: 'price_unknown_base', quantity: 1 },
+      { id: 'si_ai', price: 'price_ai', quantity: 1 },
+    ]],
+    ['a subscription without any items', []],
+  ])('does not widen AI entitlement for %s', async (_label, items) => {
+    const { fixture, stored, sync } = setup();
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      items: { data: items },
+    });
+    await sync(100);
+    expect(stored()?.ai_addon).toBe(0);
+  });
+
   it('syncs a legacy AI item without a sale Price and never treats a saved base Price as AI', async () => {
     const { env, fixture, toggle, update, stored, sync } = setup();
     delete env.STRIPE_PRICE_AI;
@@ -1247,6 +1407,53 @@ describe('billing AI add-on', () => {
     const response = await toggle(true);
     expect(response.status).toBe(expected);
     expect(await json(response)).toMatchObject({ error: { code: expected === 402 ? 'subscription_inactive' : 'internal' } });
+    expect(update).not.toHaveBeenCalled();
+    expect(stored()?.ai_addon).toBe(0);
+  });
+
+  it('uses error_if_incomplete and leaves the subscription unchanged when immediate payment fails', async () => {
+    const { fixture, toggle, update, stored } = setup();
+    update.mockRejectedValueOnce({ type: 'StripeCardError', code: 'card_declined', message: 'Your card was declined' });
+    const response = await toggle(true);
+    expect(response.status).toBe(402);
+    expect(await json(response)).toEqual({
+      error: {
+        code: 'payment_method_required',
+        message: 'The payment method could not be charged. Check it in the billing management portal.',
+      },
+    });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][1]).toMatchObject({
+      proration_behavior: 'always_invoice',
+      payment_behavior: 'error_if_incomplete',
+    });
+    expect(await fixture.stripe.subscriptions.retrieve('sub_123')).toMatchObject({
+      items: { data: [{ price: { id: 'price_plus' } }] },
+    });
+    expect(stored()?.ai_addon).toBe(0);
+  });
+
+  it('rejects an addition too near the period end before creating a charge', async () => {
+    const { fixture, toggle, update, stored } = setup();
+    const end = 1_700_000_000 + 3_600;
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      current_period_start: end - 2_592_000,
+      current_period_end: end,
+      items: { data: [{
+        id: 'si_base', price: 'price_plus', quantity: 1,
+        current_period_start: end - 2_592_000,
+        current_period_end: end,
+      }] },
+    });
+    const response = await toggle(true);
+    expect(response.status).toBe(409);
+    expect(await json(response)).toEqual({
+      error: {
+        code: 'ai_addon_period_ending',
+        message: 'The billing period ends soon. Add the AI option after the next period starts.',
+      },
+    });
     expect(update).not.toHaveBeenCalled();
     expect(stored()?.ai_addon).toBe(0);
   });
@@ -1630,6 +1837,27 @@ describe('billing webhook', () => {
     expect(fixture.calls.checkoutParams).toBeNull();
     expect(fixture.calls.retrievedSubscriptionIds).toEqual([]);
     expect(store.updates).toEqual([]);
+  });
+
+  it('returns billing_unavailable for customer-facing billing paths when the Stripe secret key is empty', async () => {
+    const fixture = makeStripeFixture();
+    const store = new MemorySubscriptionStore([makeRecord({ stripeCustomerId: TEST_CUSTOMER_ID })]);
+    const handler = createBillingHandler(makeDependencies(store, fixture));
+    const env = makeEnv({ STRIPE_SECRET_KEY: '' });
+    for (const [path, body] of [
+      ['/v1/billing/checkout', { plan: 'plus' }],
+      ['/v1/billing/ai-addon', { enabled: true }],
+      ['/v1/billing/portal', null],
+    ] as const) {
+      const response = await billingResponse(handler, body === null
+        ? request(path)
+        : request(path, body), env);
+      expect(response.status).toBe(503);
+      expect(await json(response)).toMatchObject({ error: { code: 'billing_unavailable' } });
+    }
+    expect(fixture.calls.checkoutParams).toBeNull();
+    expect(fixture.calls.portalParams).toBeNull();
+    expect(fixture.calls.retrievedSubscriptionIds).toEqual([]);
   });
 
   it('preserves the current subscription across a different ending event and returns it to Free when it ends', async () => {

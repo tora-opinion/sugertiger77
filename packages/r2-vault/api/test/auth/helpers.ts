@@ -1,4 +1,4 @@
-import { AI_ADDON_MONTHLY_BUDGET_MICROUSD, DEFAULT_LLM_MODEL } from 'r2-vault-contracts';
+import { DEFAULT_LLM_MODEL } from 'r2-vault-contracts';
 import type { Env } from '../../src/env.js';
 
 export interface FakeUser {
@@ -45,6 +45,15 @@ interface FakeLlmUsage {
   minute_key: string;
   minute_count: number;
   updated_at: number;
+}
+
+interface FakeAiBudgetLedgerRow {
+  user_id: string;
+  invoice_id: string;
+  period_end: string;
+  paid_jpy: number;
+  granted_microusd: number;
+  created_at: string;
 }
 
 export interface FakeMultipartUploadRow {
@@ -120,6 +129,7 @@ export class FakeD1 {
   readonly objectUsage = new Map<string, FakeObjectUsage>();
   readonly multipartUploads = new Map<string, FakeMultipartUploadRow>();
   readonly llmUsage = new Map<string, FakeLlmUsage>();
+  readonly aiBudgetLedger = new Map<string, FakeAiBudgetLedgerRow>();
   readonly syncUsage = new Map<string, number>();
   readonly llmCache = new Set<string>();
   lifecycleSweepState = {
@@ -144,6 +154,7 @@ export class FakeD1 {
     const objectUsage = copy(this.objectUsage);
     const multipartUploads = copy(this.multipartUploads);
     const llmUsage = copy(this.llmUsage);
+    const aiBudgetLedger = copy(this.aiBudgetLedger);
     const syncUsage = copy(this.syncUsage);
     try {
       return statements.map((statement) => this.execute(statement.boundSql, statement.boundValues));
@@ -155,6 +166,7 @@ export class FakeD1 {
       this.replaceMap(this.objectUsage, objectUsage);
       this.replaceMap(this.multipartUploads, multipartUploads);
       this.replaceMap(this.llmUsage, llmUsage);
+      this.replaceMap(this.aiBudgetLedger, aiBudgetLedger);
       this.replaceMap(this.syncUsage, syncUsage);
       throw error;
     }
@@ -375,8 +387,8 @@ export class FakeD1 {
       return result([], changes);
     }
     if (normalized.startsWith('select 1 as ready from users where') ||
-        normalized.startsWith('update users set ai_addon = ?7,')) {
-      const [userId, subscriptionId, customerId, plan, leaseId, now, enabled, grant, periodEnd, cap] = values;
+        normalized.startsWith('update users set ai_addon = ?7')) {
+      const [userId, subscriptionId, customerId, plan, leaseId, now, enabled] = values;
       const user = this.users.get(String(userId));
       const lease = this.checkoutLeases.get(String(leaseId));
       if (!user || user.stripe_subscription_id !== subscriptionId || user.stripe_customer_id !== customerId ||
@@ -384,13 +396,6 @@ export class FakeD1 {
           !lease || lease.user_id !== userId || lease.expires_at <= Number(now)) return result();
       if (normalized.startsWith('select')) return result([{ ready: 1 }]);
       user.ai_addon = Number(enabled);
-      if (grant !== null && grant !== undefined) {
-        const key = periodEnd as string | null;
-        user.ai_budget_granted_microusd = user.ai_budget_period_end === key
-          ? Math.min(user.ai_budget_granted_microusd + Number(grant), Number(cap))
-          : Number(grant);
-        user.ai_budget_period_end = key;
-      }
       return result([], 1);
     }
     if (normalized.startsWith('select stripe_customer_id, stripe_subscription_id from users where id')) {
@@ -403,6 +408,41 @@ export class FakeD1 {
     if (normalized.startsWith('select stripe_subscription_id from users where id')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{ stripe_subscription_id: user.stripe_subscription_id }] : []);
+    }
+    if (normalized.startsWith('insert into ai_budget_ledger')) {
+      const [lineId, userId, invoiceId, periodEnd, paidJpy, grantedMicroUsd, createdAt] = values.map(String);
+      if (!this.users.has(userId!) || this.aiBudgetLedger.has(lineId!)) return result();
+      this.aiBudgetLedger.set(lineId!, {
+        user_id: userId!,
+        invoice_id: invoiceId!,
+        period_end: periodEnd!,
+        paid_jpy: Number(paidJpy),
+        granted_microusd: Number(grantedMicroUsd),
+        created_at: createdAt!,
+      });
+      return result([], 1);
+    }
+    if (normalized.startsWith('update users set ai_budget_period_end = case')) {
+      const [userId, cap] = values;
+      const user = this.users.get(String(userId));
+      if (!user || user.deletion_started_at !== null) return result();
+      const rows = [...this.aiBudgetLedger.values()].filter((row) =>
+        row.user_id === user.id && row.period_end === user.current_period_end);
+      if (rows.length > 0 && user.current_period_end !== null) {
+        user.ai_budget_period_end = user.current_period_end;
+        user.ai_budget_granted_microusd = Math.min(
+          rows.reduce((sum, row) => sum + row.granted_microusd, 0),
+          Number(cap),
+        );
+      }
+      return result([], 1);
+    }
+    if (normalized.startsWith('delete from ai_budget_ledger where user_id =')) {
+      let changes = 0;
+      for (const [lineId, row] of this.aiBudgetLedger) {
+        if (row.user_id === values[0] && this.aiBudgetLedger.delete(lineId)) changes++;
+      }
+      return result([], changes);
     }
     if (normalized.startsWith('select id from users where id')) {
       const user = this.users.get(String(values[0]));
@@ -694,6 +734,9 @@ export class FakeD1 {
         for (const key of this.syncUsage.keys()) {
           if (key.startsWith(`${id}\0`)) this.syncUsage.delete(key);
         }
+        for (const [lineId, row] of this.aiBudgetLedger) {
+          if (row.user_id === id) this.aiBudgetLedger.delete(lineId);
+        }
       }
       return result([], Number(changed));
     }
@@ -725,9 +768,6 @@ export class FakeD1 {
       const [plan, status, subscriptionId, customerId, periodEnd, aiAddon, userId, expectedId] = values;
       const user = this.users.get(String(userId));
       if (!user || user.deletion_started_at !== null || user.stripe_subscription_id !== expectedId) return result();
-      // The production SQL compares the old current_period_end in the same statement.
-      const renewsBudget = subscriptionId !== null && Number(aiAddon) === 1 &&
-        periodEnd !== null && user.current_period_end !== (periodEnd as string | null);
       if (plan !== null) user.plan = plan as FakeUser['plan'];
       user.subscription_status = status as FakeUser['subscription_status'];
       user.stripe_subscription_id = subscriptionId as string | null;
@@ -736,10 +776,6 @@ export class FakeD1 {
       }
       user.current_period_end = periodEnd as string | null;
       if (aiAddon !== null) user.ai_addon = Number(aiAddon);
-      if (renewsBudget) {
-        user.ai_budget_period_end = periodEnd as string;
-        user.ai_budget_granted_microusd = AI_ADDON_MONTHLY_BUDGET_MICROUSD;
-      }
       return result([], 1);
     }
     if (normalized.startsWith('update users set ')) {

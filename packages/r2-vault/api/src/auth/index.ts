@@ -1,5 +1,4 @@
 import {
-  AI_ADDON_MONTHLY_BUDGET_MICROUSD,
   PLAN_MONTHLY_SYNC_LIMIT,
   PLAN_QUOTA_BYTES,
   effectiveLlmModel,
@@ -621,6 +620,7 @@ async function handleAccountDelete(
   await env.DB.prepare('DELETE FROM multipart_uploads WHERE user_id = ?').bind(userId).run();
   await env.DB.prepare('DELETE FROM llm_usage WHERE user_id = ?').bind(userId).run();
   await env.DB.prepare('DELETE FROM llm_cache WHERE cache_key LIKE ?').bind(`u:${userId}:%`).run();
+  await env.DB.prepare('DELETE FROM ai_budget_ledger WHERE user_id = ?').bind(userId).run();
 
   const attempts = await env.DB.prepare('SELECT key FROM login_attempts').all<{ key: string }>();
   const accountAttemptKeys = attempts.results.flatMap(({ key }) => {
@@ -767,17 +767,7 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
         `UPDATE users
          SET plan = COALESCE(?1, plan), subscription_status = ?2, stripe_subscription_id = ?3,
              stripe_customer_id = COALESCE(CASE WHEN ?3 IS NULL THEN stripe_customer_id END, ?4, stripe_customer_id),
-             current_period_end = ?5, ai_addon = COALESCE(?6, ai_addon),
-             ai_budget_period_end = CASE
-               WHEN ?3 IS NULL THEN ai_budget_period_end
-               WHEN ?6 = 1 AND ?5 IS NOT NULL AND current_period_end IS NOT ?5 THEN ?5
-               ELSE ai_budget_period_end
-             END,
-             ai_budget_granted_microusd = CASE
-               WHEN ?3 IS NULL THEN ai_budget_granted_microusd
-               WHEN ?6 = 1 AND ?5 IS NOT NULL AND current_period_end IS NOT ?5 THEN ${AI_ADDON_MONTHLY_BUDGET_MICROUSD}
-               ELSE ai_budget_granted_microusd
-             END
+             current_period_end = ?5, ai_addon = COALESCE(?6, ai_addon)
          WHERE id = ?7 AND deletion_started_at IS NULL AND stripe_subscription_id IS ?8`,
       ).bind(
         ended ? 'free' : state.plan ?? null,

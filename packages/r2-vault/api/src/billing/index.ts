@@ -3,7 +3,9 @@ import Stripe from 'stripe';
 import {
   AI_ADDON_ELIGIBLE_PLANS,
   AI_ADDON_MONTHLY_BUDGET_MICROUSD,
+  AI_ADDON_PRICE_JPY,
   PAID_PLAN_IDS,
+  effectiveLlmModel,
   isSubscriptionUsable,
 } from 'r2-vault-contracts';
 import type {
@@ -15,8 +17,14 @@ import type {
   SubscriptionStatus,
   SubscriptionStore,
 } from 'r2-vault-contracts';
-import { authenticate, createSubscriptionStore, type InternalSubscriptionStore } from '../auth/index.js';
+import {
+  authenticate,
+  createSubscriptionStore,
+  type InternalSubscriptionRecord,
+  type InternalSubscriptionStore,
+} from '../auth/index.js';
 import { isAccountUnavailable } from '../auth/account-state.js';
+import { minimumClassifyReservationCostMicroUsd } from '../llm/index.js';
 import type { Env } from '../env.js';
 
 export interface BillingEnv extends Env {
@@ -326,6 +334,8 @@ interface ParsedInvoiceEvent {
   kind: 'invoice';
   subscriptionId: string | null;
   customerId: string | null;
+  paid: boolean;
+  invoice: Record<string, unknown>;
 }
 
 interface ParsedUnknownEvent {
@@ -396,7 +406,13 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
     case 'invoice.payment_failed': {
       const customerId = readCustomerId(event.object.customer, false);
       const subscriptionId = invoiceSubscriptionId(event.object);
-      return { kind: 'invoice', customerId, subscriptionId };
+      return {
+        kind: 'invoice',
+        customerId,
+        subscriptionId,
+        paid: event.type === 'invoice.paid',
+        invoice: event.object,
+      };
     }
     default:
       return { kind: 'unknown', customerId: null };
@@ -413,6 +429,160 @@ function invoiceSubscriptionId(invoice: Record<string, unknown>): string | null 
   const nested = details.subscription;
   if (nested === undefined || nested === null) return null;
   return readCustomerId(nested, false);
+}
+
+interface PaidInvoiceAiLine {
+  lineId: string;
+  paidJpy: number;
+  periodEnd: string;
+}
+
+function invoiceLinePriceId(line: Record<string, unknown>): string | null {
+  if (line.price !== undefined && line.price !== null) {
+    try {
+      return priceIdFromItem(line);
+    } catch {
+      throw new BillingInputError('invalid webhook payload');
+    }
+  }
+  if (!isRecord(line.pricing)) return null;
+  const details = line.pricing.price_details;
+  if (!isRecord(details)) return null;
+  const price = details.price;
+  if (isNonEmptyString(price)) return price;
+  if (isRecord(price) && isNonEmptyString(price.id)) return price.id;
+  if (price === undefined || price === null) return null;
+  throw new BillingInputError('invalid webhook payload');
+}
+
+function invoiceLineIsProration(line: Record<string, unknown>): boolean {
+  if (line.proration === true) return true;
+  if (!isRecord(line.parent)) return false;
+  const details = line.parent.subscription_item_details;
+  return isRecord(details) && details.proration === true;
+}
+
+function invoiceLinePaidJpy(line: Record<string, unknown>, amount: number): number {
+  const discountAmounts = line.discount_amounts;
+  if (discountAmounts !== undefined && discountAmounts !== null && !Array.isArray(discountAmounts)) {
+    throw new BillingInputError('invalid webhook payload');
+  }
+  let discountJpy = 0;
+  for (const discount of discountAmounts ?? []) {
+    if (!isRecord(discount)) throw new BillingInputError('invalid webhook payload');
+    const discountAmount = discount.amount;
+    if (typeof discountAmount !== 'number' || !Number.isSafeInteger(discountAmount) || discountAmount < 0) {
+      throw new BillingInputError('invalid webhook payload');
+    }
+    discountJpy += discountAmount;
+  }
+
+  const subtotal = line.subtotal;
+  if (subtotal !== undefined && subtotal !== null) {
+    if (typeof subtotal !== 'number' || !Number.isSafeInteger(subtotal) || subtotal < 0) {
+      throw new BillingInputError('invalid webhook payload');
+    }
+    return Math.max(0, Math.min(amount, subtotal - discountJpy));
+  }
+  return invoiceLineIsProration(line) ? Math.max(0, amount - discountJpy) : amount;
+}
+
+function paidInvoiceAiLines(
+  invoice: Record<string, unknown>,
+  aiPriceIds: ReadonlySet<string>,
+): PaidInvoiceAiLine[] {
+  const status = invoice.status;
+  if (!isNonEmptyString(status)) throw new BillingInputError('invalid webhook payload');
+  if (status !== 'paid') return [];
+  const amountRemaining = invoice.amount_remaining;
+  if (amountRemaining !== undefined && amountRemaining !== null) {
+    if (typeof amountRemaining !== 'number' || !Number.isSafeInteger(amountRemaining) || amountRemaining < 0) {
+      throw new BillingInputError('invalid webhook payload');
+    }
+    if (amountRemaining !== 0) return [];
+  }
+
+  const lines = invoice.lines;
+  if (!isRecord(lines) || !Array.isArray(lines.data)) throw new BillingInputError('invalid webhook payload');
+  if (lines.has_more === true) throw new Error('Stripe invoice line list is incomplete');
+  const paidLines: PaidInvoiceAiLine[] = [];
+  for (const rawLine of lines.data) {
+    if (!isRecord(rawLine)) throw new BillingInputError('invalid webhook payload');
+    const priceId = invoiceLinePriceId(rawLine);
+    if (priceId === null || !aiPriceIds.has(priceId)) continue;
+    const lineId = rawLine.id;
+    const amount = rawLine.amount;
+    const period = rawLine.period;
+    if (typeof amount !== 'number' || !Number.isSafeInteger(amount)) {
+      throw new BillingInputError('invalid webhook payload');
+    }
+    if (amount < 0) continue;
+    if (!isNonEmptyString(lineId) || !isRecord(period)) {
+      throw new BillingInputError('invalid webhook payload');
+    }
+    const periodEndIso = periodEnd(period.end);
+    if (periodEndIso === null) throw new BillingInputError('invalid webhook payload');
+    paidLines.push({
+      lineId,
+      paidJpy: invoiceLinePaidJpy(rawLine, amount),
+      periodEnd: periodEndIso,
+    });
+  }
+  return paidLines;
+}
+
+async function recordPaidInvoiceAiBudget(
+  env: Env,
+  userId: string,
+  invoice: Record<string, unknown>,
+  aiPriceIds: ReadonlySet<string>,
+): Promise<void> {
+  const invoiceId = readOptionalString(invoice, 'id');
+  if (invoiceId === null) throw new BillingInputError('invalid webhook payload');
+  const lines = paidInvoiceAiLines(invoice, aiPriceIds);
+  if (lines.length === 0) return;
+  const createdAt = new Date().toISOString();
+  for (const line of lines) {
+    await env.DB.prepare(
+      `INSERT INTO ai_budget_ledger
+         (line_id, user_id, invoice_id, period_end, paid_jpy, granted_microusd, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+       ON CONFLICT(line_id) DO NOTHING`,
+    ).bind(
+      line.lineId,
+      userId,
+      invoiceId,
+      line.periodEnd,
+      line.paidJpy,
+      aiAddonBudgetMicroUsdForPaidJpy(line.paidJpy),
+      createdAt,
+    ).run();
+  }
+  await env.DB.prepare(
+    `UPDATE users SET
+       ai_budget_period_end = CASE
+         WHEN EXISTS (
+           SELECT 1 FROM ai_budget_ledger
+           WHERE user_id = users.id AND period_end = users.current_period_end
+         ) THEN users.current_period_end
+         ELSE ai_budget_period_end
+       END,
+       ai_budget_granted_microusd = CASE
+         WHEN EXISTS (
+           SELECT 1 FROM ai_budget_ledger
+           WHERE user_id = users.id AND period_end = users.current_period_end
+         ) THEN (
+           SELECT CASE
+             WHEN COALESCE(SUM(granted_microusd), 0) < ?2 THEN COALESCE(SUM(granted_microusd), 0)
+             ELSE ?2
+           END
+           FROM ai_budget_ledger
+           WHERE user_id = users.id AND period_end = users.current_period_end
+         )
+         ELSE ai_budget_granted_microusd
+       END
+     WHERE id = ?1 AND deletion_started_at IS NULL`,
+  ).bind(userId, AI_ADDON_MONTHLY_BUDGET_MICROUSD).run();
 }
 
 function isBillingPath(pathname: string): boolean {
@@ -632,7 +802,14 @@ const ADDON_WRITE_CONDITION = `
   AND EXISTS (SELECT 1 FROM checkout_in_progress
               WHERE user_id = ?1 AND lease_id = ?5 AND expires_at > ?6)`;
 
-export function aiAddonBudgetForRemainingPeriodMicroUsd(
+export function aiAddonBudgetMicroUsdForPaidJpy(paidJpy: number): number {
+  if (typeof paidJpy !== 'number' || !Number.isFinite(paidJpy) || paidJpy < 0) {
+    throw new RangeError('invalid AI add-on payment amount');
+  }
+  return Math.floor(paidJpy * 1_000_000 / AI_ADDON_PRICE_JPY);
+}
+
+function expectedProratedAiAddonPaymentJpy(
   periodStartIso: string | null,
   periodEndIso: string | null,
   nowMs: number,
@@ -642,10 +819,27 @@ export function aiAddonBudgetForRemainingPeriodMicroUsd(
   const endMs = Date.parse(periodEndIso);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
   const remainingMs = Math.max(0, endMs - nowMs);
-  return Math.min(
-    AI_ADDON_MONTHLY_BUDGET_MICROUSD,
-    Math.floor(AI_ADDON_MONTHLY_BUDGET_MICROUSD * remainingMs / (endMs - startMs)),
+  return Math.floor(AI_ADDON_PRICE_JPY * remainingMs / (endMs - startMs));
+}
+
+function paymentMethodRequired(): Response {
+  return apiError(
+    402,
+    'payment_method_required',
+    'The payment method could not be charged. Check it in the billing management portal.',
   );
+}
+
+function isStripePaymentMethodError(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  const raw = isRecord(error.raw) ? error.raw : {};
+  const type = error.type ?? raw.type;
+  const code = error.code ?? raw.code;
+  if (error.statusCode === 402 || error.status === 402 || raw.statusCode === 402 || raw.status === 402) return true;
+  return type === 'StripeCardError' || type === 'card_error' ||
+    code === 'card_declined' || code === 'authentication_required' || code === 'authentication_failure' ||
+    code === 'payment_method_authentication_required' || code === 'payment_intent_action_required' ||
+    code === 'invoice_payment_intent_requires_action' || code === 'insufficient_funds';
 }
 
 async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promise<Response> {
@@ -689,18 +883,33 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
       return apiError(409, 'invalid_request', 'Unable to identify the AI subscription item');
     }
 
-    // Enabling the add-on bills the remaining period immediately, so the
-    // usage budget is granted in proportion to the time actually billed.
-    const nowMs = (deps.clock ?? systemClock).now();
-    const budgetPeriodEnd = enabled && !record.aiAddon ? current.currentPeriodEnd : null;
-    const budgetGrant = budgetPeriodEnd !== null
-      ? aiAddonBudgetForRemainingPeriodMicroUsd(current.currentPeriodStart, current.currentPeriodEnd, nowMs)
-      : null;
-    if (enabled && !record.aiAddon && budgetGrant === null) return internalError();
+    if (enabled && current.status === 'trialing') return inactiveSubscription();
 
     const guard = [userId, subscriptionId, customerId, plan, leaseId];
     if (enabled !== hasAi) {
       const price = enabled ? requireAiSalePrice(prices) : undefined;
+      if (enabled) {
+        const nowMs = (deps.clock ?? systemClock).now();
+        const expectedPaymentJpy = expectedProratedAiAddonPaymentJpy(
+          current.currentPeriodStart,
+          current.currentPeriodEnd,
+          nowMs,
+        );
+        if (expectedPaymentJpy === null) return internalError();
+        let minimumReservationMicroUsd: number;
+        try {
+          minimumReservationMicroUsd = minimumClassifyReservationCostMicroUsd(effectiveLlmModel(env.LLM_MODEL));
+        } catch {
+          throw new BillingConfigurationError('LLM model is not priced');
+        }
+        if (aiAddonBudgetMicroUsdForPaidJpy(expectedPaymentJpy) < minimumReservationMicroUsd) {
+          return apiError(
+            409,
+            'ai_addon_period_ending',
+            'The billing period ends soon. Add the AI option after the next period starts.',
+          );
+        }
+      }
       const items: Stripe.SubscriptionUpdateParams.Item[] = price
         ? [{ price, quantity: 1 }]
         : current.aiItems.map(({ id }) => {
@@ -712,17 +921,27 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
         .bind(...guard, Date.now() + BILLING_LEASE_MS / 2).first();
       if (!ready) return addonConflict();
       updating = true;
-      const updated = await deps.stripe.subscriptions.update(subscriptionId, {
-        items,
-        // Enabling bills the remaining period at once. Disabling never
-        // refunds or credits the unused remainder.
-        proration_behavior: enabled ? 'always_invoice' : 'none',
-        metadata: { aiPriceId: price ?? '' },
-      }, {
-        idempotencyKey: `r2-vault-${lockId}`,
-        timeout: 60_000,
-        maxNetworkRetries: 1,
-      });
+      let updated: unknown;
+      try {
+        updated = await deps.stripe.subscriptions.update(subscriptionId, {
+          items,
+          // Enabling bills the remaining period at once. Disabling never
+          // refunds or credits the unused remainder.
+          proration_behavior: enabled ? 'always_invoice' : 'none',
+          ...(enabled ? { payment_behavior: 'error_if_incomplete' as const } : {}),
+          metadata: { aiPriceId: price ?? '' },
+        }, {
+          idempotencyKey: `r2-vault-${lockId}`,
+          timeout: 60_000,
+          maxNetworkRetries: 1,
+        });
+      } catch (error) {
+        if (enabled && isStripePaymentMethodError(error)) {
+          updating = false;
+          return paymentMethodRequired();
+        }
+        throw error;
+      }
       updating = false;
       // Removal clears metadata, so verify against all Prices known before the change.
       const confirmed = parseRetrievedSubscription(updated, { ...prices, aiPriceIds: current.aiPriceIds });
@@ -730,25 +949,14 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
         subscriptionAiAddon(confirmed) !== enabled) return internalError();
       if (!isSubscriptionUsable(confirmed.status)) return inactiveSubscription();
     }
-    // The budget key is the Stripe period end. Re-adding the add-on within
-    // the same period accumulates the prorated remainder, capped at $1.
     const saved = await env.DB.prepare(
-      `UPDATE users SET ai_addon = ?7,
-       ai_budget_period_end = CASE WHEN ?8 IS NULL THEN ai_budget_period_end ELSE ?9 END,
-       ai_budget_granted_microusd = CASE
-         WHEN ?8 IS NULL THEN ai_budget_granted_microusd
-         WHEN ai_budget_period_end IS ?9 THEN MIN(ai_budget_granted_microusd + ?8, ?10)
-         ELSE ?8
-       END
+      `UPDATE users SET ai_addon = ?7
        WHERE ${ADDON_WRITE_CONDITION}`,
     )
       .bind(
         ...guard,
         Date.now(),
         Number(enabled),
-        budgetGrant,
-        budgetPeriodEnd,
-        AI_ADDON_MONTHLY_BUDGET_MICROUSD,
       ).run();
     if (saved.meta.changes !== 1) return addonConflict();
     return Response.json(response);
@@ -806,13 +1014,14 @@ interface RetrievedSubscriptionState {
   aiItems: Record<string, unknown>[];
   unknownPrice: boolean;
   invalidItems: boolean;
+  baseInterpretable: boolean;
   status: SubscriptionStatus;
   currentPeriodStart: string | null;
   currentPeriodEnd: string | null;
 }
 
-function subscriptionAiAddon({ aiItems, unknownPrice, invalidItems }: RetrievedSubscriptionState): boolean | undefined {
-  if (invalidItems) return undefined;
+function subscriptionAiAddon({ aiItems, unknownPrice, invalidItems, baseInterpretable }: RetrievedSubscriptionState): boolean | undefined {
+  if (invalidItems || !baseInterpretable) return undefined;
   if (aiItems.length > 0) return true;
   // Only an unidentified item can make the absence of AI uncertain.
   return unknownPrice ? undefined : false;
@@ -899,6 +1108,7 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
     aiItems,
     unknownPrice,
     invalidItems,
+    baseInterpretable: baseItemCount === 1 && plan !== undefined && !invalidItems,
     status: subscriptionStatus(status),
     currentPeriodStart,
     currentPeriodEnd,
@@ -928,6 +1138,11 @@ async function retrieveSubscriptionState(
   return state;
 }
 
+interface PersistedSubscriptionSignal {
+  user: InternalSubscriptionRecord;
+  aiPriceIds: ReadonlySet<string>;
+}
+
 async function persistSubscriptionSignal(
   input: {
     subscriptionId: string;
@@ -937,7 +1152,7 @@ async function persistSubscriptionSignal(
   },
   deps: BillingDependencies,
   env: Env,
-): Promise<void> {
+): Promise<PersistedSubscriptionSignal | null> {
   const prices = priceConfiguration(env);
   const current = await retrieveSubscriptionState(input.subscriptionId, deps, prices);
   const customerId = current?.customerId ?? input.customerId;
@@ -946,12 +1161,12 @@ async function persistSubscriptionSignal(
     : null;
   const user = matchedByCustomer ??
     (input.userIdFromMetadata ? await deps.store.get(input.userIdFromMetadata) : null);
-  if (!user) return;
+  if (!user) return null;
 
   const status = (input.deleted ? 'canceled' : current?.status) ?? 'canceled';
   const savedSubscriptionId = user.stripeSubscriptionId;
   if (savedSubscriptionId !== null && savedSubscriptionId !== input.subscriptionId) {
-    if (status === 'canceled') return;
+    if (status === 'canceled') return null;
 
     const saved = await retrieveSubscriptionState(savedSubscriptionId, deps, prices);
     if (
@@ -972,6 +1187,7 @@ async function persistSubscriptionSignal(
   if (!applied && !await isAccountUnavailable(env, user.userId)) {
     throw new Error('stored Stripe subscription changed during webhook processing');
   }
+  return { user, aiPriceIds: current?.aiPriceIds ?? prices.aiPriceIds };
 }
 
 async function applyWebhookEvent(
@@ -1003,11 +1219,21 @@ async function applyWebhookEvent(
       return;
     }
     case 'invoice': {
-      if (parsed.subscriptionId === null) return;
-      await persistSubscriptionSignal({
-        subscriptionId: parsed.subscriptionId,
-        customerId: parsed.customerId,
-      }, deps, env);
+      let persisted: PersistedSubscriptionSignal | null = null;
+      if (parsed.subscriptionId !== null) {
+        persisted = await persistSubscriptionSignal({
+          subscriptionId: parsed.subscriptionId,
+          customerId: parsed.customerId,
+        }, deps, env);
+      }
+      if (!parsed.paid) return;
+      const user = persisted?.user ??
+        (parsed.subscriptionId === null && parsed.customerId
+          ? await deps.store.findByStripeCustomerId(parsed.customerId)
+          : null);
+      if (!user) return;
+      const aiPriceIds = persisted?.aiPriceIds ?? priceConfiguration(env).aiPriceIds;
+      await recordPaidInvoiceAiBudget(env, user.userId, parsed.invoice, aiPriceIds);
       return;
     }
   }
@@ -1334,6 +1560,9 @@ export function createBillingHandler(deps: BillingDependencies): BillingHandler 
     const pathname = new URL(req.url).pathname;
     if (!isBillingPath(pathname)) return null;
     if (req.method !== 'POST') return methodNotAllowed();
+    if (pathname !== '/v1/billing/webhook' && !isNonEmptyString(env.STRIPE_SECRET_KEY)) {
+      return apiError(503, 'billing_unavailable', 'billing is not available');
+    }
 
     try {
       if (pathname === '/v1/billing/checkout') return await checkout(req, env, deps);
@@ -1351,6 +1580,7 @@ export function createBillingHandler(deps: BillingDependencies): BillingHandler 
 }
 
 function stripeClientFor(env: Env): StripeLikeClient {
+  if (!isNonEmptyString(env.STRIPE_SECRET_KEY)) throw new BillingConfigurationError('stripe secret key is not configured');
   return new Stripe(env.STRIPE_SECRET_KEY, {
     httpClient: Stripe.createFetchHttpClient(),
   });

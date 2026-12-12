@@ -230,7 +230,7 @@ export const PLAN_LLM_MONTHLY_BUDGET_MICROUSD: Record<PlanId, number> = {
  * 月間予算は gpt-6-luna の最悪コスト上限（約1,300回の分類呼び出し分）。
  */
 export const AI_ADDON_PRICE_JPY = 300; // 税込・月額
-export const AI_ADDON_MONTHLY_BUDGET_MICROUSD = 1_000_000; // $1（課金期間の満額。期間途中の追加は残り期間分）
+export const AI_ADDON_MONTHLY_BUDGET_MICROUSD = 1_000_000; // $1（1課金期間に付与する上限。実際の付与は支払済み円額に比例）
 export const AI_ADDON_ELIGIBLE_PLANS: readonly PlanId[] = ['plus', 'pro', 'ultra'];
 
 /** サーバーがコスト計算できる LLM モデルの単価表（USD / 1M tokens）。表にないモデルでは AI 分類を動かさない */
@@ -287,6 +287,8 @@ export type ApiErrorCode =
   | 'rate_limited'
   | 'llm_budget_exceeded'
   | 'billing_unavailable' // 課金の設定（Stripe の Price など）が整っておらず、申込み・変更を受け付けられない
+  | 'payment_method_required' // 登録済みの支払い方法では即時決済できず、利用者が管理ポータルで確認する必要がある
+  | 'ai_addon_period_ending' // 課金期間の終了が近く、AI オプションを追加すると最小利用分の予算も付かない
   | 'not_found'
   | 'internal';
 

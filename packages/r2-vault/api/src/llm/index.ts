@@ -664,6 +664,12 @@ export function estimateMaximumRequestCostMicroUsd(requestBody: string, model = 
   return calculateCostMicroUsd(inputTokens, MAX_OUTPUT_TOKENS, model);
 }
 
+export function minimumClassifyReservationCostMicroUsd(model = DEFAULT_LLM_MODEL): number {
+  return estimateMaximumRequestCostMicroUsd(buildOpenAIRequestBody(model, [
+    { index: 0, ext: '', size: 0, parentDir: '~' },
+  ]), model);
+}
+
 function costTenthsMicroUsd(inputTokens: number, outputTokens: number, model: string): number {
   const price = priceTenthsMicroUsdPerToken(model);
   if (price === null) throw new RangeError('LLM model has no price table entry');

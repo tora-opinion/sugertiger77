@@ -667,13 +667,13 @@ describe('auth endpoints', () => {
     try {
       const { userId, token } = await registerUser(env, 'addon@example.test', PASSWORD);
       const store = createSubscriptionStore(env);
-      // A usable billing period is required for the AI budget (and thus llmEnabled).
+      // Subscription state alone must not grant the AI budget; it is granted only from paid invoices.
       const state = { status: 'active', stripeCustomerId: 'cus_current', currentPeriodEnd: '2099-01-01T00:00:00.000Z' } as const;
       expect(await store.applyStripeSubscription(userId, 'sub_current', {
         ...state, plan: 'plus', aiAddon: true,
       }, null)).toBe(true);
       const profile = await handleAuth(authRequest('/v1/me', { headers: bearer(token) }), env, executionContext());
-      expect(await profile!.json()).toMatchObject({ plan: 'plus', limits: { aiAddon: true, llmEnabled: true } });
+      expect(await profile!.json()).toMatchObject({ plan: 'plus', limits: { aiAddon: true, llmEnabled: false } });
 
       expect(await store.applyStripeSubscription(userId, 'sub_old', {
         ...state, plan: 'pro', status: 'past_due', aiAddon: false,

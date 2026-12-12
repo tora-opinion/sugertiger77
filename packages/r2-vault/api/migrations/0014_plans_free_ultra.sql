@@ -127,6 +127,19 @@ ALTER TABLE checkout_in_progress_new RENAME TO checkout_in_progress;
 DROP TABLE users_before_plans;
 ALTER TABLE users_new RENAME TO users;
 
+CREATE TABLE ai_budget_ledger (
+  line_id TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  invoice_id TEXT NOT NULL,
+  period_end TEXT NOT NULL,
+  paid_jpy INTEGER NOT NULL CHECK (paid_jpy >= 0),
+  granted_microusd INTEGER NOT NULL CHECK (granted_microusd >= 0),
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX ai_budget_ledger_user_period_idx
+  ON ai_budget_ledger (user_id, period_end);
+
 CREATE INDEX multipart_uploads_user_status_created_idx
   ON multipart_uploads (user_id, status, created_at);
 CREATE INDEX upload_reservations_expires_at_idx ON upload_reservations (expires_at);

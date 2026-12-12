@@ -22,7 +22,7 @@ it('applies the ordered migrations to an empty SQLite database with foreign keys
     expect(db.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     for (const table of [
-      'object_usage', 'multipart_uploads', 'upload_reservations', 'manifest_state', 'checkout_in_progress', 'sync_usage', 'manifest_adoptions',
+      'object_usage', 'multipart_uploads', 'upload_reservations', 'manifest_state', 'checkout_in_progress', 'sync_usage', 'manifest_adoptions', 'ai_budget_ledger',
     ]) {
       expect(db.prepare('SELECT * FROM pragma_foreign_key_list(?)').all(table)).toMatchObject([
         { table: 'users', from: 'user_id', to: 'id', on_delete: 'CASCADE' },
@@ -38,6 +38,7 @@ it('applies the ordered migrations to an empty SQLite database with foreign keys
       { name: 'checkout_in_progress_expiry', owner: 'checkout_in_progress' },
       { name: 'sync_usage_month_key_idx', owner: 'sync_usage' },
       { name: 'idx_llm_usage_month', owner: 'llm_usage' },
+      { name: 'ai_budget_ledger_user_period_idx', owner: 'ai_budget_ledger' },
     ]));
 
     const userId = '00000000-0000-4000-8000-000000000001';
@@ -52,6 +53,11 @@ it('applies the ordered migrations to an empty SQLite database with foreign keys
       VALUES (?, '2026-12', '2026-12-01T00:00', 1)`).run(userId);
     expect(db.prepare('SELECT monthly_cost_microusd FROM llm_usage WHERE user_id = ?').get(userId))
       .toEqual({ monthly_cost_microusd: 0 });
+    const ledgerInsert = db.prepare(`INSERT INTO ai_budget_ledger
+      (line_id, user_id, invoice_id, period_end, paid_jpy, granted_microusd, created_at)
+      VALUES ('line-1', ?, 'invoice-1', '2027-01-01T00:00:00.000Z', 300, 1000000, '2026-12-01T00:00:00.000Z')`);
+    ledgerInsert.run(userId);
+    expect(() => ledgerInsert.run(userId)).toThrow(/UNIQUE/);
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   } finally {
     db.close();
