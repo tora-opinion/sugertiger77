@@ -16,7 +16,6 @@ export interface Env {
   R2_BUCKET_NAME: string;
   APP_URL: string;
   LLM_MODEL: string;
-  LLM_MONTHLY_CALL_LIMIT: string;
   STRIPE_PRICE_BASIC: string;
   STRIPE_PRICE_PLUS: string;
   STRIPE_PRICE_PRO: string;
