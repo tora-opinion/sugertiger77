@@ -27,3 +27,5 @@ LLM_MODEL = "gpt-6-luna"
 STRIPE_PRICE_PLUS = ""
 STRIPE_PRICE_PRO = ""
 STRIPE_PRICE_ULTRA = ""
+# Optional reverse lookup for existing subscriptions, as a JSON object of Price IDs to paid plan IDs.
+STRIPE_LEGACY_PRICE_MAP = "{}"

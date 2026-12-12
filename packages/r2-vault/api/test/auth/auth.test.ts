@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cancelStripeSubscriptionsForAccount } from '../../src/billing/index.js';
 import { authenticate, createAuthHandler, createSubscriptionStore, handleAuth } from '../../src/auth/index.js';
+import { handleStorage } from '../../src/storage/index.js';
 import {
   bearer,
   executionContext,
@@ -9,17 +10,7 @@ import {
   TEST_PLAN_QUOTA_BYTES,
   type FakeD1,
 } from './helpers.js';
-
-vi.mock('r2-vault-contracts', () => ({
-  PLAN_QUOTA_BYTES: {
-    free: 5 * 1024 ** 3,
-    plus: 100 * 1024 ** 3,
-    pro: 500 * 1024 ** 3,
-    ultra: 2 * 1024 ** 4,
-  },
-  PLAN_MONTHLY_SYNC_LIMIT: { free: 1, plus: null, pro: null, ultra: null },
-  PLAN_LLM_MONTHLY_BUDGET_MICROUSD: { free: 0, plus: 0, pro: 10_000_000, ultra: 50_000_000 },
-}));
+import { createSqliteD1 } from './sqlite.js';
 
 const PASSWORD = 'correct horse battery';
 
@@ -122,6 +113,39 @@ describe('auth endpoints', () => {
     expect(await unknown!.json()).toEqual(await wrong!.json());
   });
 
+  it('limits successful registrations per IP over a rolling 24 hours, including concurrent requests', async () => {
+    const { binding, sqlite } = createSqliteD1();
+    const env = { ...setup.env, DB: binding };
+    const ip = { 'CF-Connecting-IP': '2001:db8::1' };
+    const register = (name: string, headers = ip) =>
+      postAuth(env, '/v1/auth/register', { email: `${name}@example.test`, password: PASSWORD }, headers);
+    const start = Date.UTC(2027, 0, 1);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(start);
+    try {
+      expect((await register('first'))?.status).toBe(201);
+      expect((await register('first'))?.status).toBe(400);
+      vi.setSystemTime(start + 16 * 60_000);
+      expect((await postAuth(env, '/v1/auth/login', { email: 'first@example.test', password: PASSWORD }, ip))?.status).toBe(200);
+
+      const concurrent = await Promise.all(Array.from({ length: 5 }, (_, index) => register(`candidate-${index}`)));
+      expect(concurrent.map((response) => response?.status).sort()).toEqual([201, 201, 429, 429, 429]);
+      const denied = concurrent.find((response) => response?.status === 429)!;
+      expect(await denied.json()).toMatchObject({ error: { code: 'rate_limited' } });
+      expect(sqlite.prepare("SELECT COUNT(*) AS count FROM users WHERE plan = 'free'").get()).toEqual({ count: 3 });
+      expect((await register('another-ip', { 'CF-Connecting-IP': '2001:db8::1:2' }))?.status).toBe(201);
+
+      vi.setSystemTime(start + 24 * 60 * 60_000 - 1_000);
+      expect((await register('too-early'))?.status).toBe(429);
+      vi.setSystemTime(start + 24 * 60 * 60_000);
+      expect((await register('one-slot-reopened'))?.status).toBe(201);
+      expect((await register('still-limited'))?.status).toBe(429);
+    } finally {
+      vi.useRealTimers();
+      sqlite.close();
+    }
+  });
+
   it('limits after five failed attempts, resets on success, and starts a new window after expiry', async () => {
     await registerUser(setup.env, 'limit@example.test', PASSWORD);
     const headers = { 'CF-Connecting-IP': '203.0.113.14' };
@@ -131,7 +155,7 @@ describe('auth endpoints', () => {
     }
     const sixth = await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: 'wrong password' }, headers);
     expect(sixth?.status).toBe(429);
-    expect(setup.db.attempts.values().next().value?.count).toBe(5);
+    expect(setup.db.attempts.get('email:limit@example.test')?.count).toBe(5);
     const correctSixth = await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: PASSWORD }, headers);
     expect(correctSixth?.status).toBe(429);
 
@@ -139,7 +163,8 @@ describe('auth endpoints', () => {
     expect((await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: 'wrong password' }, differentIp))?.status).toBe(401);
     const success = await postAuth(setup.env, '/v1/auth/login', { email: 'limit@example.test', password: PASSWORD }, differentIp);
     expect(success?.status).toBe(200);
-    expect(setup.db.attempts.size).toBe(4); // email and IP counters remain; success resets only its pair counter
+    const loginKeys = [...setup.db.attempts.keys()].filter((key) => !key.startsWith('register:'));
+    expect(loginKeys).toHaveLength(4); // success resets only its pair counter
 
     const staleStartedAt = Math.floor(Date.now() / 1000) - 901;
     const key = JSON.stringify(['limit@example.test', '203.0.113.14']);
@@ -236,9 +261,58 @@ describe('auth endpoints', () => {
       limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, llmEnabled: true },
     });
 
+    user.subscription_status = 'past_due';
+    const pastDue = await handleAuth(authRequest('/v1/me', { headers: bearer(registeredToken) }), setup.env, executionContext());
+    expect(await pastDue!.json()).toMatchObject({
+      subscriptionStatus: 'past_due',
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, llmEnabled: false },
+    });
+
     user.plan = null;
     const noPlan = await handleAuth(authRequest('/v1/me', { headers: bearer(registeredToken) }), setup.env, executionContext());
-    expect((await noPlan!.json() as { usage: { quotaBytes: number } }).usage.quotaBytes).toBe(0);
+    expect(await noPlan!.json()).toMatchObject({
+      plan: null,
+      usage: { quotaBytes: 0 },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, llmEnabled: false },
+    });
+  });
+
+  it('blocks new uploads above the Free cap after cancellation and still lets the user download and delete', async () => {
+    const { binding, sqlite } = createSqliteD1();
+    const env = { ...setup.env, DB: binding };
+    try {
+      const { userId, token } = await registerUser(env, 'return-to-free@example.test', PASSWORD);
+      const bytes = 6 * 1024 ** 3;
+      const objectKey = 'existing.enc';
+      const bucketKey = `u/${userId}/${objectKey}`;
+      sqlite.prepare("UPDATE users SET plan = 'pro', stripe_subscription_id = 'sub_ended', bytes_used = ? WHERE id = ?")
+        .run(bytes, userId);
+      sqlite.prepare('INSERT INTO object_usage (user_id, object_key, size, updated_at) VALUES (?, ?, ?, ?)')
+        .run(userId, objectKey, bytes, '2026-12-01');
+      setup.bucket.objects.set(bucketKey, { size: bytes });
+
+      await createSubscriptionStore(env).applyStripeSubscription(userId, 'sub_ended', {
+        status: 'canceled', currentPeriodEnd: null, stripeCustomerId: null,
+      });
+      const storage = (path: string, body: unknown) => handleStorage(authRequest(`/v1/storage/${path}`, {
+        method: 'POST',
+        headers: { ...bearer(token), 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }), env, executionContext());
+      const upload = await storage('upload-urls', { objects: [{ objectKey: 'new.enc', size: 1 }] });
+      expect(upload?.status).toBe(413);
+      expect(await upload!.json()).toMatchObject({ error: { code: 'quota_exceeded' } });
+      expect(setup.bucket.objects.has(bucketKey)).toBe(true);
+      const download = await storage('download-urls', { objectKeys: [objectKey] });
+      expect(download?.status).toBe(200);
+      expect(await download!.json()).toMatchObject({ urls: [{ objectKey, url: expect.any(String) }] });
+      const deletion = await storage('commit', { uploaded: [], deleted: [objectKey] });
+      expect(deletion?.status).toBe(200);
+      expect(await deletion!.json()).toMatchObject({ usage: { bytesUsed: 0, quotaBytes: 5 * 1024 ** 3 } });
+      expect(setup.bucket.objects.has(bucketKey)).toBe(false);
+    } finally {
+      sqlite.close();
+    }
   });
 
   it('strictly validates JWT signature, expiry, algorithm, claims, and revocation', async () => {

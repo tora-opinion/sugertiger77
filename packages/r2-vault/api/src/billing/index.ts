@@ -8,7 +8,7 @@ import type {
   SubscriptionStatus,
   SubscriptionStore,
 } from 'r2-vault-contracts';
-import { authenticate, createSubscriptionStore } from '../auth/index.js';
+import { authenticate, createSubscriptionStore, type InternalSubscriptionStore } from '../auth/index.js';
 import { isAccountUnavailable } from '../auth/account-state.js';
 import type { Env } from '../env.js';
 
@@ -94,15 +94,11 @@ export interface StripeEventStore {
 
 export interface BillingDependencies {
   authenticate: Authenticator;
-  store: SubscriptionStore & Partial<Pick<InternalBillingSubscriptionStore, 'updateStripeSubscriptionId'>>;
+  store: InternalSubscriptionStore;
   stripe: StripeLikeClient;
   eventStore?: StripeEventStore;
   clock?: BillingClock;
   webhookCryptoProvider?: Stripe.CryptoProvider;
-}
-
-interface InternalBillingSubscriptionStore {
-  updateStripeSubscriptionId(userId: string, subscriptionId: string | null): Promise<void>;
 }
 
 export type BillingHandler = (
@@ -152,19 +148,39 @@ function ok(): Response {
   return Response.json({ received: true }, { status: 200 });
 }
 
-function priceIds(env: Env): Record<PaidPlanId, string> {
-  const prices: Record<PaidPlanId, string> = {
+function priceConfiguration(env: Env) {
+  const salePrices: Record<PaidPlanId, string> = {
     plus: env.STRIPE_PRICE_PLUS,
     pro: env.STRIPE_PRICE_PRO,
     ultra: env.STRIPE_PRICE_ULTRA,
   };
 
-  for (const plan of PAID_PLAN_IDS) {
-    if (!isNonEmptyString(prices[plan])) {
+  const plansByPrice = new Map<string, PaidPlanId>();
+  function addPrice(id: string, plan: PaidPlanId) {
+    if (!isNonEmptyString(id) || id !== id.trim()) {
       throw new BillingConfigurationError('stripe price is not configured');
     }
+    if (plansByPrice.has(id)) {
+      throw new BillingConfigurationError('stripe price is configured more than once');
+    }
+    plansByPrice.set(id, plan);
   }
-  return prices;
+  for (const plan of PAID_PLAN_IDS) addPrice(salePrices[plan], plan);
+
+  if (env.STRIPE_LEGACY_PRICE_MAP !== undefined) {
+    let legacy: unknown;
+    try {
+      legacy = JSON.parse(env.STRIPE_LEGACY_PRICE_MAP);
+    } catch {
+      throw new BillingConfigurationError('stripe legacy price map is invalid');
+    }
+    if (!isRecord(legacy)) throw new BillingConfigurationError('stripe legacy price map is invalid');
+    for (const [id, plan] of Object.entries(legacy)) {
+      if (!isPaidPlanId(plan)) throw new BillingConfigurationError('stripe legacy price plan is invalid');
+      addPrice(id, plan);
+    }
+  }
+  return { salePrices, plansByPrice };
 }
 
 function appUrl(env: Env, path: string): string {
@@ -240,7 +256,7 @@ function subscriptionStatus(value: string): SubscriptionStatus {
     case 'incomplete_expired':
       return 'canceled';
     default:
-      return 'canceled';
+      return 'past_due';
   }
 }
 
@@ -250,13 +266,6 @@ function priceIdFromItem(value: unknown): string {
   if (isNonEmptyString(price)) return price;
   if (isRecord(price) && isNonEmptyString(price.id)) return price.id;
   throw new BillingInputError('invalid webhook payload');
-}
-
-function planForPrice(priceId: string, prices: Record<PaidPlanId, string>): PaidPlanId | null {
-  for (const plan of PAID_PLAN_IDS) {
-    if (prices[plan] === priceId) return plan;
-  }
-  return null;
 }
 
 interface ParsedCheckoutEvent {
@@ -271,6 +280,7 @@ interface ParsedSubscriptionEvent {
   subscriptionId: string;
   customerId: string | null;
   userIdFromMetadata: string | null;
+  deleted: boolean;
 }
 
 interface ParsedInvoiceEvent {
@@ -329,18 +339,7 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
       return { kind: 'checkout', customerId, clientReferenceId, metadata };
     }
     case 'customer.subscription.created':
-    case 'customer.subscription.updated': {
-      const subscriptionId = readOptionalString(event.object, 'id');
-      if (subscriptionId === null) throw new BillingInputError('invalid webhook payload');
-      const customerId = readCustomerId(event.object.customer, false);
-      const metadata = readMetadata(event.object.metadata);
-      return {
-        kind: 'subscription',
-        subscriptionId,
-        customerId,
-        userIdFromMetadata: metadata.userId ?? null,
-      };
-    }
+    case 'customer.subscription.updated':
     case 'customer.subscription.deleted': {
       const subscriptionId = readOptionalString(event.object, 'id');
       if (subscriptionId === null) throw new BillingInputError('invalid webhook payload');
@@ -351,6 +350,7 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
         subscriptionId,
         customerId,
         userIdFromMetadata: metadata.userId ?? null,
+        deleted: event.type === 'customer.subscription.deleted',
       };
     }
     case 'invoice.payment_failed': {
@@ -397,6 +397,16 @@ function unavailableAccount(): Response {
 }
 
 const CHECKOUT_LEASE_MS = 5 * 60 * 1000;
+const CHECKOUT_ELIGIBLE_USER = `deletion_started_at IS NULL
+  AND NOT (COALESCE(stripe_subscription_id, '') <> '' AND subscription_status IN ('active', 'trialing', 'past_due'))`;
+
+function checkoutConflict(): Response {
+  return apiError(409, 'invalid_request', 'A subscription or Checkout is already in progress. Use the billing management portal to manage your subscription.');
+}
+
+async function checkoutUnavailable(env: Env, userId: string): Promise<Response> {
+  return await isAccountUnavailable(env, userId) ? unavailableAccount() : checkoutConflict();
+}
 
 async function checkout(
   req: Request,
@@ -417,63 +427,109 @@ async function checkout(
     return apiError(400, 'invalid_request', 'invalid request');
   }
 
-  const prices = priceIds(env);
+  const plan = body.plan;
+  const price = priceConfiguration(env).salePrices[plan];
+  const successUrl = appUrl(env, '/billing/success');
+  const cancelUrl = appUrl(env, '/billing/cancel');
   const record = await deps.store.get(user.userId);
   if (!record) return apiError(401, 'unauthorized', 'unauthorized');
 
-  let customerId = isNonEmptyString(record.stripeCustomerId) ? record.stripeCustomerId : null;
-  if (customerId === null) {
-    const email = await deps.store.getEmail(user.userId);
-    const customerParams: Stripe.CustomerCreateParams = {
-      metadata: { userId: user.userId },
-    };
-    if (isNonEmptyString(email)) customerParams.email = email;
-    const customer = await deps.stripe.customers.create(customerParams, {
-      idempotencyKey: `r2-vault-customer-${user.userId}`,
-    });
-    if (!isNonEmptyString(customer.id)) throw new BillingConfigurationError('stripe customer id missing');
-    customerId = customer.id;
-    await deps.store.update(user.userId, { stripeCustomerId: customerId });
-  }
-
-  const sessionParams: Stripe.Checkout.SessionCreateParams = {
-    mode: 'subscription',
-    line_items: [{ price: prices[body.plan], quantity: 1 }],
-    customer: customerId,
-    client_reference_id: user.userId,
-    metadata: { userId: user.userId, plan: body.plan },
-    subscription_data: { metadata: { userId: user.userId, plan: body.plan } },
-    success_url: appUrl(env, '/billing/success'),
-    cancel_url: appUrl(env, '/billing/cancel'),
-  };
+  const now = Date.now();
   const leaseId = crypto.randomUUID();
   await env.DB.prepare('DELETE FROM checkout_in_progress WHERE user_id = ? AND expires_at <= ?')
-    .bind(user.userId, Date.now()).run();
+    .bind(user.userId, now).run();
   const lease = await env.DB.prepare(
     `INSERT INTO checkout_in_progress (user_id, lease_id, expires_at)
-     SELECT id, ?, ? FROM users WHERE id = ? AND deletion_started_at IS NULL`,
-  ).bind(leaseId, Date.now() + CHECKOUT_LEASE_MS, user.userId).run();
-  if (lease.meta.changes !== 1) return unavailableAccount();
+     SELECT id, ?1, ?2 FROM users
+     WHERE id = ?3 AND ${CHECKOUT_ELIGIBLE_USER}
+       AND NOT EXISTS (SELECT 1 FROM checkout_in_progress WHERE user_id = ?3 AND expires_at > ?4)`,
+  ).bind(leaseId, now + CHECKOUT_LEASE_MS, user.userId, now).run();
+  if (lease.meta.changes !== 1) return checkoutUnavailable(env, user.userId);
 
-  // Keep the lease until expiry if create fails ambiguously or the account
-  // state cannot be read. A deletion retry can then list the Stripe sessions.
-  const session = await deps.stripe.checkout.sessions.create(sessionParams, {
-    timeout: 60_000,
-    maxNetworkRetries: 1,
-  });
-  const deleting = await isAccountUnavailable(env, user.userId);
-  if (deleting) {
-    try {
-      await deps.stripe.checkout.sessions.expire(session.id);
-    } catch {
-      console.warn('checkout_expiration_after_account_deletion_failed');
+  let creatingSession = false;
+  try {
+    // Re-read after acquiring the lease in case the previous request created the customer.
+    const latest = await deps.store.get(user.userId);
+    if (!latest) return unavailableAccount();
+    const existingCustomerId = latest.stripeCustomerId;
+    let customerId: string;
+    let openSession: unknown;
+    if (isNonEmptyString(existingCustomerId)) {
+      customerId = existingCustomerId;
+      const page = await deps.stripe.checkout.sessions.list({ customer: customerId, status: 'open', limit: 1 });
+      openSession = page.data[0];
+
+      // A completed Checkout may already have a subscription while its webhook is still in transit.
+      const subscriptions = customerStripeItems(customerId, (cursor) => deps.stripe.subscriptions.list({
+        customer: existingCustomerId, status: 'all', limit: 100, ...(cursor ? { starting_after: cursor } : {}),
+      }));
+      for await (const subscription of subscriptions) {
+        if (subscriptionStatus(subscription.status) !== 'canceled') return checkoutConflict();
+      }
+    } else {
+      const email = await deps.store.getEmail(user.userId);
+      const customerParams: Stripe.CustomerCreateParams = { metadata: { userId: user.userId } };
+      if (isNonEmptyString(email)) customerParams.email = email;
+      const customer = await deps.stripe.customers.create(customerParams, {
+        idempotencyKey: `r2-vault-customer-${user.userId}`,
+      });
+      if (!isNonEmptyString(customer.id)) throw new BillingConfigurationError('stripe customer id missing');
+      customerId = customer.id;
+      await deps.store.update(user.userId, { stripeCustomerId: customerId });
+    }
+
+    // Stripe lookups may take time. Only a current lease can open or resume a payment page.
+    const readyAt = Date.now();
+    const renewed = await env.DB.prepare(
+      `UPDATE checkout_in_progress SET expires_at = ?1
+       WHERE user_id = ?2 AND lease_id = ?3 AND expires_at > ?4
+         AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND ${CHECKOUT_ELIGIBLE_USER})`,
+    ).bind(readyAt + CHECKOUT_LEASE_MS, user.userId, leaseId, readyAt).run();
+    if (renewed.meta.changes !== 1) return checkoutUnavailable(env, user.userId);
+
+    if (openSession !== undefined) {
+      if (!isRecord(openSession) || openSession.status !== 'open' || openSession.mode !== 'subscription' ||
+        readCustomerId(openSession.customer, true) !== customerId ||
+        openSession.client_reference_id !== user.userId || !isRecord(openSession.metadata) ||
+        openSession.metadata.priceId !== price || !isNonEmptyString(openSession.url)) {
+        return checkoutConflict();
+      }
+      return Response.json({ url: openSession.url }, { status: 200 });
+    }
+    creatingSession = true;
+    const session = await deps.stripe.checkout.sessions.create({
+      mode: 'subscription',
+      line_items: [{ price, quantity: 1 }],
+      customer: customerId,
+      client_reference_id: user.userId,
+      metadata: { userId: user.userId, plan, priceId: price },
+      subscription_data: { metadata: { userId: user.userId, plan } },
+      success_url: successUrl,
+      cancel_url: cancelUrl,
+    }, {
+      idempotencyKey: `r2-vault-checkout-${leaseId}`,
+      timeout: 60_000,
+      maxNetworkRetries: 1,
+    });
+    const deleting = await isAccountUnavailable(env, user.userId);
+    if (deleting) {
+      try {
+        await deps.stripe.checkout.sessions.expire(session.id);
+      } catch {
+        console.warn('checkout_expiration_after_account_deletion_failed');
+      }
+    }
+    creatingSession = false;
+    if (deleting) return unavailableAccount();
+    if (!isNonEmptyString(session.url)) throw new BillingConfigurationError('stripe checkout url missing');
+    return Response.json({ url: session.url }, { status: 200 });
+  } finally {
+    // Retain the lease until expiry if Stripe may have created a session whose state is unknown.
+    if (!creatingSession) {
+      await env.DB.prepare('DELETE FROM checkout_in_progress WHERE user_id = ? AND lease_id = ?')
+        .bind(user.userId, leaseId).run();
     }
   }
-  await env.DB.prepare('DELETE FROM checkout_in_progress WHERE user_id = ? AND lease_id = ?')
-    .bind(user.userId, leaseId).run();
-  if (deleting) return unavailableAccount();
-  if (!isNonEmptyString(session.url)) throw new BillingConfigurationError('stripe checkout url missing');
-  return Response.json({ url: session.url }, { status: 200 });
 }
 
 async function portal(
@@ -516,10 +572,12 @@ async function findUserByCandidates(
 interface RetrievedSubscriptionState {
   id: string;
   customerId: string;
-  patch: Pick<SubscriptionRecord, 'plan' | 'status' | 'currentPeriodEnd'>;
+  plan?: PaidPlanId;
+  status: SubscriptionStatus;
+  currentPeriodEnd: string | null;
 }
 
-function parseRetrievedSubscription(value: unknown, env: Env): RetrievedSubscriptionState {
+function parseRetrievedSubscription(value: unknown, plansByPrice: Map<string, PaidPlanId>): RetrievedSubscriptionState {
   if (!isRecord(value)) throw new Error('invalid Stripe subscription response');
   const id = value.id;
   const status = value.status;
@@ -540,15 +598,15 @@ function parseRetrievedSubscription(value: unknown, env: Env): RetrievedSubscrip
     throw new Error('invalid Stripe subscription response');
   }
   const firstItem = items.data[0];
-  const prices = priceIds(env);
-  let plan: PaidPlanId | null = null;
+  let plan: PaidPlanId | undefined;
   if (firstItem !== undefined) {
     try {
-      plan = planForPrice(priceIdFromItem(firstItem), prices);
+      plan = plansByPrice.get(priceIdFromItem(firstItem));
     } catch {
       throw new Error('invalid Stripe subscription response');
     }
   }
+  if (plan === undefined) console.warn('stripe_unknown_price');
 
   const rawPeriodEnd = value.current_period_end ??
     (isRecord(firstItem) ? firstItem.current_period_end : null);
@@ -562,7 +620,9 @@ function parseRetrievedSubscription(value: unknown, env: Env): RetrievedSubscrip
   return {
     id,
     customerId,
-    patch: { plan, status: subscriptionStatus(status), currentPeriodEnd },
+    ...(plan === undefined ? {} : { plan }),
+    status: subscriptionStatus(status),
+    currentPeriodEnd,
   };
 }
 
@@ -575,7 +635,7 @@ function isStripeResourceMissing(error: unknown): boolean {
 async function retrieveSubscriptionState(
   subscriptionId: string,
   deps: BillingDependencies,
-  env: Env,
+  plansByPrice: Map<string, PaidPlanId>,
 ): Promise<RetrievedSubscriptionState | null> {
   let value: unknown;
   try {
@@ -584,7 +644,7 @@ async function retrieveSubscriptionState(
     if (isStripeResourceMissing(error)) return null;
     throw error;
   }
-  const state = parseRetrievedSubscription(value, env);
+  const state = parseRetrievedSubscription(value, plansByPrice);
   if (state.id !== subscriptionId) throw new Error('Stripe returned a different subscription');
   return state;
 }
@@ -594,11 +654,12 @@ async function persistSubscriptionSignal(
     subscriptionId: string;
     customerId: string | null;
     userIdFromMetadata?: string | null;
+    deleted?: boolean;
   },
   deps: BillingDependencies,
   env: Env,
 ): Promise<void> {
-  const current = await retrieveSubscriptionState(input.subscriptionId, deps, env);
+  const current = await retrieveSubscriptionState(input.subscriptionId, deps, priceConfiguration(env).plansByPrice);
   const customerId = current?.customerId ?? input.customerId;
   const matchedByCustomer = customerId
     ? await deps.store.findByStripeCustomerId(customerId)
@@ -607,20 +668,12 @@ async function persistSubscriptionSignal(
     (input.userIdFromMetadata ? await deps.store.get(input.userIdFromMetadata) : null);
   if (!user) return;
 
-  const patch: Pick<SubscriptionRecord, 'plan' | 'status' | 'currentPeriodEnd'> = current?.patch ?? {
-    plan: null,
-    status: 'canceled',
-    currentPeriodEnd: null,
-  };
-  await deps.store.update(user.userId, {
-    ...patch,
-    ...(customerId ? { stripeCustomerId: customerId } : {}),
+  await deps.store.applyStripeSubscription(user.userId, input.subscriptionId, {
+    ...(current?.plan === undefined ? {} : { plan: current.plan }),
+    status: (input.deleted ? 'canceled' : current?.status) ?? 'canceled',
+    currentPeriodEnd: current?.currentPeriodEnd ?? null,
+    stripeCustomerId: customerId,
   });
-
-  const internalStore = deps.store as SubscriptionStore & Partial<InternalBillingSubscriptionStore>;
-  if (internalStore.updateStripeSubscriptionId) {
-    await internalStore.updateStripeSubscriptionId(user.userId, input.subscriptionId);
-  }
 }
 
 async function applyWebhookEvent(
@@ -714,7 +767,9 @@ async function webhook(
   if (claim === 'in_progress') return internalError();
 
   try {
-    if (claim === 'claimed') await applyWebhookEvent(parsed, deps, env);
+    // State events retrieve the latest Stripe subscription. An event for
+    // another subscription must not suppress a signal for the current one.
+    await applyWebhookEvent(parsed, deps, env);
     await eventStore.complete(validated.id, clock.now());
   } catch (error) {
     try {
