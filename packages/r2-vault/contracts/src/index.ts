@@ -478,6 +478,8 @@ export interface UrlResponse {
 export interface SubscriptionRecord {
   userId: string;
   plan: PlanId | null;
+  /** AI 分類オプション（AI_ADDON_*）を契約中か。有料プランの契約者だけ true になりうる */
+  aiAddon: boolean;
   status: SubscriptionStatus;
   stripeCustomerId: string | null;
   currentPeriodEnd: string | null; // ISO8601
