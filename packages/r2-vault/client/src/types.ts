@@ -1,5 +1,5 @@
 // 司令塔が管理する共通仕様。CLI・デスクトップ・client 実装はこの型だけに依存する。変更が必要なら報告に書くこと。
-import type { MeResponse, PaidPlanId, RetentionDays, SyncPlanItem, Verdict } from 'r2-vault-contracts';
+import type { MeResponse, PaidPlanId, PlanId, RetentionDays, SyncPlanItem, Verdict } from 'r2-vault-contracts';
 
 /** 保存先ディレクトリ配下のファイルに永続化される設定（秘密情報は含めない） */
 export interface VaultConfig {
@@ -29,11 +29,18 @@ export interface SessionInfo {
 }
 
 export interface AccountInfo extends Omit<MeResponse, 'limits'> {
+  /** プラン改定前の応答に含まれる元のプラン名。料金は不明。 */
+  legacyPlan?: PlanId | 'basic' | null;
   limits: {
     monthlySyncLimit: number | null;
     syncsUsedThisMonth: number;
     llmEnabled: boolean;
   };
+}
+
+export function hasReachedMonthlySyncLimit({ plan, limits }: Pick<AccountInfo, 'plan' | 'limits'>): boolean {
+  const limit = limits.monthlySyncLimit;
+  return plan === 'free' && limit !== null && limit > 0 && limits.syncsUsedThisMonth >= limit;
 }
 
 export type BackupPhase = 'scan' | 'classify' | 'upload' | 'commit' | 'done';

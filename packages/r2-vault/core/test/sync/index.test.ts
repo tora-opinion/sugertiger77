@@ -1280,8 +1280,8 @@ describe('createSyncEngine', () => {
     const result = await engine(storage, crypto).run([file]);
 
     expect(result.failed.find(({ path: failedPath }) => failedPath === filePath)?.error).toContain('symlink');
-    expect(storage.uploadRequests.flat().every(({ objectKey }) => isManifestStagingKey(objectKey))).toBe(true);
-    expect([...storage.objects.keys()]).toEqual([MANIFEST_OBJECT_KEY]);
+    expect(storage.uploadRequests).toEqual([]);
+    expect(storage.objects.size).toBe(0);
   });
 
   it('rejects a path that lstat reports as a symlink', async () => {
@@ -1927,14 +1927,13 @@ describe('createSyncEngine', () => {
     const candidates = [await candidate(filePath)];
     const first = await sync.run(candidates);
     const key = storage.uploadRequests[0]![0]!.objectKey;
-    expect(first.failed).toEqual([{ path: MANIFEST_OBJECT_KEY, error: expect.stringContaining('Manifest reply lost') }]);
+    expect(first.failed).toEqual([
+      { path: MANIFEST_OBJECT_KEY, error: expect.stringContaining('Manifest reply lost') },
+      ...(readFails ? [{ path: MANIFEST_OBJECT_KEY, error: expect.stringContaining('Remote read unavailable') }] : []),
+    ]);
     expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     expect(storage.objects.has(key)).toBe(true);
 
-    if (readFails) {
-      await expect(sync.run(candidates)).rejects.toThrow('Remote read unavailable');
-      expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
-    }
     if (!applied) expect(storage.state.manifestVersion).toBe(0);
     const retried = await sync.run(candidates);
     expect(retried.failed).toEqual([]);
@@ -2152,7 +2151,7 @@ describe('createSyncEngine', () => {
     expect(second.manifest.entries[filePath]).toBeDefined();
     expect(second.manifest.entries[filePath]!.objectKey).not.toBe(objectKey);
     expect(storage.commits[beforeRetry]?.deleted).toEqual([objectKey]);
-    expect(storage.commits.slice(1).flatMap((commit) => commit.uploaded)).not.toContain(objectKey);
+    expect(storage.commits.filter(({ uploaded }) => uploaded.includes(objectKey))).toHaveLength(2);
     expect(storage.objects.has(objectKey)).toBe(false);
     await sync.run(candidates);
     expect(storage.commits.at(-1)?.uploaded ?? []).not.toContain(objectKey);
@@ -2307,7 +2306,8 @@ describe('createSyncEngine', () => {
     expect(first.failed).toHaveLength(failedKeys.length);
     expect(first.failed.every(({ path, error }) => !first.manifest.entries[path] && error.includes('Commit failed'))).toBe(true);
     expect(storage.commits[2]?.manifest).toBeDefined();
-    expect(new Set(storage.commits[3]?.deleted)).toEqual(new Set(failedKeys));
+    expect(storage.commits[3]).toEqual({ uploaded: failedKeys, deleted: [] });
+    expect(storage.commits[4]).toEqual({ uploaded: [], deleted: failedKeys });
     expect(failedKeys.every((key) => !storage.objects.has(key))).toBe(true);
 
     const beforeRetry = storage.commits.length;

@@ -1,5 +1,5 @@
 import { isAbsolute } from 'node:path';
-import { PAID_PLAN_IDS, PLAN_PRICE_JPY, PLAN_QUOTA_BYTES } from 'r2-vault-contracts';
+import { PAID_PLAN_IDS, PLAN_PRICE_JPY } from 'r2-vault-contracts';
 import type { PaidPlanId, PlanId } from 'r2-vault-contracts';
 import { VaultServiceError, type AccountInfo, type BackupResult, type PlanReport, type RestoreRequest, type RestoreResult, type RunStatus, type VaultConfig, type VaultService } from 'r2-vault-client';
 import { CliArgumentError, normalizeApiUrl, type ParsedCliArgs, parseCliArguments } from './args.js';
@@ -132,8 +132,12 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
     case 'status': {
       requireCount(positionals, 0);
       const status = await service.getStatus();
-      const session = await service.getSession();
-      const account = session ? await service.getAccount() : undefined;
+      let account: AccountInfo | undefined;
+      try {
+        if (await service.getSession()) account = await service.getAccount();
+      } catch {
+        // Account data is optional for the locally stored backup status.
+      }
       const result = account ? { ...status, planSummary: accountPlanSummary(account) } : status;
       writeData(deps.output, options.json, result, formatStatus(status, account));
       return 0;
@@ -497,12 +501,13 @@ const PLAN_NAMES_JA: Record<PlanId, string> = {
 };
 
 function accountPlanSummary(account: AccountInfo) {
-  const plan = account.plan;
+  const legacy = account.legacyPlan !== undefined;
+  const plan = account.legacyPlan === undefined ? account.plan : account.legacyPlan;
   return {
     plan,
-    planName: plan === null ? '未契約' : PLAN_NAMES_JA[plan],
-    monthlyPriceJpy: plan === null ? 0 : PLAN_PRICE_JPY[plan],
-    quotaBytes: plan === null ? account.usage.quotaBytes : PLAN_QUOTA_BYTES[plan],
+    planName: plan === null ? '未契約' : plan === 'basic' ? 'ベーシック' : PLAN_NAMES_JA[plan],
+    ...(legacy ? {} : { monthlyPriceJpy: account.plan === null ? 0 : PLAN_PRICE_JPY[account.plan] }),
+    quotaBytes: account.usage.quotaBytes,
     monthlySyncLimit: account.limits.monthlySyncLimit,
     syncsUsedThisMonth: account.limits.syncsUsedThisMonth,
     llmEnabled: account.limits.llmEnabled,
@@ -516,9 +521,9 @@ function formatPlanSummary(account: AccountInfo): string[] {
     : `${summary.syncsUsedThisMonth} / ${summary.monthlySyncLimit} 回`;
   return [
     `プラン: ${summary.planName}`,
-    `月額: ${summary.monthlyPriceJpy.toLocaleString('ja-JP')} 円`,
+    ...(summary.monthlyPriceJpy === undefined ? [] : [`月額: ${summary.monthlyPriceJpy.toLocaleString('ja-JP')} 円`]),
     `容量: ${formatBytes(summary.quotaBytes)}`,
-    `今月の同期: ${syncUsage}`,
+    ...(account.legacyPlan === undefined ? [`今月の同期: ${syncUsage}`] : []),
   ];
 }
 

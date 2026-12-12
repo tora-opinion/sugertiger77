@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { VaultServiceError } from 'r2-vault-client';
-import type { AccountInfo, ScheduleConfig, VaultService } from 'r2-vault-client';
+import type { AccountInfo, DesktopEvent, ScheduleConfig, VaultService } from 'r2-vault-client';
 import { PLAN_LLM_MONTHLY_BUDGET_MICROUSD, PLAN_MONTHLY_SYNC_LIMIT, PLAN_QUOTA_BYTES } from 'r2-vault-contracts';
 import { createScheduler, latestRunAt, MAX_NETWORK_RETRIES, missedRunAt, networkRetryAt, nextRunAt } from '../src/main/scheduler.js';
 
@@ -304,6 +304,49 @@ describe('scheduler timer', () => {
       const nextStatus = waitForStatus();
       await vi.advanceTimersByTimeAsync(60_000);
       await nextStatus;
+      expect(runScheduledBackup).toHaveBeenCalledTimes(1);
+    } finally {
+      scheduler.stop();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips exhausted Free runs without failure notifications and runs again when a sync is available', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-04-12T10:59:00-04:00'));
+    const dataDir = await mkdtemp(join(tmpdir(), 'r2-vault-free-schedule-'));
+    const service = scheduledService({ mode: 'hourly' }, '2026-04-12T14:30:00.000Z');
+    let syncsUsedThisMonth = 1;
+    service.getAccount = vi.fn(async (): Promise<AccountInfo> => ({
+      ...paidAccount,
+      plan: 'free',
+      limits: { monthlySyncLimit: 1, syncsUsedThisMonth, llmEnabled: false },
+    }));
+    const result = (await service.getStatus()).lastBackup!;
+    const runScheduledBackup = successfulScheduledBackup(result);
+    let statusPublished: (() => void) | undefined;
+    const emit = vi.fn((event: DesktopEvent) => {
+      if (event.type === 'status') statusPublished?.();
+    });
+    const scheduler = createScheduler({
+      service, dataDir, isBusy: () => false, isOnBatteryPower: () => false, runScheduledBackup, emit,
+    });
+    async function advanceToNextRun(milliseconds: number) {
+      const status = new Promise<void>((resolve) => { statusPublished = resolve; });
+      await vi.advanceTimersByTimeAsync(milliseconds);
+      await status;
+    }
+    try {
+      await scheduler.start();
+      await advanceToNextRun(60_000);
+      await advanceToNextRun(60 * 60_000);
+      expect(runScheduledBackup).not.toHaveBeenCalled();
+      expect(emit.mock.calls.flat().every((event) => event.type === 'status')).toBe(true);
+      const saved = JSON.parse(await readFile(join(dataDir, 'scheduler-state.json'), 'utf8'));
+      expect(saved).toEqual({ lastSkippedAt: '2026-04-12T16:00:00.000Z' });
+
+      syncsUsedThisMonth = 0;
+      await advanceToNextRun(60 * 60_000);
       expect(runScheduledBackup).toHaveBeenCalledTimes(1);
     } finally {
       scheduler.stop();

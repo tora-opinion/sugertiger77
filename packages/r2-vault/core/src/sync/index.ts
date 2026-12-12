@@ -47,7 +47,7 @@ import type {
   UploadUrlsResponse,
 } from 'r2-vault-contracts';
 import { batchLlmItems, isSafeLlmClassifyRequest, projectLlmClassifyItem } from '../classify/llm-metadata.js';
-import { createMemoryStateStore, type SyncStateStore } from './state-store.js';
+import { createMemoryStateStore, type SyncState, type SyncStateStore, type UnpublishedUploadState } from './state-store.js';
 import {
   iso8601TimestampMs,
   newVersionObjectKey,
@@ -258,6 +258,7 @@ export function createApiClient(opts: {
   const sleep = opts.sleep ?? defaultSleep;
   const platform = opts.platform ?? process.platform;
   const baseUrl = opts.baseUrl.replace(/\/+$/, '');
+  let llmBudgetExceeded = false;
 
   async function requestJson(urlPath: string, body: unknown, allowEmpty = false, allowPartialRejection = false): Promise<unknown> {
     const url = `${baseUrl}${urlPath}`;
@@ -305,7 +306,8 @@ export function createApiClient(opts: {
       }
       const apiError = apiErrorFrom(response.status, errorPayload);
       const neverRetry = apiError.code === 'subscription_inactive' || apiError.code === 'quota_exceeded'
-        || apiError.code === 'sync_limit_exceeded' || apiError.code === 'plan_not_allowed';
+        || apiError.code === 'sync_limit_exceeded' || apiError.code === 'plan_not_allowed'
+        || apiError.code === 'llm_budget_exceeded';
       const retryableStatus = response.status === 429 || response.status >= 500;
       if (!neverRetry && retryableStatus && attempt < MAX_RETRIES) {
         await sleep(100 * (2 ** attempt));
@@ -470,6 +472,7 @@ export function createApiClient(opts: {
     if (!isRecord(req) || !Array.isArray(req.items)) {
       throw new VaultApiError('invalid_request', 'Invalid classify request');
     }
+    if (llmBudgetExceeded) return { results: [] };
     const sourceItems: LlmClassifyItem[] = [];
     for (const item of req.items) {
       if (!isRecord(item)
@@ -489,7 +492,14 @@ export function createApiClient(opts: {
       if (!isSafeLlmClassifyRequest(request, platform)) {
         throw new VaultApiError('invalid_request', 'Invalid classify request');
       }
-      const raw = await requestJson('/v1/llm/classify', request);
+      let raw: unknown;
+      try {
+        raw = await requestJson('/v1/llm/classify', request);
+      } catch (error) {
+        if (!(error instanceof VaultApiError) || error.code !== 'llm_budget_exceeded') throw error;
+        llmBudgetExceeded = true;
+        break;
+      }
       const response = validateLlmResponse(raw);
       results.push(...response.results
         .filter((result) => result.index >= 0 && result.index < sourceChunk.length)
@@ -775,6 +785,8 @@ export interface SyncEngine {
     onProgress?: (done: number, total: number, path: string) => void,
     options?: SyncOperationOptions,
   ): Promise<RunResult>;
+  /** Retry removal of unpublished uploads without scanning or writing a manifest. */
+  cleanupPendingUploads(): Promise<void>;
   /** 復元。destDir 配下に元のパス構造（ドライブ文字は先頭ディレクトリ化）で書き出す */
   restore(destDir: string, filter?: RestoreFilter | RestoreOptions, asOf?: string | Date): Promise<RestoreResult>;
 }
@@ -800,10 +812,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   const multipartSleep = opts.multipartSleep ?? defaultSleep;
   let multipartProducerLocked = false;
   const multipartProducerWaiters: Array<() => void> = [];
-  // This queue lives for the engine's lifetime. Process loss requires a
-  // separate recovery mechanism for committed objects without a manifest reference.
-  // A null value means the key has never been sent in a manifest CAS.
-  const unpublished = new Map<string, number | null>();
   let previousRun = Promise.resolve();
 
   async function acquireMultipartProducer(): Promise<void> {
@@ -862,17 +870,50 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return references;
   }
 
-  async function cleanupUnpublished(keys: string[], { manifest, version }: LoadedManifest, failures: SyncFailure[]): Promise<void> {
+  async function cleanupUnpublished(
+    unpublished: Map<string, UnpublishedUploadState>,
+    keys: Iterable<string>,
+    { manifest, version }: LoadedManifest,
+    failures: SyncFailure[],
+  ): Promise<void> {
     const references = referencedKeys(manifest);
-    const unreferenced = keys.filter((key) => {
-      const baseVersion = unpublished.get(key);
-      if (baseVersion === undefined || (baseVersion !== null && version <= baseVersion)) return false;
-      if (!references.has(key)) return true;
-      unpublished.delete(key);
-      return false;
-    });
+    const unreferenced: string[] = [];
+    const unconfirmed: string[] = [];
+    for (const key of keys) {
+      const state = unpublished.get(key);
+      if (state === undefined || (typeof state === 'number' && version <= state)) continue;
+      if (references.has(key)) unpublished.delete(key);
+      else if (state === 'data-commit-pending') unconfirmed.push(key);
+      else unreferenced.push(key);
+    }
+    for (const batch of chunk(unconfirmed, API_URL_CHUNK_SIZE)) {
+      try {
+        // A delete may return success while an earlier data commit is still in flight.
+        // Settle the idempotent commit against the existing upload before deleting.
+        await opts.api.commit(batch, []);
+        for (const key of batch) unpublished.set(key, null);
+        unreferenced.push(...batch);
+      } catch (error) {
+        const message = `Upload cleanup deferred: ${errorText(error)}`;
+        for (const key of batch) failures.push({ path: key, error: message });
+      }
+    }
     const acknowledged = await flushDeleted(unreferenced, manifest, failures);
     for (const key of acknowledged) unpublished.delete(key);
+  }
+
+  function saveUnpublished(state: SyncState, unpublished: Map<string, UnpublishedUploadState>): Promise<void> {
+    return stateStore.save({ ...state, unpublishedUploads: [...unpublished] });
+  }
+
+  async function cleanupPendingUploads(): Promise<void> {
+    await enqueueRun(async () => {
+      const state = await stateStore.load();
+      const unpublished = new Map(state.unpublishedUploads);
+      if (!unpublished.size) return;
+      await cleanupUnpublished(unpublished, unpublished.keys(), await readManifest(), []);
+      await saveUnpublished(state, unpublished);
+    });
   }
 
   async function stageManifest(manifest: Manifest): Promise<string> {
@@ -973,7 +1014,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     loaded: LoadedManifest,
     applyChanges: (manifest: Manifest) => ManifestUpdate,
     update: ManifestUpdate,
-    uploadedKeys: ReadonlySet<string>,
+    beforeCommit: (baseVersion: number) => Promise<void>,
   ): Promise<{ update: ManifestUpdate; applied: boolean }> {
     let latest = loaded;
     for (let attempt = 1; attempt <= MAX_MANIFEST_CONFLICT_ATTEMPTS; attempt += 1) {
@@ -981,15 +1022,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         latest = await readManifest();
         update = applyChanges(latest.manifest);
       }
-      if (!update.changed) return { update, applied: false };
+      if (!update.changed) return { update: { ...update, manifest: latest.manifest }, applied: false };
       const stagingKey = await stageManifest(update.manifest);
-      if (uploadedKeys.size > 0) {
-        // A lost response may leave the CAS in flight until its base version is superseded.
-        const references = referencedKeys(update.manifest);
-        for (const key of uploadedKeys) {
-          if (references.has(key)) unpublished.set(key, latest.version);
-        }
-      }
+      await beforeCommit(latest.version);
       const result = await opts.api.commit([], [], { stagingKey, baseVersion: latest.version });
       if (result.manifest?.status === 'applied') return { update, applied: true };
       if (result.manifest?.status !== 'conflict') throw new Error('Manifest commit result is missing or invalid');
@@ -1267,15 +1302,19 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
   }
 
+  function enqueueRun<T>(operation: () => Promise<T>): Promise<T> {
+    const result = previousRun.then(() => withStateLock(operation));
+    previousRun = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   function run(
     candidates: Candidate[],
     onProgress?: (done: number, total: number, path: string) => void,
     options?: SyncOperationOptions,
   ): Promise<RunResult> {
     const scope = normalizedScope(options?.scope);
-    const result = previousRun.then(() => withStateLock(() => runSync(candidates, onProgress, scope)));
-    previousRun = result.then(() => undefined, () => undefined);
-    return result;
+    return enqueueRun(() => runSync(candidates, onProgress, scope));
   }
 
   async function runSync(
@@ -1286,6 +1325,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const failures: SyncFailure[] = [];
     const state = await stateStore.load();
     const knownPaths = new Set(state.knownPaths);
+    let unpublished = new Map(state.unpublishedUploads);
     const timestamp = now();
     const loaded = await readManifest();
     const baseManifest = loaded.manifest;
@@ -1293,11 +1333,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     if (state.recovered) {
       warnings.push(state.recoveryReason === 'invalid-json' ? 'state-recovered-invalid-json' : 'state-recovered-invalid-schema');
     }
-    if (unpublished.size > 0) await cleanupUnpublished([...unpublished.keys()], loaded, failures);
+    const unpublishedCount = unpublished.size;
+    if (unpublishedCount > 0) await cleanupUnpublished(unpublished, unpublished.keys(), loaded, failures);
     const acknowledged = await flushDeleted(baseManifest.pendingDeleted ?? [], baseManifest, failures);
     const backlogError = `Pending delete backlog still exceeds ${MAX_PENDING_DELETED} keys after recovery; retry sync to continue`;
     const pendingAfterFlush = (base: Manifest): string[] => (base.pendingDeleted ?? []).filter((key) => !acknowledged.has(key));
     if (pendingAfterFlush(baseManifest).length > MAX_PENDING_DELETED) {
+      if (unpublished.size !== unpublishedCount) await saveUnpublished(state, unpublished);
       warnings.push('pending-delete-limit');
       failures.push({ path: MANIFEST_OBJECT_KEY, error: backlogError });
       return { manifest: baseManifest, uploaded: 0, failed: failures, retainedVersionBytes: retainedVersionBytes(baseManifest), warnings };
@@ -1321,7 +1363,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         return { manifest: base, changed: false, deferred: true, backlogBlocked: true };
       }
       const manifest = cloneManifest(base);
-      const originalPending = base.pendingDeleted ?? [];
       let deferred = false;
       const retention = effectiveRetention(base);
       const changedPaths = new Set<string>();
@@ -1418,8 +1459,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       return {
         manifest,
         deferred,
-        changed: changedPaths.size > 0 || retention !== base.retentionDays || nextPending.length !== originalPending.length
-          || nextPending.some((key, index) => key !== originalPending[index]),
+        // Fold acknowledged pending deletions into the next substantive update.
+        changed: changedPaths.size > 0 || retention !== (base.retentionDays ?? 0),
       };
     }
 
@@ -1436,7 +1477,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       commitQueue = commitQueue.then(async () => {
         for (const batch of batches) {
           try {
+            // Persist before committing data. An interrupted commit may already have been applied.
+            const journal = new Map(unpublished);
+            for (const key of batch) journal.set(key, 'data-commit-pending');
+            await saveUnpublished(state, journal);
+            unpublished = journal;
             const result = await opts.api.commit(batch, []);
+            for (const key of batch) unpublished.set(key, null);
             for (const key of result.rejectedObjectKeys ?? []) unavailable.set(key, 'Uploaded object was rejected by the server');
             for (const key of result.missingObjectKeys ?? []) unavailable.set(key, 'Uploaded object is missing on the server');
           } catch (error) {
@@ -1449,7 +1496,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
     function recordUpload(key: string): void {
       uploadedThisRun.add(key);
-      unpublished.set(key, null);
       bufferedUploads.push(key);
       if (bufferedUploads.length === API_URL_CHUNK_SIZE) commitBufferedUploads();
       else commitTimer ??= setTimeout(commitBufferedUploads, UPLOAD_COMMIT_DELAY_MS);
@@ -1597,7 +1643,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
     let manifest = baseManifest;
     try {
-      const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest), uploadedThisRun);
+      const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest), async (baseVersion) => {
+        if (!replacements.size) return;
+        // A lost response can leave this CAS in flight while its base version remains current.
+        const attempted = [...replacements.values()].map(({ objectKey }) => objectKey);
+        const journal = new Map(unpublished);
+        for (const key of attempted) journal.set(key, baseVersion);
+        await saveUnpublished(state, journal);
+        unpublished = journal;
+      });
       manifest = outcome.update.manifest;
       if (outcome.update.deferred) warnings.push('pending-delete-limit');
       if (outcome.update.backlogBlocked) throw new Error(backlogError);
@@ -1615,17 +1669,17 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     } catch (error) {
       failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
     }
-    const cleanupKeys = [...uploadedThisRun].filter((key) => unpublished.get(key) === null);
+    const cleanupKeys = [...uploadedThisRun].filter((key) => unpublished.has(key));
     if (cleanupKeys.length > 0) {
       try {
         const latest = await readManifest();
-        await cleanupUnpublished(cleanupKeys, latest, failures);
+        await cleanupUnpublished(unpublished, cleanupKeys, latest, failures);
       } catch (error) {
         failures.push({ path: MANIFEST_OBJECT_KEY, error: `Upload cleanup deferred: ${errorText(error)}` });
       }
     }
     try {
-      await stateStore.save({ version: 1, knownPaths: [...knownPaths].sort(), updatedAt: timestamp.toISOString() });
+      await saveUnpublished({ version: 1, knownPaths: [...knownPaths].sort(), updatedAt: timestamp.toISOString() }, unpublished);
     } catch {
       failures.push({ path: '<sync-state>', error: 'Sync state save failed' });
     }
@@ -1798,5 +1852,5 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return { restored, ...(errors.length > 0 ? { errors } : {}), ...(skipped.length > 0 ? { skipped } : {}) };
   }
 
-  return { plan, run, restore };
+  return { plan, run, restore, cleanupPendingUploads };
 }
