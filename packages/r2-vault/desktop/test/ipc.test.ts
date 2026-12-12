@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { VaultServiceError } from 'r2-vault-client';
 import type { AccountInfo, DesktopBridge, VaultConfig, VaultService } from 'r2-vault-client';
-import { PAID_PLAN_IDS, PLAN_LLM_MONTHLY_BUDGET_MICROUSD, PLAN_MONTHLY_SYNC_LIMIT, PLAN_QUOTA_BYTES, type PlanId } from 'r2-vault-contracts';
+import { llmMonthlyBudgetMicroUsd, PAID_PLAN_IDS, PLAN_MONTHLY_SYNC_LIMIT, PLAN_QUOTA_BYTES, type PlanId } from 'r2-vault-contracts';
 import { IPC_EVENT_CHANNEL, registerIpc } from '../src/main/ipc.js';
 
 vi.mock('electron', () => ({
@@ -25,7 +25,7 @@ beforeAll(async () => {
   bridge = vi.mocked(contextBridge.exposeInMainWorld).mock.calls[0]![1] as DesktopBridge;
 });
 
-function accountForPlan(plan: PlanId, syncsUsedThisMonth: number): AccountInfo {
+function accountForPlan(plan: PlanId, syncsUsedThisMonth: number, aiAddon = false): AccountInfo {
   return {
     userId: 'user',
     email: 'user@example.invalid',
@@ -35,7 +35,8 @@ function accountForPlan(plan: PlanId, syncsUsedThisMonth: number): AccountInfo {
     limits: {
       monthlySyncLimit: PLAN_MONTHLY_SYNC_LIMIT[plan],
       syncsUsedThisMonth,
-      llmEnabled: PLAN_LLM_MONTHLY_BUDGET_MICROUSD[plan] > 0,
+      aiAddon,
+      llmEnabled: llmMonthlyBudgetMicroUsd(plan, aiAddon) > 0,
     },
   };
 }
@@ -72,6 +73,7 @@ async function makeHarness(serviceOverrides: Partial<VaultService> = {}) {
     restoreKeyFromPhrase: vi.fn(async () => {}),
     getAccount: vi.fn(async () => accountForPlan('free', 0)),
     getBillingUrl: vi.fn(async () => 'https://example.invalid/billing'),
+    setAiAddon: vi.fn(async (enabled: boolean) => ({ aiAddon: enabled })),
     deleteAccount: vi.fn(async () => {}),
     plan: vi.fn(async (options?: Parameters<VaultService['plan']>[0]) => {
       options?.onProgress?.({ phase: 'scan', done: 1, total: 1 });
@@ -152,6 +154,8 @@ describe('registerIpc', () => {
     });
     expect(exposeInMainWorld).toHaveBeenCalledExactlyOnceWith('r2vault', expect.objectContaining({
       getAccount: expect.any(Function),
+      getBillingUrl: expect.any(Function),
+      setAiAddon: expect.any(Function),
     }));
   });
 
@@ -223,6 +227,34 @@ describe('registerIpc', () => {
     harness.registered.dispose();
   });
 
+  it.each([true, false])('passes checkout with aiAddon=%s through preload to the service', async (aiAddon) => {
+    const harness = await makeHarness();
+    await expect(connectPreload(harness).getBillingUrl('checkout', 'plus', { aiAddon }))
+      .resolves.toBe('https://example.invalid/billing');
+    expect(harness.service.getBillingUrl).toHaveBeenCalledExactlyOnceWith('checkout', 'plus', { aiAddon });
+    harness.registered.dispose();
+  });
+
+  it('accepts checkout options without an AI selection', async () => {
+    const harness = await makeHarness();
+    await expect(connectPreload(harness).getBillingUrl('checkout', 'pro', {})).resolves.toBe('https://example.invalid/billing');
+    expect(harness.service.getBillingUrl).toHaveBeenCalledExactlyOnceWith('checkout', 'pro', {});
+    harness.registered.dispose();
+  });
+
+  it('rejects invalid checkout options and prevents adding AI through the portal', async () => {
+    const harness = await makeHarness();
+    const invalid = { ok: false, error: { code: 'invalid_input' } };
+    for (const options of [null, true, [], new Date(), new Map(), { aiAddon: 'false' }, { aiAddon: null }, { aiAddon: true, plan: 'pro' }]) {
+      await expect(harness.invoke('getBillingUrl', 'checkout', 'plus', options)).resolves.toMatchObject(invalid);
+    }
+    await expect(harness.invoke('getBillingUrl', 'checkout', 'free', { aiAddon: true })).resolves.toMatchObject(invalid);
+    await expect(harness.invoke('getBillingUrl', 'checkout', 'plus', {}, true)).resolves.toMatchObject(invalid);
+    await expect(harness.invoke('getBillingUrl', 'portal', undefined, { aiAddon: true })).resolves.toMatchObject(invalid);
+    expect(harness.service.getBillingUrl).not.toHaveBeenCalled();
+    harness.registered.dispose();
+  });
+
   it.each(['free', 'basic', undefined, null, 'unknown'])('rejects checkout for %s at the IPC boundary', async (plan) => {
     const harness = await makeHarness();
     await expect(harness.invoke('getBillingUrl', 'checkout', plan)).resolves.toMatchObject({
@@ -239,17 +271,62 @@ describe('registerIpc', () => {
     harness.registered.dispose();
   });
 
+  it.each([true, false])('passes setAiAddon(%s) once and returns the subscription state through preload', async (enabled) => {
+    const harness = await makeHarness();
+    await expect(connectPreload(harness).setAiAddon(enabled)).resolves.toEqual({ aiAddon: enabled });
+    expect(harness.service.setAiAddon).toHaveBeenCalledExactlyOnceWith(enabled);
+    harness.registered.dispose();
+    expect(harness.handlers.has('r2-vault:invoke:setAiAddon')).toBe(false);
+  });
+
+  it('rejects malformed arguments and foreign senders before changing the AI subscription', async () => {
+    const harness = await makeHarness();
+    const invalid = { ok: false, error: { code: 'invalid_input' } };
+    for (const args of [[], [undefined], [null], [1], ['false'], [{ enabled: true }], [true, false]]) {
+      await expect(harness.invoke('setAiAddon', ...args)).resolves.toMatchObject(invalid);
+    }
+    const handler = harness.handlers.get('r2-vault:invoke:setAiAddon')!;
+    await expect(handler({ ...harness.event, sender: {} }, true)).resolves.toMatchObject(invalid);
+    harness.mainFrame.detached = true;
+    await expect(connectPreload(harness).setAiAddon(false)).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(harness.service.setAiAddon).not.toHaveBeenCalled();
+    harness.registered.dispose();
+  });
+
+  it.each(['plan_not_allowed', 'subscription_inactive', 'network'] as const)('passes AI subscription error %s through preload once', async (code) => {
+    const message = 'AI 分類オプションの変更に失敗しました。';
+    const setAiAddon = vi.fn(async () => { throw new VaultServiceError(code, message); });
+    const harness = await makeHarness({ setAiAddon });
+    await expect(connectPreload(harness).setAiAddon(true)).rejects.toEqual({ name: 'VaultServiceError', code, message });
+    expect(setAiAddon).toHaveBeenCalledExactlyOnceWith(true);
+    harness.registered.dispose();
+  });
+
   it.each([
     ['free', 0, 1, false],
     ['free', 1, 1, false],
     ['plus', 1, null, false],
+    ['plus', 1, null, true],
+    ['pro', 1, null, false],
     ['pro', 1, null, true],
+    ['ultra', 1, null, false],
     ['ultra', 1, null, true],
-  ] as const)('returns %s account limits after %i syncs through preload', async (plan, used, limit, llmEnabled) => {
-    const harness = await makeHarness({ getAccount: async () => accountForPlan(plan, used) });
+  ] as const)('returns %s limits after %i syncs (limit %s, aiAddon=%s) through preload', async (plan, used, limit, aiAddon) => {
+    const harness = await makeHarness({ getAccount: async () => accountForPlan(plan, used, aiAddon) });
     await expect(connectPreload(harness).getAccount()).resolves.toMatchObject({
       plan,
-      limits: { monthlySyncLimit: limit, syncsUsedThisMonth: used, llmEnabled },
+      limits: { monthlySyncLimit: limit, syncsUsedThisMonth: used, aiAddon, llmEnabled: aiAddon },
+    });
+    harness.registered.dispose();
+  });
+
+  it('keeps AI subscription and current availability distinct when payment is overdue', async () => {
+    const account = accountForPlan('plus', 0, true);
+    account.subscriptionStatus = 'past_due';
+    account.limits.llmEnabled = false;
+    const harness = await makeHarness({ getAccount: async () => account });
+    await expect(connectPreload(harness).getAccount()).resolves.toMatchObject({
+      limits: { aiAddon: true, llmEnabled: false },
     });
     harness.registered.dispose();
   });

@@ -18,13 +18,14 @@ import {
   type RunResult as CoreRunResult,
 } from 'r2-vault-core';
 import type {
+  AiAddonRequest,
   ApiErrorCode,
   AuthRequest,
   AuthResponse,
+  CheckoutRequest,
   Classification,
   FileEntry,
   MeResponse,
-  PaidPlanId,
   PlanId,
   SyncPlanItem,
   Verdict,
@@ -32,6 +33,7 @@ import type {
 import type { SecretStore } from './key-store.js';
 import {
   hasReachedMonthlySyncLimit,
+  isCheckoutOptions,
   VaultServiceError,
   type AccountInfo,
   type BackupResult,
@@ -60,6 +62,7 @@ const SUBSCRIPTION_STATUSES = ['none', 'trialing', 'active', 'past_due', 'cancel
 const DEFAULT_ACCOUNT_LIMITS: MeResponse['limits'] = {
   monthlySyncLimit: null,
   syncsUsedThisMonth: 0,
+  aiAddon: false,
   llmEnabled: false,
 };
 
@@ -222,9 +225,9 @@ function masterKeyName(userId: string): `master-key-${string}` {
   return `${MASTER_KEY_PREFIX}${userId}`;
 }
 
-type AccountResponse = Omit<AccountInfo, 'plan' | 'limits' | 'legacyPlan'> & {
+type AccountResponse = Omit<MeResponse, 'plan' | 'limits'> & {
   plan: PlanId | 'basic' | null;
-  limits?: AccountInfo['limits'];
+  limits?: Omit<MeResponse['limits'], 'aiAddon'> & { aiAddon?: boolean };
 };
 
 function isValidMe(value: unknown): value is AccountResponse {
@@ -243,13 +246,16 @@ function isValidMe(value: unknown): value is AccountResponse {
     || (Number.isSafeInteger(value.limits.monthlySyncLimit) && (value.limits.monthlySyncLimit as number) >= 0);
   return validSyncLimit
     && Number.isSafeInteger(value.limits.syncsUsedThisMonth) && (value.limits.syncsUsedThisMonth as number) >= 0
+    && (value.limits.aiAddon === undefined || typeof value.limits.aiAddon === 'boolean')
     && typeof value.limits.llmEnabled === 'boolean';
 }
 
 function normalizeMe(value: unknown): AccountInfo | undefined {
   if (!isValidMe(value)) return undefined;
   const { plan, limits, userId, email, subscriptionStatus, usage } = value;
-  if (limits !== undefined && plan !== 'basic') return { userId, email, plan, subscriptionStatus, usage, limits };
+  if (limits !== undefined && plan !== 'basic') {
+    return { userId, email, plan, subscriptionStatus, usage, limits: { ...limits, aiAddon: limits.aiAddon ?? false } };
+  }
   const normalizedPlan = plan === 'basic' ? 'plus' : plan === 'plus' ? 'pro' : plan === 'pro' ? 'ultra' : plan;
   return { userId, email, plan: normalizedPlan, subscriptionStatus, usage, limits: { ...DEFAULT_ACCOUNT_LIMITS }, legacyPlan: plan };
 }
@@ -340,7 +346,9 @@ function errorFromHttp(status: number, body: unknown, authEndpoint = false, acco
 }
 
 async function parseJsonResponse(response: Response): Promise<unknown> {
-  const text = await response.text();
+  const text = await response.text().catch(() => {
+    throw new VaultServiceError('network', 'サーバーに接続できませんでした。');
+  });
   if (text.trim() === '') return undefined;
   try {
     return JSON.parse(text) as unknown;
@@ -606,7 +614,11 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     for (let attempt = 0; ; attempt += 1) {
       let response: Response;
       try {
-        response = await fetchWithTimeout(`${apiUrl}${path}`, { method, headers, ...(serialized === undefined ? {} : { body: serialized }) });
+        response = await fetchWithTimeout(`${apiUrl}${path}`, {
+          method, headers, body: serialized,
+          // 307/308 で課金 POST が再送されるのも防ぐ。
+          redirect: method === 'POST' && !retry ? 'error' : 'follow',
+        });
       } catch (error) {
         if (signal?.aborted || isAbortError(error)) throw cancelledError();
         if (!retry || attempt >= REQUEST_RETRIES) throw new VaultServiceError('network', 'サーバーに接続できませんでした。');
@@ -619,25 +631,26 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     }
   }
 
-  async function authenticatedRequest(
+  async function authenticatedJson(
     path: string,
-    method: 'GET' | 'POST' | 'DELETE',
+    method: 'GET' | 'POST',
     body?: unknown,
     signal?: AbortSignal,
     tokenOverride?: string,
-  ): Promise<Response> {
+  ): Promise<unknown> {
     const token = tokenOverride ?? await tokenValue();
     if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
     const config = await getConfigInternal();
-    const response = await request(config.apiUrl, path, method, body, token, true, signal);
-    if (response.status === 401 && path !== '/v1/account') throw new VaultServiceError('not_signed_in', 'ログインし直してください。');
-    return response;
+    // Checkout 作成・契約変更は、応答を失ってもサーバー側で完了している可能性がある。
+    const retry = method === 'GET' || path === '/v1/billing/portal';
+    const response = await request(config.apiUrl, path, method, body, token, retry, signal);
+    if (response.status === 401) throw new VaultServiceError('not_signed_in', 'ログインし直してください。');
+    if (!response.ok) throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined));
+    return parseJsonResponse(response);
   }
 
   async function readAccount(signal?: AbortSignal, tokenOverride?: string): Promise<AccountInfo> {
-    const response = await authenticatedRequest('/v1/me', 'GET', undefined, signal, tokenOverride);
-    if (!response.ok) throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined));
-    const value = await parseJsonResponse(response);
+    const value = await authenticatedJson('/v1/me', 'GET', undefined, signal, tokenOverride);
     const account = normalizeMe(value);
     if (account === undefined) throw internalError();
     return account;
@@ -1082,14 +1095,19 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     async getAccount() {
       return readAccount();
     },
-    async getBillingUrl(kind, plan) {
+    async getBillingUrl(kind, plan, opts) {
       if (kind !== 'checkout' && kind !== 'portal') throw invalidInput();
-      if (kind === 'checkout' && (plan === undefined || !PAID_PLAN_IDS.includes(plan as PaidPlanId))) throw invalidInput();
+      if (plan !== undefined && !PAID_PLAN_IDS.includes(plan)) throw invalidInput();
+      let body: CheckoutRequest | Record<string, never> = {};
+      if (kind === 'checkout') {
+        if (plan === undefined) throw invalidInput();
+        if (opts !== undefined && !isCheckoutOptions(opts)) throw invalidInput();
+        body = { plan, aiAddon: opts?.aiAddon ?? false };
+      } else if (opts !== undefined) {
+        throw invalidInput();
+      }
       const path = kind === 'checkout' ? '/v1/billing/checkout' : '/v1/billing/portal';
-      const body = kind === 'checkout' ? { plan } : {};
-      const response = await authenticatedRequest(path, 'POST', body);
-      if (!response.ok) throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined));
-      const value = await parseJsonResponse(response);
+      const value = await authenticatedJson(path, 'POST', body);
       if (!isRecord(value) || typeof value.url !== 'string') throw internalError();
       let url: URL;
       try {
@@ -1099,6 +1117,13 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       }
       if (url.protocol !== 'https:' || url.username !== '' || url.password !== '') throw internalError();
       return url.toString();
+    },
+    async setAiAddon(enabled) {
+      if (typeof enabled !== 'boolean') throw invalidInput();
+      const body: AiAddonRequest = { enabled };
+      const value = await authenticatedJson('/v1/billing/ai-addon', 'POST', body);
+      if (!isRecord(value) || typeof value.aiAddon !== 'boolean') throw internalError();
+      return { aiAddon: value.aiAddon };
     },
     async deleteAccount(password) {
       if (operationLocked) throw new VaultServiceError('busy', '別の処理が実行中です。');

@@ -1,5 +1,5 @@
 // 司令塔が管理する共通仕様。CLI・デスクトップ・client 実装はこの型だけに依存する。変更が必要なら報告に書くこと。
-import type { MeResponse, PaidPlanId, PlanId, RetentionDays, SyncPlanItem, Verdict } from 'r2-vault-contracts';
+import type { AiAddonResponse, CheckoutRequest, MeResponse, PaidPlanId, PlanId, RetentionDays, SyncPlanItem, Verdict } from 'r2-vault-contracts';
 
 /** 保存先ディレクトリ配下のファイルに永続化される設定（秘密情報は含めない） */
 export interface VaultConfig {
@@ -28,19 +28,26 @@ export interface SessionInfo {
   email: string;
 }
 
-export interface AccountInfo extends Omit<MeResponse, 'limits'> {
+export interface AccountInfo extends MeResponse {
   /** プラン改定前の応答に含まれる元のプラン名。料金は不明。 */
   legacyPlan?: PlanId | 'basic' | null;
-  limits: {
-    monthlySyncLimit: number | null;
-    syncsUsedThisMonth: number;
-    llmEnabled: boolean;
-  };
 }
 
 export function hasReachedMonthlySyncLimit({ plan, limits }: Pick<AccountInfo, 'plan' | 'limits'>): boolean {
   const limit = limits.monthlySyncLimit;
   return plan === 'free' && limit !== null && limit > 0 && limits.syncsUsedThisMonth >= limit;
+}
+
+export type CheckoutOptions = Pick<CheckoutRequest, 'aiAddon'>;
+
+/** IPC と直接呼び出しの両方で、明示された真偽値だけを課金オプションとして受け取る。 */
+export function isCheckoutOptions(value: unknown): value is CheckoutOptions {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  if (Object.keys(value).some((key) => key !== 'aiAddon')) return false;
+  return !('aiAddon' in value)
+    || (Object.hasOwn(value, 'aiAddon') && (value.aiAddon === undefined || typeof value.aiAddon === 'boolean'));
 }
 
 export type BackupPhase = 'scan' | 'classify' | 'upload' | 'commit' | 'done';
@@ -155,8 +162,10 @@ export interface VaultService {
   /** 別端末など: 既存のフレーズから鍵を復元して保存する（妥当性チェックあり） */
   restoreKeyFromPhrase(phrase: string): Promise<void>;
   getAccount(): Promise<AccountInfo>;
-  /** Stripe の Checkout / カスタマーポータルのURLを返す（開くのは呼び出し側） */
-  getBillingUrl(kind: 'checkout' | 'portal', plan?: PaidPlanId): Promise<string>;
+  /** Stripe の URL を返す。AI 分類の同時申込は Checkout のみで、既定はオフ。 */
+  getBillingUrl(kind: 'checkout' | 'portal', plan?: PaidPlanId, opts?: CheckoutOptions): Promise<string>;
+  /** 既存の有料契約に AI 分類を追加・解除し、サーバーが返した契約状態を返す。 */
+  setAiAddon(enabled: boolean): Promise<AiAddonResponse>;
   /** 退会: パスワードで再認証し、全データを削除する。成功したらローカルのログイン状態・鍵も消す */
   deleteAccount(password: string): Promise<void>;
 
