@@ -68,6 +68,7 @@ interface FakeServer {
   uploadedKeys: Set<string>;
   finalizedKeys: Set<string>;
   readonly commitCalls: number;
+  llmControl: { verdict: 'keep' | 'skip' };
 }
 
 interface FakeServerOptions {
@@ -82,6 +83,7 @@ function createFakeServer(token: string, userId: string, email: string, options:
   const llmRequests: unknown[] = [];
   const uploadedKeys = new Set<string>();
   const finalizedKeys = new Set<string>();
+  const llmControl = { verdict: 'keep' as 'keep' | 'skip' };
   const adoptions = new Map<number, string>();
   const quotaBytes = options.account?.quotaBytes ?? 1024 * 1024;
   let manifestVersion = 0;
@@ -139,13 +141,14 @@ function createFakeServer(token: string, userId: string, email: string, options:
         options.llmErrorCode === 'llm_budget_exceeded' ? 429 : 403,
       );
       const request = parsed as { items: Array<{ ext: string; size: number; parentDir: string }> };
-      return jsonResponse({ results: request.items.map((_item, index) => ({ index, verdict: 'keep', confidence: 0.99 })) });
+      return jsonResponse({ results: request.items.map((_item, index) => ({ index, verdict: llmControl.verdict, confidence: 0.99 })) });
     }
     if (url.pathname === '/v1/storage/download-urls') {
       const request = parsed as { objectKeys: string[] };
       return jsonResponse({
         manifestVersion,
         manifestDeletionEpoch: deletionEpoch,
+        serverTime: new Date().toISOString(),
         urls: request.objectKeys.flatMap((key) => objects.has(key)
           ? [{ objectKey: key, url: `${base}${encodeURIComponent(key)}`, expiresAt: new Date(Date.now() + 60_000).toISOString() }]
           : []),
@@ -214,6 +217,7 @@ function createFakeServer(token: string, userId: string, email: string, options:
     uploadedKeys,
     finalizedKeys,
     get commitCalls() { return commitCalls; },
+    llmControl,
   };
 }
 
@@ -782,6 +786,44 @@ describe('createVaultService', () => {
     expect(server.llmRequests).toHaveLength(llmEnabled ? 2 : 0);
     expect(result).toMatchObject({ uploaded: 1, failed: [] });
     expect(server.manifestVersion).toBe(1);
+  });
+
+  it.skipIf(!supportedPlatform)('passes an LLM-skipped existing backup to sync and still preserves its current contents', async () => {
+    const root = await tempDirectory();
+    const scanRoot = join(process.cwd(), 'test', `llm-reskip-${randomUUID()}`);
+    tempDirs.push(scanRoot);
+    await mkdir(join(scanRoot, 'unclassified'), { recursive: true });
+    const filePath = join(scanRoot, 'unclassified', 'fixture.blob');
+    await writeFile(filePath, 'original classified fixture');
+    const email = 'llm-reskip@example.invalid';
+    const server = createFakeServer(randomBytes(32).toString('base64url'), randomBytes(12).toString('hex'), email, {
+      account: {
+        plan: 'plus', includeLimits: true, subscriptionStatus: 'active',
+        limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, aiAddon: true, llmEnabled: true },
+      },
+    });
+    const service = createVaultService({
+      dataDir: join(root, 'data'),
+      secrets: memorySecrets(),
+      defaultApiUrl: 'https://api.test',
+      homeDir: join(root, 'home'),
+      platform: process.platform as 'win32' | 'darwin',
+      fetch: server.fetch,
+    });
+    await service.updateConfig({ roots: [scanRoot] });
+    await service.signUp({ email, password: 'Dummy-pass-123!' });
+    const setup = await service.beginKeySetup();
+    await service.confirmRecoveryPhrase(setup.recoveryPhrase);
+    await expect(service.backup()).resolves.toMatchObject({ uploaded: 1, failed: [] });
+
+    server.llmControl.verdict = 'skip';
+    await writeFile(filePath, 'changed after LLM reclassification');
+    const result = await service.backup();
+    expect(result).toMatchObject({ uploaded: 1, failed: [] });
+    const destDir = join(root, 'restore-after-reskip');
+    await expect(service.restore({ destDir })).resolves.toMatchObject({ restored: 1, errors: [] });
+    const [restored] = await listFiles(destDir);
+    expect(await readFile(restored!, 'utf8')).toBe('changed after LLM reclassification');
   });
 
   it.skipIf(!supportedPlatform)('splits a budget-rejected batch down to one item, then stops asking the LLM across scan batches', async () => {

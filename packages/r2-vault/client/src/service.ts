@@ -840,9 +840,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         verdicts[classification.verdict] += 1;
         if (classification.verdict === 'skip') {
           skipReasons.set(classification.reason, (skipReasons.get(classification.reason) ?? 0) + 1);
-        } else {
-          candidates.push({ entry, classification });
         }
+        candidates.push({ entry, classification });
         if (classification.verdict === 'review') {
           largestReview.push({ path: entry.path, size: entry.size });
           largestReview.sort((left, right) => right.size - left.size || left.path.localeCompare(right.path));

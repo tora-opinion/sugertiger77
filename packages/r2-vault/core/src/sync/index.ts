@@ -72,8 +72,14 @@ const MAX_LLM_CLASSIFY_REQUESTS_PER_CALL = 64;
 // 分類器は classify() 全体を 30 秒で打ち切り、結果を捨てる。その手前で新しい問い合わせを止め、
 // 取れた分だけ返すことで、使われない分類に月間予算を使わない。
 const LLM_CLASSIFY_DEADLINE_MS = 25_000;
+const CLOCK_SKEW_TOLERANCE_MS = 10 * 60 * 1000;
 
-export type DownloadUrlMap = Map<string, string> & { manifestVersion: number; manifestDeletionEpoch?: number };
+export type DownloadUrlMap = Map<string, string> & {
+  manifestVersion: number;
+  manifestDeletionEpoch?: number;
+  /** API が返したサーバー時刻（epoch ms）。古いサーバーまたはテスト用偽物では省略されることがある */
+  serverTimeMs?: number;
+};
 export type ManifestCommitRequest = NonNullable<CommitRequest['manifest']> & Pick<PendingManifest, 'deletionEpoch'>;
 interface DownloadApiResponse extends DownloadUrlsResponse {
   manifestVersion: number;
@@ -271,7 +277,13 @@ export function createApiClient(opts: {
   const baseUrl = opts.baseUrl.replace(/\/+$/, '');
   let llmBudgetExceeded = false;
 
-  async function requestJson(urlPath: string, body: unknown, allowEmpty = false, allowPartialRejection = false): Promise<unknown> {
+  async function requestJson(
+    urlPath: string,
+    body: unknown,
+    allowEmpty = false,
+    allowPartialRejection = false,
+    observeResponse?: (response: Response) => void,
+  ): Promise<unknown> {
     const url = `${baseUrl}${urlPath}`;
     const serialized = JSON.stringify(body);
     for (let attempt = 0; ; attempt += 1) {
@@ -294,6 +306,7 @@ export function createApiClient(opts: {
       }
 
       if (response.ok) {
+        observeResponse?.(response);
         let text: string;
         try {
           text = await response.text();
@@ -356,15 +369,21 @@ export function createApiClient(opts: {
     const merged = new Map<string, string>();
     let manifestVersion = 0;
     let manifestDeletionEpoch: number | undefined;
+    let serverTimeMs: number | undefined;
     for (let start = 0; start < objectKeys.length; start += API_URL_CHUNK_SIZE) {
       const request: DownloadUrlsRequest = { objectKeys: objectKeys.slice(start, start + API_URL_CHUNK_SIZE) };
-      const raw = await requestJson('/v1/storage/download-urls', request);
+      const raw = await requestJson('/v1/storage/download-urls', request, false, false, (httpResponse) => {
+        const headerTime = Date.parse(httpResponse.headers.get('date') ?? '');
+        if (Number.isFinite(headerTime)) serverTimeMs ??= headerTime;
+      });
       const response = assertApiResponse<DownloadApiResponse>(raw, 'download-urls');
       if (!Number.isSafeInteger(response.manifestVersion) || response.manifestVersion < 0
         || (response.manifestDeletionEpoch !== undefined
-          && (!Number.isSafeInteger(response.manifestDeletionEpoch) || response.manifestDeletionEpoch < 0))) {
+          && (!Number.isSafeInteger(response.manifestDeletionEpoch) || response.manifestDeletionEpoch < 0))
+        || (response.serverTime !== undefined && !Number.isFinite(Date.parse(response.serverTime)))) {
         throw new VaultApiError('internal', 'Malformed download-urls response');
       }
+      if (response.serverTime !== undefined) serverTimeMs = Date.parse(response.serverTime);
       manifestVersion = response.manifestVersion;
       manifestDeletionEpoch = response.manifestDeletionEpoch;
       for (const result of validateUrlResponse(response, 'download-urls')) merged.set(result.objectKey, result.url);
@@ -372,6 +391,7 @@ export function createApiClient(opts: {
     const result = merged as DownloadUrlMap;
     result.manifestVersion = manifestVersion;
     result.manifestDeletionEpoch = manifestDeletionEpoch;
+    if (serverTimeMs !== undefined) result.serverTimeMs = serverTimeMs;
     return result;
   }
 
@@ -591,14 +611,15 @@ type FileSnapshot = { size: number; mtimeMs: number; ctimeMs: number; ino: numbe
 type HashedFile = { sha256: string; size: number; mtimeMs: number; cipherSize: number; snapshot: FileSnapshot };
 type InternalPlan = { items: SyncPlanItem[]; hashes: Map<string, HashedFile>; hashErrors: Map<string, string> };
 type SyncFailure = { path: string; error: string };
-type LoadedManifest = { manifest: Manifest; version: number; deletionEpoch?: number };
+type LoadedManifest = { manifest: Manifest; version: number; deletionEpoch?: number; serverTimeMs?: number };
+type SyncClock = { now: () => Date; expiryEnabled: boolean; skewed: boolean; serverTimeMissing: boolean };
 type ManifestUpdate = { manifest: Manifest; changed: boolean; deferred: boolean; backlogBlocked?: true };
 export type RunResult = {
   manifest: Manifest;
   uploaded: number;
   failed: SyncFailure[];
   retainedVersionBytes: number;
-  warnings?: Array<'pending-delete-limit' | 'state-recovered-invalid-json' | 'state-recovered-invalid-schema'>;
+  warnings?: Array<'pending-delete-limit' | 'state-recovered-invalid-json' | 'state-recovered-invalid-schema' | 'deletion-paused-untrusted-clock'>;
 };
 export type RestoreFilter = (path: string) => boolean;
 export type RestoreOptions = { filter?: RestoreFilter; asOf?: string | Date };
@@ -765,14 +786,27 @@ function chunk<T>(values: T[], size: number): T[][] {
   return result;
 }
 
-function targetCandidates(candidates: Candidate[]): Map<string, FileEntry> {
+function targetCandidates(candidates: Candidate[], manifest?: Manifest): Map<string, FileEntry> {
   const targets = new Map<string, FileEntry>();
   for (const candidate of candidates) {
-    if (candidate.classification.verdict === 'keep' || candidate.classification.verdict === 'review') {
+    const backedUp = manifest?.entries[candidate.entry.path] !== undefined;
+    if (candidate.classification.verdict === 'keep' || candidate.classification.verdict === 'review'
+      || (candidate.classification.verdict === 'skip' && candidate.classification.reason === 'llm' && backedUp)) {
       targets.set(candidate.entry.path, candidate.entry);
     }
   }
   return targets;
+}
+
+/** 明示的なユーザー除外以外の skip は「存在するが今回の対象外」。実ファイルを消えたものとして扱わない。 */
+function preservedSkippedCandidates(candidates: Candidate[], targets: ReadonlyMap<string, FileEntry>): Map<string, FileEntry> {
+  const preserved = new Map<string, FileEntry>();
+  for (const candidate of candidates) {
+    if (candidate.classification.verdict === 'skip' && candidate.classification.reason !== 'user-rule' && !targets.has(candidate.entry.path)) {
+      preserved.set(candidate.entry.path, candidate.entry);
+    }
+  }
+  return preserved;
 }
 
 // On an empty vault the entire plan consists of new files. Hash the effective
@@ -867,6 +901,20 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
   const multipartProducerWaiters: Array<() => void> = [];
   let previousRun = Promise.resolve();
 
+  function syncClock(localStart: Date, serverTimeMs: number | undefined): SyncClock {
+    if (serverTimeMs === undefined || !Number.isFinite(serverTimeMs)) {
+      return { now, expiryEnabled: false, skewed: false, serverTimeMissing: true };
+    }
+    const offsetMs = serverTimeMs - localStart.getTime();
+    const skewed = Math.abs(offsetMs) > CLOCK_SKEW_TOLERANCE_MS;
+    return {
+      now: () => new Date(now().getTime() + offsetMs),
+      expiryEnabled: !skewed,
+      skewed,
+      serverTimeMissing: false,
+    };
+  }
+
   async function acquireMultipartProducer(): Promise<void> {
     if (multipartProducerLocked) await new Promise<void>((resolve) => multipartProducerWaiters.push(resolve));
     multipartProducerLocked = true;
@@ -898,12 +946,17 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const download = await opts.api.downloadUrls([MANIFEST_OBJECT_KEY]);
     const manifestVersion = download.manifestVersion;
     const deletionEpoch = download.manifestDeletionEpoch;
+    const serverTimeMs = typeof download.serverTimeMs === 'number' && Number.isFinite(download.serverTimeMs)
+      ? download.serverTimeMs
+      : undefined;
     if (!Number.isSafeInteger(manifestVersion) || manifestVersion < 0) {
       throw new Error('Invalid remote manifest version');
     }
     const url = download.get(MANIFEST_OBJECT_KEY);
     if (url === undefined) {
-      if (manifestVersion === 0) return { manifest: emptyManifest(now()), version: 0, deletionEpoch };
+      if (manifestVersion === 0) {
+        return { manifest: emptyManifest(new Date(serverTimeMs ?? now().getTime())), version: 0, deletionEpoch, serverTimeMs };
+      }
       throw new Error('Remote manifest download URL is missing');
     }
     if (typeof url !== 'string' || url.trim().length === 0) throw new Error('Invalid remote manifest download URL');
@@ -912,7 +965,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const encrypted = new Uint8Array(await response.arrayBuffer());
     const decrypted = await opts.crypto.decryptJson<unknown>(opts.key, encrypted);
     const manifest = validateManifest(decrypted);
-    return { manifest, version: manifestVersion, deletionEpoch };
+    return { manifest, version: manifestVersion, deletionEpoch, serverTimeMs };
   }
 
   function referencedKeys(manifest: Manifest): Set<string> {
@@ -989,8 +1042,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     });
   }
 
-  async function stageManifest(manifest: Manifest): Promise<string> {
-    manifest.generatedAt = now().toISOString();
+  async function stageManifest(manifest: Manifest, clockNow: () => Date = now): Promise<string> {
+    manifest.generatedAt = clockNow().toISOString();
     const encrypted = await opts.crypto.encryptJson(opts.key, manifest);
     const stagingKey = `manifest-${randomBytes(18).toString('base64url')}.enc`;
     const urls = await opts.api.uploadUrls([{ objectKey: stagingKey, size: encrypted.byteLength }]);
@@ -1012,11 +1065,16 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return configuredRetention ?? manifest.retentionDays ?? 0;
   }
 
-  function missingAction(entry: ManifestEntry, retention: RetentionDays, timestamp: Date): 'mark-missing' | 'delete-expired' {
+  function missingAction(
+    entry: ManifestEntry,
+    retention: RetentionDays,
+    timestamp: Date,
+    expiryEnabled = true,
+  ): 'mark-missing' | 'delete-expired' {
     const grace = Math.max(graceDays ?? (retention || 30), retention);
     const elapsed = entry.missingSince === undefined ? Number.NaN
       : timestamp.getTime() - requireIso8601TimestampMs(entry.missingSince, 'missingSince');
-    return elapsed >= grace * 86_400_000 ? 'delete-expired' : 'mark-missing';
+    return expiryEnabled && elapsed >= grace * 86_400_000 ? 'delete-expired' : 'mark-missing';
   }
 
   function normalizedScope(scope: SyncScope | undefined): SyncScope | undefined {
@@ -1088,6 +1146,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     applyChanges: (manifest: Manifest) => ManifestUpdate,
     update: ManifestUpdate,
     beforeCommit: (operation: ManifestCommitRequest) => Promise<void>,
+    clockNow: () => Date,
+    onConflict?: (latest: LoadedManifest) => Promise<void>,
   ): Promise<{ update: ManifestUpdate; appliedVersion?: number }> {
     let latest = loaded;
     for (let attempt = 1; attempt <= MAX_MANIFEST_CONFLICT_ATTEMPTS; attempt += 1) {
@@ -1096,10 +1156,11 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         // Rebase on newer manifests only while the original uploaded keys could
         // still be intact. Refreshing the epoch here would bless a stale upload.
         if (latest.deletionEpoch !== loaded.deletionEpoch) throw new Error('Objects were deleted since publication began');
+        await onConflict?.(latest);
         update = applyChanges(latest.manifest);
       }
       if (!update.changed) return { update: { ...update, manifest: latest.manifest } };
-      const stagingKey = await stageManifest(update.manifest);
+      const stagingKey = await stageManifest(update.manifest, clockNow);
       const operation = { stagingKey, baseVersion: latest.version, deletionEpoch: loaded.deletionEpoch };
       await beforeCommit(operation);
       const result = await opts.api.commit([], [], operation);
@@ -1319,8 +1380,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     timestamp: Date,
     scope?: SyncScope,
     verifyKeys?: ReadonlySet<string>,
+    expiryEnabled = true,
   ): Promise<InternalPlan> {
-    const targets = targetCandidates(candidates);
+    const targets = targetCandidates(candidates, manifest);
+    const preservedSkips = preservedSkippedCandidates(candidates, targets);
     const items: SyncPlanItem[] = [];
     const hashes = new Map<string, HashedFile>();
     const hashErrors = new Map<string, string>();
@@ -1357,8 +1420,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
     for (const [filePath, existing] of Object.entries(manifest.entries)) {
       if (isScopeProtected(filePath, scope)) continue;
-      if (targets.has(filePath) || (!knownPaths.has(filePath) && existing.missingSince === undefined)) continue;
-      items.push({ path: filePath, action: missingAction(existing, retention, timestamp), size: existing.size });
+      if (targets.has(filePath) || preservedSkips.has(filePath)
+        || (!knownPaths.has(filePath) && existing.missingSince === undefined)) continue;
+      items.push({ path: filePath, action: missingAction(existing, retention, timestamp, expiryEnabled), size: existing.size });
     }
     return { items, hashes, hashErrors };
   }
@@ -1367,8 +1431,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const scope = normalizedScope(options?.scope);
     return withStateLock(async () => {
       const state = await stateStore.load();
+      const localStart = now();
       const loaded = await readManifest();
-      return (await calculatePlan(candidates, loaded.manifest, new Set(state.knownPaths), now(), scope)).items;
+      const clock = syncClock(localStart, loaded.serverTimeMs);
+      return (await calculatePlan(candidates, loaded.manifest, new Set(state.knownPaths), clock.now(), scope, undefined, clock.expiryEnabled)).items;
     });
   }
 
@@ -1406,8 +1472,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const knownPaths = new Set(state.knownPaths);
     let unpublished = new Map(state.unpublishedUploads);
     let pendingManifest = state.pendingManifest;
-    const timestamp = now();
+    const localStart = now();
     let loaded = await readManifest();
+    const clock = syncClock(localStart, loaded.serverTimeMs);
+    const timestamp = clock.now();
     let initialPlan: InternalPlan | undefined;
     const resumedKeys = new Set<string>();
     if (pendingManifest) {
@@ -1420,7 +1488,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       } else if (baseVersion === 0 && planFingerprint !== undefined && deletionEpoch === loaded.deletionEpoch) {
         // At version zero a replay can spend the first monthly sync. Reuse only
         // a complete stage that matches the current scan and retention policy.
-        initialPlan = await calculatePlan(candidates, loaded.manifest, knownPaths, timestamp, scope);
+        initialPlan = await calculatePlan(candidates, loaded.manifest, knownPaths, timestamp, scope, undefined, clock.expiryEnabled);
         if (planFingerprint === initialPlanFingerprint(initialPlan, effectiveRetention(loaded.manifest), scope)) {
           applied = await replayManifest(pendingManifest);
         }
@@ -1445,10 +1513,11 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     if (state.recovered) {
       warnings.push(state.recoveryReason === 'invalid-json' ? 'state-recovered-invalid-json' : 'state-recovered-invalid-schema');
     }
+    if (!clock.expiryEnabled) warnings.push('deletion-paused-untrusted-clock');
     const unpublishedCount = unpublished.size;
     if (unpublishedCount > 0) await cleanupUnpublished(unpublished, unpublished.keys(), loaded, failures);
     const pendingDeleted = loaded.manifest.pendingDeleted ?? [];
-    const acknowledged = await flushDeleted(pendingDeleted, loaded, failures);
+    const acknowledged = clock.expiryEnabled ? await flushDeleted(pendingDeleted, loaded, failures) : new Set<string>();
     if (loaded.deletionEpoch !== undefined && (unpublishedCount > 0 || pendingDeleted.length > 0)) {
       loaded = await readManifest();
     }
@@ -1475,16 +1544,16 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     // A concurrent adoption invalidates the empty-vault plan. A receipt alone
     // doesn't verify the current bytes, even when size and mtime still match.
     const verifyKeys = !initialPlan && resumedKeys.size > 0 ? resumedKeys : undefined;
-    const internal = loaded.version === 0 && initialPlan
+    let internal = loaded.version === 0 && initialPlan
       ? initialPlan
-      : await calculatePlan(candidates, baseManifest, knownPaths, timestamp, scope, verifyKeys);
+      : await calculatePlan(candidates, baseManifest, knownPaths, timestamp, scope, verifyKeys, clock.expiryEnabled);
     const total = internal.items.length;
     let done = 0;
     const progress = (filePath: string): void => {
       done += 1;
       try { onProgress?.(done, total, filePath); } catch { /* callbacks must not stop synchronization */ }
     };
-    const targets = targetCandidates(candidates);
+    let targets = targetCandidates(candidates, baseManifest);
     const replacements = new Map<string, Omit<NewVersionInput, 'uploadedAt'>>();
     const unavailablePaths = new Set<string>();
 
@@ -1499,8 +1568,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       let deferred = false;
       const retention = effectiveRetention(base);
       const changedPaths = new Set<string>();
-      const publishedAt = now();
+      const publishedAt = clock.now();
       const expiredPaths = new Set<string>();
+      const baseTargets = targetCandidates(candidates, base);
       manifest.retentionDays = retention;
       for (const item of internal.items) {
         const entry = manifest.entries[item.path];
@@ -1517,12 +1587,12 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         if (item.action === 'unchanged') {
           // A marker first seen after a CAS conflict may postdate this scan.
           if (entry.missingSince !== undefined && baseManifest.entries[item.path]?.missingSince === undefined) continue;
-          const local = internal.hashes.get(item.path) ?? targets.get(item.path);
+          const local = internal.hashes.get(item.path) ?? baseTargets.get(item.path);
           if (!local || (local.size === entry.size && local.mtimeMs === entry.mtimeMs && entry.missingSince === undefined)) continue;
           entry.size = local.size;
           entry.mtimeMs = local.mtimeMs;
           delete entry.missingSince;
-        } else if (missingAction(entry, retention, timestamp) === 'delete-expired') {
+        } else if (missingAction(entry, retention, timestamp, clock.expiryEnabled) === 'delete-expired') {
           expiredPaths.add(item.path);
           continue;
         } else if (entry.missingSince === undefined) {
@@ -1538,7 +1608,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         if (unavailablePaths.has(filePath)) continue;
         let currentRemovalTime = entry.missingSince === undefined ? Infinity
           : requireIso8601TimestampMs(entry.missingSince, 'missingSince');
-        const { removed } = pruneExpiredVersions(entry, retention, publishedAt);
+        const { removed } = clock.expiryEnabled
+          ? pruneExpiredVersions(entry, retention, publishedAt)
+          : { removed: [] as ManifestVersion[] };
         for (const version of removed) {
           const time = requireIso8601TimestampMs(version.supersededAt, 'supersededAt');
           removals.push({ filePath, key: version.objectKey, time, current: false });
@@ -1634,13 +1706,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       else commitTimer ??= setTimeout(commitBufferedUploads, UPLOAD_COMMIT_DELAY_MS);
     }
 
-    const uploadItems = internal.items.filter((item) => item.action === 'upload');
+    async function uploadPlannedItems(plan: InternalPlan, items: SyncPlanItem[], targetMap: ReadonlyMap<string, FileEntry>): Promise<void> {
+    const uploadItems = items.filter((item) => item.action === 'upload');
     for (const batch of chunk(uploadItems, Math.min(concurrency, API_URL_CHUNK_SIZE))) {
       const batchFiles = batch.map((item) => ({
         item,
-        entry: targets.get(item.path),
-        hash: internal.hashes.get(item.path),
-        hashError: internal.hashErrors.get(item.path),
+        entry: targetMap.get(item.path),
+        hash: plan.hashes.get(item.path),
+        hashError: plan.hashErrors.get(item.path),
       }));
       const ready = batchFiles.filter((file): file is typeof file & { entry: FileEntry; hash: HashedFile; hashError: undefined } => Boolean(file.entry) && Boolean(file.hash) && file.hashError === undefined);
       for (const file of batchFiles) {
@@ -1773,6 +1846,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       unavailablePaths.add(filePath);
       failures.push({ path: filePath, error });
     }
+    }
+
+    await uploadPlannedItems(internal, internal.items, targets);
 
     let manifest = baseManifest;
     try {
@@ -1787,12 +1863,33 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         await saveUnpublished({ ...state, pendingManifest: pending }, journal);
         pendingManifest = pending;
         unpublished = journal;
+      }, clock.now, async (latest) => {
+        targets = targetCandidates(candidates, latest.manifest);
+        // Only re-plan items whose target dropped out of the other side's manifest entirely
+        // (medium issue #4). A file that is still present there - even newly marked missing -
+        // keeps its originally planned action; the "may postdate this scan" handling in
+        // applyChanges is what reconciles that case, and must not be short-circuited here.
+        const droppedPaths = new Set(
+          internal.items
+            .filter((item) => item.action === 'unchanged' && latest.manifest.entries[item.path] === undefined)
+            .map((item) => item.path),
+        );
+        if (droppedPaths.size === 0) return;
+        const replanned = await calculatePlan(candidates, latest.manifest, knownPaths, timestamp, scope, verifyKeys, clock.expiryEnabled);
+        const replannedByPath = new Map(replanned.items.map((item) => [item.path, item] as const));
+        internal = {
+          items: internal.items.map((item) => (droppedPaths.has(item.path) ? replannedByPath.get(item.path) ?? item : item)),
+          hashes: new Map([...internal.hashes, ...replanned.hashes]),
+          hashErrors: new Map([...internal.hashErrors, ...replanned.hashErrors]),
+        };
+        const additionalUploads = internal.items.filter((item) => droppedPaths.has(item.path) && item.action === 'upload' && !replacements.has(item.path));
+        await uploadPlannedItems(internal, additionalUploads, targets);
       });
       pendingManifest = undefined;
       manifest = outcome.update.manifest;
       if (outcome.update.deferred) warnings.push('pending-delete-limit');
       if (outcome.update.backlogBlocked) throw new Error(backlogError);
-      if (outcome.appliedVersion !== undefined) {
+      if (outcome.appliedVersion !== undefined && clock.expiryEnabled) {
         await flushDeleted(manifest.pendingDeleted ?? [], { manifest, version: outcome.appliedVersion, deletionEpoch: loaded.deletionEpoch }, failures);
       }
       for (const item of internal.items) {
@@ -1818,6 +1915,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         failures.push({ path: MANIFEST_OBJECT_KEY, error: `Upload cleanup deferred: ${errorText(error)}` });
       }
     }
+    for (const filePath of preservedSkippedCandidates(candidates, targets).keys()) knownPaths.add(filePath);
     try {
       await saveUnpublished({ version: 1, knownPaths: [...knownPaths], updatedAt: timestamp.toISOString(), pendingManifest }, unpublished);
     } catch {
@@ -1853,7 +1951,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       if (!(asOfInput instanceof Date) || !Number.isFinite(asOfInput.getTime())) throw new RangeError('Invalid asOf date');
       asOfInput = new Date(asOfInput.getTime());
     }
+    const localStart = now();
     const loaded = await readManifest();
+    const clock = syncClock(localStart, loaded.serverTimeMs);
     const manifest = loaded.manifest;
     const skipped: NonNullable<RestoreResult['skipped']> = [];
     const errors: SyncFailure[] = [];
@@ -1863,7 +1963,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const entries: Array<VersionMetadata & { path: string; outputPath: string }> = [];
     const outputFiles = new Set<string>();
     const outputDirectories = new Set<string>();
-    const restoreNow = now();
+    const restoreNow = clock.now();
     // Sort by code unit so the winner does not depend on the system locale.
     for (const sourcePath of Object.keys(manifest.entries).sort()) {
       const entry = manifest.entries[sourcePath]!;

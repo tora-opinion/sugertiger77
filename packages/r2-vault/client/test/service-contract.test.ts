@@ -310,6 +310,7 @@ function createFakeServer(): FakeServer {
       downloadRequests.push(request.objectKeys);
       return jsonResponse({
         manifestVersion,
+        serverTime: new Date().toISOString(),
         urls: request.objectKeys.flatMap((key) => objects.has(key)
           ? [{ objectKey: key, url: `${base}objects/${encodeURIComponent(key)}`, expiresAt: new Date(Date.now() + 60_000).toISOString() }]
           : []),

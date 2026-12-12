@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { MANIFEST_OBJECT_KEY, type Classification, type Manifest } from 'r2-vault-contracts';
 import { vaultCrypto } from '../../../core/src/crypto/index.js';
 import { createApiClient, createSyncEngine } from '../../../core/src/sync/index.js';
-import { activateSubscription, makeRouterHarness, registerAndLogin, signedUrlFetch } from './helpers.js';
+import { activateSubscription, makeRouterHarness, registerAndLogin, signedUrlFetch, withFakeServerTime } from './helpers.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -29,7 +29,7 @@ it('keeps a superseded version for seven days, restores it as of an earlier time
     baseUrl: 'https://api.example.test',
     token,
     homeDir: e2eDirectory,
-    fetch: harness.apiFetch,
+    fetch: withFakeServerTime(harness.apiFetch, () => currentTime),
     sleep: async () => undefined,
   });
   const fetchSigned = signedUrlFetch(harness);

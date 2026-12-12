@@ -346,6 +346,8 @@ export interface DownloadUrlsResponse {
   urls: Array<{ objectKey: string; url: string; expiresAt: string }>;
   /** 現在のマニフェスト版数。未作成は 0。マニフェストを更新するときは「読んだ時点のこの値」を commit の baseVersion に使う */
   manifestVersion: number;
+  /** サーバーが応答を生成した時刻（ISO8601）。クライアントは保持期限の判定基準に使う。古いサーバーでは省略される */
+  serverTime?: string;
 }
 /** アップロード完了/削除の確定。サーバーはR2にHEADして実サイズで使用量を更新する（クライアント申告を信用しない） */
 export interface CommitRequest {

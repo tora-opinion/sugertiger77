@@ -6,6 +6,7 @@ import type { Manifest, ManifestEntry, ManifestVersion, RetentionDays } from 'r2
 
 const VERSION_KEY_BYTES = 32;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const ZERO_RETENTION_GRACE_MS = DAY_MS;
 const MAX_DATE_TIME_MS = 8_640_000_000_000_000;
 const OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}(\.enc)?$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
@@ -235,8 +236,8 @@ export function selectVersionAsOf(entry: ManifestEntry, asOf: Date): VersionList
 
 /**
  * 期限切れの過去版を取り除く。`now - supersededAt > retentionDays日` を期限切れとする（ちょうど境界は期限内）。
- * retentionDays が 0 のときは過去版を**全部**期限切れ扱い。現行版は対象外。入力を変更しない。
- * `versions` が空になったら、結果のエントリから `versions` プロパティ自体を外す。
+ * retentionDays が 0 のときも、置き換えられた版は最低24時間残す。未来の supersededAt は期限切れにしない。
+ * 現行版は対象外。入力を変更しない。`versions` が空になったら、結果のエントリから `versions` プロパティ自体を外す。
  */
 export function pruneExpiredVersions(
   entry: ManifestEntry,
@@ -251,9 +252,9 @@ export function pruneExpiredVersions(
   const { versions = [], ...current } = entry;
   const kept: ManifestVersion[] = [];
   const removed: ManifestVersion[] = [];
+  const retentionMs = (retentionDays === 0 ? ZERO_RETENTION_GRACE_MS : retentionDays * DAY_MS);
   for (const version of versions) {
-    const expired = retentionDays === 0
-      || nowMs - requireIso8601TimestampMs(version.supersededAt, 'supersededAt') > retentionDays * DAY_MS;
+    const expired = nowMs - requireIso8601TimestampMs(version.supersededAt, 'supersededAt') > retentionMs;
     (expired ? removed : kept).push({ ...version });
   }
   return { entry: kept.length > 0 ? { ...current, versions: kept } : current, removed };

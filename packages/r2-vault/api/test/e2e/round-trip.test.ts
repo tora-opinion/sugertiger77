@@ -25,6 +25,7 @@ import {
   registerAndLogin,
   responseRecord,
   signedUrlFetch,
+  withFakeServerTime,
   type RouterHarness,
 } from './helpers.js';
 
@@ -130,12 +131,17 @@ function toCandidates(entries: FileEntry[], verdict: 'keep' | 'review' = 'keep')
   }));
 }
 
-function makeApi(harness: RouterHarness, token: string, homeDir = 'C:\\Users\\Alice'): ReturnType<typeof createApiClient> {
+function makeApi(
+  harness: RouterHarness,
+  token: string,
+  homeDir = 'C:\\Users\\Alice',
+  now: () => Date = () => fixedTime,
+): ReturnType<typeof createApiClient> {
   return createApiClient({
     baseUrl: API_BASE,
     token,
     homeDir,
-    fetch: harness.apiFetch,
+    fetch: withFakeServerTime(harness.apiFetch, now),
     sleep: async () => undefined,
   });
 }
@@ -146,12 +152,13 @@ function makeEngine(
   key: Uint8Array,
   options: { now?: () => Date; graceDays?: number; multipart?: boolean } = {},
 ): ReturnType<typeof createSyncEngine> {
+  const now = options.now ?? (() => fixedTime);
   return createSyncEngine({
-    api: makeApi(harness, token),
+    api: makeApi(harness, token, undefined, now),
     crypto: vaultCrypto,
     key,
     fetch: signedUrlFetch(harness),
-    now: options.now ?? (() => fixedTime),
+    now,
     graceDays: options.graceDays,
     ...(options.multipart ? {
       multipartThresholdBytes: 1,

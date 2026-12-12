@@ -192,6 +192,7 @@ type FakeStorage = {
     manifestConflictsRemaining: number;
     manifestCommitFailuresRemaining: number;
     conflictManifest: Manifest | undefined;
+    serverTimeMs: number | undefined;
   };
 };
 
@@ -217,7 +218,7 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
     active: 0,
     maxActive: 0,
   };
-  const state = {
+  const state: FakeStorage['state'] = {
     commitFailuresRemaining: 0,
     commitCallCount: 0,
     failCommitCalls: new Set<number>(),
@@ -226,6 +227,7 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
     manifestConflictsRemaining: 0,
     manifestCommitFailuresRemaining: 0,
     conflictManifest: undefined,
+    serverTimeMs: undefined,
   };
   const api: VaultApiClient = {
     async uploadUrls(requested) {
@@ -236,7 +238,7 @@ function makeFakeStorage(crypto: CryptoApi): FakeStorage {
       downloadRequests.push([...keys]);
       return Object.assign(
         new Map(keys.filter((key) => objects.has(key)).map((key) => [key, `fake-download://${key}`])),
-        { manifestVersion: state.manifestVersion, manifestDeletionEpoch: state.deletionEpoch },
+        { manifestVersion: state.manifestVersion, manifestDeletionEpoch: state.deletionEpoch, serverTimeMs: state.serverTimeMs ?? Date.UTC(2026, 0, 1) },
       );
     },
     async commit(uploaded, deleted, manifest, deleteBaseVersion) {
@@ -1385,7 +1387,11 @@ describe('createSyncEngine', () => {
     const key = result.manifest.entries[filePath]!.objectKey;
     expect(key).not.toBe(first.manifest.entries[filePath]!.objectKey);
     expect(storage.commits.some(({ uploaded }) => uploaded.includes(key))).toBe(true);
-    expect(storage.commits.at(-2)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
+    // Zero retention now keeps the superseded version for 24h (see pruneExpiredVersions), so the
+    // old object is not flushed in the same run. Locate the manifest commit by content rather than
+    // assuming a fixed position relative to the end of the commit log.
+    const manifestCommit = [...storage.commits].reverse().find((commit) => commit.manifest);
+    expect(manifestCommit?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
   });
 
   it('updates only manifest mtime when contents are unchanged', async () => {
@@ -1468,6 +1474,7 @@ describe('createSyncEngine', () => {
     const first = await sync.run([await candidate(filePath)]);
 
     const skipped = await candidate(filePath, 'skip');
+    skipped.classification.reason = 'user-rule';
     const missing = await sync.run([skipped]);
     expect(missing.manifest.entries[filePath]?.missingSince).toBe(currentTime.toISOString());
     expect((await sync.plan([])).find((item) => item.path === filePath)?.action).toBe('mark-missing');
@@ -1478,6 +1485,7 @@ describe('createSyncEngine', () => {
 
     await sync.run([]);
     currentTime = new Date('2026-02-02T00:00:00.000Z');
+    storage.state.serverTimeMs = currentTime.getTime();
     expect((await sync.plan([])).find((item) => item.path === filePath)?.action).toBe('delete-expired');
     const deleted = await sync.run([]);
     expect(deleted.manifest.entries[filePath]).toBeUndefined();

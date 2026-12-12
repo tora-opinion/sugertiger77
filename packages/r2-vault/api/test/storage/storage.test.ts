@@ -674,6 +674,7 @@ describe('storage endpoints', () => {
       }],
       manifestVersion: 0,
       manifestDeletionEpoch: 0,
+      serverTime: expect.any(String),
     });
   });
 

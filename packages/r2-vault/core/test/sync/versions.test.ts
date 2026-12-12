@@ -291,14 +291,25 @@ describe('pruneExpiredVersions', () => {
     expect(input).toEqual(before);
   });
 
-  it('removes all past versions at zero days, including one just superseded', () => {
-    const result = pruneExpiredVersions(entry, 0, new Date(previous.supersededAt));
+  it('keeps zero-retention versions for twenty-four hours, then removes them', () => {
+    const zeroEntry: ManifestEntry = { ...current, versions: [previous] };
+    const supersededAt = new Date(previous.supersededAt);
+    const withinGrace = pruneExpiredVersions(zeroEntry, 0, new Date(supersededAt.getTime() + 24 * 60 * 60 * 1000));
+    expect(withinGrace.entry.versions).toEqual([previous]);
+    expect(withinGrace.removed).toEqual([]);
 
-    expect(result.entry).toEqual(current);
-    expect(result.entry).not.toHaveProperty('versions');
-    expect(result.removed).toEqual([previous, oldest]);
-    expect(result.removed[0]).not.toBe(previous);
-    expect(result.removed[1]).not.toBe(oldest);
+    const afterGrace = pruneExpiredVersions(zeroEntry, 0, new Date(supersededAt.getTime() + 24 * 60 * 60 * 1000 + 1));
+    expect(afterGrace.entry).toEqual(current);
+    expect(afterGrace.removed).toEqual([previous]);
+    expect(afterGrace.removed[0]).not.toBe(previous);
+  });
+
+  it('does not expire a future supersededAt at zero retention days', () => {
+    const future = { ...oldest, objectKey: 'future', supersededAt: '2026-02-01T00:00:00.000Z' };
+    const result = pruneExpiredVersions({ ...current, versions: [future] }, 0, updateAt);
+
+    expect(result.entry.versions).toEqual([future]);
+    expect(result.removed).toEqual([]);
   });
 
   it('omits versions when all expire at seven days or when history is already empty', () => {
