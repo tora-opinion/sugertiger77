@@ -247,14 +247,20 @@ function isValidMe(value: unknown): value is AccountResponse {
   return validSyncLimit
     && Number.isSafeInteger(value.limits.syncsUsedThisMonth) && (value.limits.syncsUsedThisMonth as number) >= 0
     && (value.limits.aiAddon === undefined || typeof value.limits.aiAddon === 'boolean')
-    && typeof value.limits.llmEnabled === 'boolean';
+    && typeof value.limits.llmEnabled === 'boolean'
+    && (value.billing === undefined
+      || (isRecord(value.billing) && typeof value.billing.portalAvailable === 'boolean'));
 }
 
 function normalizeMe(value: unknown): AccountInfo | undefined {
   if (!isValidMe(value)) return undefined;
   const { plan, limits, userId, email, subscriptionStatus, usage } = value;
   if (limits !== undefined && plan !== 'basic') {
-    return { userId, email, plan, subscriptionStatus, usage, limits: { ...limits, aiAddon: limits.aiAddon ?? false } };
+    const billing = value.billing === undefined ? undefined : { portalAvailable: value.billing.portalAvailable };
+    return {
+      userId, email, plan, subscriptionStatus, usage, limits: { ...limits, aiAddon: limits.aiAddon ?? false },
+      ...(billing ? { billing } : {}),
+    };
   }
   const normalizedPlan = plan === 'basic' ? 'plus' : plan === 'plus' ? 'pro' : plan === 'pro' ? 'ultra' : plan;
   return { userId, email, plan: normalizedPlan, subscriptionStatus, usage, limits: { ...DEFAULT_ACCOUNT_LIMITS }, legacyPlan: plan };

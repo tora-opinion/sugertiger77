@@ -71,7 +71,7 @@ interface FakeServer {
 }
 
 interface FakeServerOptions {
-  account?: { plan?: unknown; limits?: unknown; includeLimits?: boolean; quotaBytes?: number; subscriptionStatus?: SubscriptionStatus };
+  account?: { plan?: unknown; limits?: unknown; billing?: unknown; includeLimits?: boolean; quotaBytes?: number; subscriptionStatus?: SubscriptionStatus };
   llmErrorCode?: 'plan_not_allowed' | 'llm_budget_exceeded';
   enforceMonthlyLimit?: boolean;
 }
@@ -122,6 +122,7 @@ function createFakeServer(token: string, userId: string, email: string, options:
         usage: { bytesUsed: [...finalizedKeys].reduce((sum, key) => sum + objects.get(key)!.byteLength, 0), quotaBytes },
       };
       if (options.account?.includeLimits) account.limits = options.account.limits;
+      if (options.account?.billing !== undefined) account.billing = options.account.billing;
       if (options.enforceMonthlyLimit) {
         account.limits = { monthlySyncLimit: 1, syncsUsedThisMonth: manifestVersion, aiAddon: false, llmEnabled: false };
       }
@@ -428,6 +429,27 @@ describe('createVaultService', () => {
     await expect(service.getAccount()).resolves.toMatchObject({ plan: 'plus', limits: { aiAddon: true, llmEnabled: true } });
     for (const invalid of [1, 'true', null]) {
       limits.aiAddon = invalid;
+      await expect(service.getAccount()).rejects.toMatchObject({ code: 'internal' });
+    }
+  });
+
+  it('passes through whether the billing portal is available and rejects a malformed flag', async () => {
+    const token = randomBytes(32).toString('base64url');
+    const secrets = memorySecrets();
+    await secrets.set('session-token', new TextEncoder().encode(token));
+    const account: { plan: string; includeLimits: boolean; limits: unknown; billing?: unknown } = {
+      plan: 'free', includeLimits: true, limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 0, llmEnabled: false },
+    };
+    const server = createFakeServer(token, randomUUID(), 'portal@example.invalid', { account });
+    const service = createVaultService({
+      dataDir: await tempDirectory(), secrets, platform: 'win32', defaultApiUrl: 'https://api.test', fetch: server.fetch,
+    });
+    const before = await service.getAccount();
+    expect(before.billing).toBeUndefined();
+    account.billing = { portalAvailable: true };
+    await expect(service.getAccount()).resolves.toMatchObject({ plan: 'free', billing: { portalAvailable: true } });
+    for (const invalid of [{ portalAvailable: 'yes' }, null, true]) {
+      account.billing = invalid;
       await expect(service.getAccount()).rejects.toMatchObject({ code: 'internal' });
     }
   });
@@ -759,7 +781,7 @@ describe('createVaultService', () => {
     expect(server.manifestVersion).toBe(1);
   });
 
-  it.skipIf(!supportedPlatform)('sends one LLM request after a budget 429 across classifier and scan batches', async () => {
+  it.skipIf(!supportedPlatform)('splits a budget-rejected batch down to one item, then stops asking the LLM across scan batches', async () => {
     const root = await tempDirectory();
     const scanRoot = join(process.cwd(), 'test', `llm-budget-${randomUUID()}`);
     tempDirs.push(scanRoot);
@@ -785,9 +807,10 @@ describe('createVaultService', () => {
 
     const plan = await service.plan();
     expect(plan.summary).toMatchObject({ scannedFiles: count, verdicts: { review: count }, uploadFiles: count });
-    expect(server.llmRequests).toHaveLength(1);
-    expect(server.llmRequests[0]).toMatchObject({ items: expect.any(Array) });
-    expect((server.llmRequests[0] as { items: unknown[] }).items).toHaveLength(100);
+    // 予算超過で拒否されたバッチは半分ずつ分割して再試行し（100→50→…→1）、
+    // 1件でも拒否されたらそれ以降（残りのスキャンバッチ含む）は問い合わせない。
+    const sizes = server.llmRequests.map((request) => (request as { items: unknown[] }).items.length);
+    expect(sizes).toEqual([100, 50, 25, 13, 7, 4, 2, 1]);
   });
 
   it.skipIf(!supportedPlatform)('protects files below a skipped symlink but marks an ordinary disappearance missing', async () => {

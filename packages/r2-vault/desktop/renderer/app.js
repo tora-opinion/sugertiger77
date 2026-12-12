@@ -444,7 +444,11 @@
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>プラン</h2></div>
         <div class="plan-grid">${PLANS.map((p) => planCard(p, curId)).join('')}</div>
         ${st === 'past_due' ? '<p class="sub" style="margin-top:12px;color:var(--review)">支払いが確認できていません。支払い方法を更新すると、バックアップを再開できます（保存済みのデータは今も取り出せます）。</p>' : ''}
-        ${hasPaidPlan() ? '<div class="row" style="margin-top:14px"><button class="btn" type="button" data-action="billing-portal">支払い・プランの変更・解約（ブラウザ）</button></div>' : ''}
+        ${hasPaidPlan()
+          ? '<div class="row" style="margin-top:14px"><button class="btn" type="button" data-action="billing-portal">支払い・プランの変更・解約（ブラウザ）</button></div>'
+          : (a && a.billing && a.billing.portalAvailable
+            ? '<div class="row" style="margin-top:14px;align-items:center;gap:10px;flex-wrap:wrap"><button class="btn" type="button" data-action="billing-portal">支払いと契約の確認（ブラウザ）</button><span class="sub">申し込みの途中でやめた、表示と契約が違う、などのときはこちらから確認できます。</span></div>'
+            : '')}
         <p class="sub" style="margin-top:10px">金額は税込。容量がいっぱいになると、それ以上は保存できません（既存のデータは消えません）。有料プランを解約すると Free に戻ります。支払いの画面はブラウザで開きます。</p></section>
       ${aiAddonCard()}
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>ログアウト</h2></div>
