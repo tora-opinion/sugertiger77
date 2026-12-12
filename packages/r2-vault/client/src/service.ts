@@ -31,7 +31,9 @@ import type {
 } from 'r2-vault-contracts';
 import type { SecretStore } from './key-store.js';
 import {
+  hasReachedMonthlySyncLimit,
   VaultServiceError,
+  type AccountInfo,
   type BackupResult,
   type PlanReport,
   type ProgressEvent,
@@ -220,10 +222,16 @@ function masterKeyName(userId: string): `master-key-${string}` {
   return `${MASTER_KEY_PREFIX}${userId}`;
 }
 
-function isValidMe(value: unknown): value is MeResponse {
+type AccountResponse = Omit<AccountInfo, 'plan' | 'limits' | 'legacyPlan'> & {
+  plan: PlanId | 'basic' | null;
+  limits?: AccountInfo['limits'];
+};
+
+function isValidMe(value: unknown): value is AccountResponse {
   if (!isRecord(value) || !isValidUserId(value.userId)
     || typeof value.email !== 'string' || value.email.length > MAX_EMAIL_LENGTH
-    || (value.plan !== null && !PLAN_IDS.includes(value.plan as PlanId))
+    || (value.plan !== null && !PLAN_IDS.includes(value.plan as PlanId)
+      && !(value.plan === 'basic' && value.limits === undefined))
     || typeof value.subscriptionStatus !== 'string'
     || !(SUBSCRIPTION_STATUSES as readonly string[]).includes(value.subscriptionStatus)
     || !isRecord(value.usage)) return false;
@@ -238,10 +246,12 @@ function isValidMe(value: unknown): value is MeResponse {
     && typeof value.limits.llmEnabled === 'boolean';
 }
 
-function normalizeMe(value: unknown): MeResponse | undefined {
+function normalizeMe(value: unknown): AccountInfo | undefined {
   if (!isValidMe(value)) return undefined;
-  if (value.limits !== undefined) return value;
-  return { ...value, limits: { ...DEFAULT_ACCOUNT_LIMITS } };
+  const { plan, limits, userId, email, subscriptionStatus, usage } = value;
+  if (limits !== undefined && plan !== 'basic') return { userId, email, plan, subscriptionStatus, usage, limits };
+  const normalizedPlan = plan === 'basic' ? 'plus' : plan === 'plus' ? 'pro' : plan === 'pro' ? 'ultra' : plan;
+  return { userId, email, plan: normalizedPlan, subscriptionStatus, usage, limits: { ...DEFAULT_ACCOUNT_LIMITS }, legacyPlan: plan };
 }
 
 function isIsoTimestamp(value: string): boolean {
@@ -624,7 +634,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     return response;
   }
 
-  async function readAccount(signal?: AbortSignal, tokenOverride?: string): Promise<MeResponse> {
+  async function readAccount(signal?: AbortSignal, tokenOverride?: string): Promise<AccountInfo> {
     const response = await authenticatedRequest('/v1/me', 'GET', undefined, signal, tokenOverride);
     if (!response.ok) throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined));
     const value = await parseJsonResponse(response);
@@ -655,13 +665,15 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     return value;
   }
 
-  async function requireBackupCredentials(signal?: AbortSignal): Promise<{ token: string; key: Uint8Array; userId: string; limits: MeResponse['limits'] }> {
+  async function requireBackupCredentials(signal?: AbortSignal): Promise<{
+    token: string; key: Uint8Array; userId: string; account: AccountInfo;
+  }> {
     const token = await tokenValue();
     if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
     const account = await readAccount(signal, token);
     const key = await masterKeyValue(account.userId);
     if (!key) throw new VaultServiceError('no_key', 'この端末に暗号鍵がありません。');
-    return { token, key, userId: account.userId, limits: account.limits };
+    return { token, key, userId: account.userId, account };
   }
 
   async function clearUserState(userId: string): Promise<void> {
@@ -739,7 +751,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     config: VaultConfig,
     signal: AbortSignal | undefined,
     report: (event: ProgressEvent, force?: boolean) => void,
-    tokenOverride?: string,
+    { token, account }: { token: string; account: AccountInfo },
   ): Promise<{
     candidates: Array<{ entry: FileEntry; classification: Classification }>;
     scanned: number;
@@ -761,19 +773,17 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     }
     if (signal?.aborted) throw cancelledError();
     const unreadable: string[] = [];
-    const apiConfig = await getConfigInternal();
-    const token = tokenOverride ?? await tokenValue();
-    if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
-    const llmFetch = createTimedFetch(baseFetch, signal);
-    const api = createApiClient({
-      baseUrl: apiConfig.apiUrl,
+    const llm = account.limits.llmEnabled ? createApiClient({
+      baseUrl: config.apiUrl,
       token,
-      fetch: llmFetch,
+      fetch: createTimedFetch(baseFetch, signal),
       homeDir,
       platform,
       sleep: (milliseconds) => sleep(milliseconds, signal),
+    }) : undefined;
+    const classifier = createClassifier({
+      platform, homeDir, userRules: { exclude: config.exclude, include: config.include }, ...(llm ? { llm } : {}),
     });
-    const classifier = createClassifier({ platform, homeDir, userRules: { exclude: config.exclude, include: config.include }, llm: api });
     const candidates: Array<{ entry: FileEntry; classification: Classification }> = [];
     const verdicts: Record<Verdict, number> = { keep: 0, skip: 0, review: 0 };
     const skipReasons = new Map<string, number>();
@@ -852,10 +862,14 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     const fetchForOperation = createTimedFetch(baseFetch, signal);
     const guardedFetch: typeof fetch = async (input, init) => {
       if (syncLimitGuard?.reached) {
-        return new Response(JSON.stringify({ error: { code: 'sync_limit_exceeded', message: 'Monthly sync limit reached' } }), {
-          status: 403,
-          headers: { 'content-type': 'application/json' },
-        });
+        const url = input instanceof Request ? input.url : String(input);
+        const apiPath = url.startsWith(`${config.apiUrl}/`) ? url.slice(config.apiUrl.length) : undefined;
+        const adoptingManifest = apiPath === '/v1/storage/commit' && typeof init?.body === 'string'
+          && JSON.parse(init.body).manifest !== undefined;
+        if (init?.method === 'PUT' || adoptingManifest || apiPath === '/v1/storage/upload-urls'
+          || apiPath === '/v1/storage/multipart/create' || apiPath === '/v1/storage/multipart/part-urls') {
+          return Response.json({ error: { code: 'sync_limit_exceeded', message: 'Monthly sync limit reached' } }, { status: 403 });
+        }
       }
       const response = await fetchForOperation(input, init);
       if (syncLimitGuard && init?.method === 'POST' && response.status === 403) {
@@ -918,12 +932,12 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
 
   async function makePlan(
     config: VaultConfig,
-    credentials: { token: string; key: Uint8Array; userId: string },
+    credentials: Awaited<ReturnType<typeof requireBackupCredentials>>,
     retentionDaysExplicit: boolean,
     signal: AbortSignal | undefined,
     report: (event: ProgressEvent, force?: boolean) => void,
   ): Promise<PlanReport> {
-    const collected = await makeCandidates(config, signal, report, credentials.token);
+    const collected = await makeCandidates(config, signal, report, credentials);
     const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, signal);
     let items: SyncPlanItem[];
     try {
@@ -1132,15 +1146,17 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       return runExclusive('backup', opts?.signal, async (report) => {
         const startedAt = new Date().toISOString();
         const credentials = await requireBackupCredentials(opts?.signal);
-        if (credentials.limits.monthlySyncLimit !== null
-          && credentials.limits.syncsUsedThisMonth >= credentials.limits.monthlySyncLimit) {
+        const { config, retentionDaysExplicit } = await getConfigStateInternal();
+        const syncLimitGuard = { reached: hasReachedMonthlySyncLimit(credentials.account) };
+        const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal, syncLimitGuard);
+        if (syncLimitGuard.reached) {
+          // The existing journal can be recovered without scanning or consuming a sync.
+          await engine.cleanupPendingUploads().catch(() => undefined);
+          if (opts?.signal?.aborted) throw cancelledError();
           throw new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
         }
-        const { config, retentionDaysExplicit } = await getConfigStateInternal();
-        const collected = await makeCandidates(config, opts?.signal, report, credentials.token);
+        const collected = await makeCandidates(config, opts?.signal, report, credentials);
         if (opts?.signal?.aborted) throw cancelledError();
-        const syncLimitGuard = { reached: false };
-        const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal, syncLimitGuard);
         let coreResult: CoreRunResult;
         report({ phase: 'upload', done: 0, total: 0 }, true);
         try {

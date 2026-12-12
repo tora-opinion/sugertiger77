@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Manifest } from 'r2-vault-contracts';
+import type { CommitRequest, Manifest } from 'r2-vault-contracts';
 import { vaultCrypto } from 'r2-vault-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SecretStore } from '../src/key-store.js';
@@ -66,13 +66,14 @@ interface FakeServer {
   objects: Map<string, Buffer>;
   manifestVersion: number;
   uploadedKeys: Set<string>;
+  finalizedKeys: Set<string>;
   readonly commitCalls: number;
 }
 
 interface FakeServerOptions {
-  account?: { plan?: unknown; limits?: unknown; includeLimits?: boolean; };
+  account?: { plan?: unknown; limits?: unknown; includeLimits?: boolean; quotaBytes?: number };
   llmErrorCode?: 'plan_not_allowed' | 'llm_budget_exceeded';
-  commitErrorCode?: 'sync_limit_exceeded';
+  enforceMonthlyLimit?: boolean;
 }
 
 function createFakeServer(token: string, userId: string, email: string, options: FakeServerOptions = {}): FakeServer {
@@ -80,6 +81,8 @@ function createFakeServer(token: string, userId: string, email: string, options:
   const authCalls: string[] = [];
   const llmRequests: unknown[] = [];
   const uploadedKeys = new Set<string>();
+  const finalizedKeys = new Set<string>();
+  const quotaBytes = options.account?.quotaBytes ?? 1024 * 1024;
   let manifestVersion = 0;
   let commitCalls = 0;
   const base = 'https://storage.test/';
@@ -114,9 +117,12 @@ function createFakeServer(token: string, userId: string, email: string, options:
         email,
         plan: options.account?.plan === undefined ? 'pro' : options.account.plan,
         subscriptionStatus: 'active',
-        usage: { bytesUsed: [...objects.values()].reduce((sum, item) => sum + item.byteLength, 0), quotaBytes: 1024 * 1024 },
+        usage: { bytesUsed: [...finalizedKeys].reduce((sum, key) => sum + objects.get(key)!.byteLength, 0), quotaBytes },
       };
       if (options.account?.includeLimits) account.limits = options.account.limits;
+      if (options.enforceMonthlyLimit) {
+        account.limits = { monthlySyncLimit: 1, syncsUsedThisMonth: manifestVersion, llmEnabled: false };
+      }
       return jsonResponse(account);
     }
     if (url.pathname === '/v1/billing/checkout' || url.pathname === '/v1/billing/portal') {
@@ -125,7 +131,10 @@ function createFakeServer(token: string, userId: string, email: string, options:
     if (url.pathname === '/v1/account' && method === 'DELETE') return new Response(null, { status: 204 });
     if (url.pathname === '/v1/llm/classify') {
       llmRequests.push(parsed);
-      if (options.llmErrorCode) return jsonResponse({ error: { code: options.llmErrorCode, message: 'plan restriction' } }, 403);
+      if (options.llmErrorCode) return jsonResponse(
+        { error: { code: options.llmErrorCode, message: 'plan restriction' } },
+        options.llmErrorCode === 'llm_budget_exceeded' ? 429 : 403,
+      );
       const request = parsed as { items: Array<{ ext: string; size: number; parentDir: string }> };
       return jsonResponse({ results: request.items.map((_item, index) => ({ index, verdict: 'keep', confidence: 0.99 })) });
     }
@@ -139,6 +148,9 @@ function createFakeServer(token: string, userId: string, email: string, options:
       });
     }
     if (url.pathname === '/v1/storage/upload-urls') {
+      if (options.enforceMonthlyLimit && manifestVersion >= 1) {
+        return jsonResponse({ error: { code: 'sync_limit_exceeded', message: 'sync limit' } }, 403);
+      }
       const request = parsed as { objects: Array<{ objectKey: string; size: number }> };
       return jsonResponse({
         urls: request.objects.map(({ objectKey }) => ({
@@ -150,16 +162,28 @@ function createFakeServer(token: string, userId: string, email: string, options:
     }
     if (url.pathname === '/v1/storage/commit') {
       commitCalls += 1;
-      if (options.commitErrorCode) return jsonResponse({ error: { code: options.commitErrorCode, message: 'sync limit' } }, 403);
-      const request = parsed as { manifest?: { stagingKey: string }; uploaded: string[] };
+      const request = parsed as CommitRequest;
+      let manifest: { status: 'applied' | 'conflict'; version: number } | undefined;
       if (request.manifest) {
-        const staged = objects.get(request.manifest.stagingKey);
+        const { stagingKey, baseVersion } = request.manifest;
+        if (baseVersion === manifestVersion && options.enforceMonthlyLimit && manifestVersion >= 1) {
+          return jsonResponse({ error: { code: 'sync_limit_exceeded', message: 'sync limit' } }, 403);
+        }
+        const staged = objects.get(stagingKey);
         if (!staged) return jsonResponse({ error: { code: 'invalid_request', message: 'missing stage' } }, 400);
-        objects.set('manifest.enc', staged);
-        manifestVersion += 1;
+        objects.delete(stagingKey);
+        const applied = baseVersion === manifestVersion;
+        if (applied) {
+          objects.set('manifest.enc', staged);
+          manifestVersion += 1;
+        }
+        manifest = { status: applied ? 'applied' : 'conflict', version: manifestVersion };
       }
-      const bytesUsed = [...objects.values()].reduce((sum, item) => sum + item.byteLength, 0);
-      return jsonResponse({ usage: { bytesUsed, quotaBytes: 1024 * 1024 }, ...(request.manifest ? { manifest: { status: 'applied', version: manifestVersion } } : {}) });
+      const missingObjectKeys = request.uploaded.filter((key) => !objects.has(key));
+      for (const key of request.uploaded) if (objects.has(key)) finalizedKeys.add(key);
+      for (const key of request.deleted) if (finalizedKeys.delete(key)) objects.delete(key);
+      const bytesUsed = [...finalizedKeys].reduce((sum, key) => sum + objects.get(key)!.byteLength, 0);
+      return jsonResponse({ usage: { bytesUsed, quotaBytes }, manifest, missingObjectKeys });
     }
     return jsonResponse({ error: { code: 'not_found', message: 'not found' } }, 404);
   };
@@ -171,6 +195,7 @@ function createFakeServer(token: string, userId: string, email: string, options:
     objects,
     get manifestVersion() { return manifestVersion; },
     uploadedKeys,
+    finalizedKeys,
     get commitCalls() { return commitCalls; },
   };
 }
@@ -321,20 +346,15 @@ describe('createVaultService', () => {
     expect(server.llmRequests).toHaveLength(0);
   });
 
-  it.skipIf(!supportedPlatform)('allows a Free backup while one monthly sync remains', async () => {
+  it.skipIf(!supportedPlatform)('keeps the Free monthly sync available after an empty first backup', async () => {
     const root = await tempDirectory();
     const scanRoot = join(root, 'scan');
     await mkdir(scanRoot, { recursive: true });
-    await writeFile(join(scanRoot, 'fixture.jpg'), 'local fixture');
     const token = randomBytes(32).toString('base64url');
     const userId = randomBytes(12).toString('hex');
     const email = 'free-first-sync@example.invalid';
     const server = createFakeServer(token, userId, email, {
-      account: {
-        plan: 'free',
-        includeLimits: true,
-        limits: { monthlySyncLimit: 1, syncsUsedThisMonth: 0, llmEnabled: false },
-      },
+      account: { plan: 'free' }, enforceMonthlyLimit: true,
     });
     const service = createVaultService({
       dataDir: join(root, 'data'),
@@ -349,38 +369,150 @@ describe('createVaultService', () => {
     const setup = await service.beginKeySetup();
     await service.confirmRecoveryPhrase(setup.recoveryPhrase);
 
+    await expect(service.backup()).resolves.toMatchObject({ uploaded: 0, failed: [] });
+    expect(server.commitCalls).toBe(0);
+    await writeFile(join(scanRoot, 'fixture.jpg'), 'local fixture');
     await expect(service.backup()).resolves.toMatchObject({ uploaded: 1, failed: [] });
-    expect(server.commitCalls).toBeGreaterThan(0);
+    expect(server.manifestVersion).toBe(1);
   });
 
-  it.skipIf(!supportedPlatform)('does not retry a sync limit race rejected by the commit endpoint', async () => {
+  it.skipIf(!supportedPlatform).each([false, true])('recovers the losing device’s finalized upload after a Free sync race (restart: %s)', async (restart) => {
     const root = await tempDirectory();
-    const scanRoot = join(root, 'scan');
-    await mkdir(scanRoot, { recursive: true });
-    await writeFile(join(scanRoot, 'fixture.jpg'), 'local fixture');
-    const token = randomBytes(32).toString('base64url');
     const userId = randomBytes(12).toString('hex');
     const email = 'sync-race@example.invalid';
-    const server = createFakeServer(token, userId, email, { commitErrorCode: 'sync_limit_exceeded' });
-    const service = createVaultService({
-      dataDir: join(root, 'data'),
-      secrets: memorySecrets(),
+    const server = createFakeServer(randomBytes(32).toString('base64url'), userId, email, {
+      account: { plan: 'free' }, enforceMonthlyLimit: true,
+    });
+    const identity = { email, password: 'Dummy-pass-123!' };
+    const deviceOptions = (name: string, fetch: typeof globalThis.fetch) => ({
+      dataDir: join(root, name, 'data'),
+      secrets: memorySecrets(), fetch,
       defaultApiUrl: 'https://api.test',
       homeDir: join(root, 'home'),
       platform: process.platform as 'win32' | 'darwin',
-      fetch: server.fetch,
+    });
+    async function configure(service: ReturnType<typeof createVaultService>, name: string) {
+      const scanRoot = join(root, name, 'scan');
+      await mkdir(scanRoot, { recursive: true });
+      await writeFile(join(scanRoot, 'fixture.jpg'), `${name} fixture`);
+      await service.updateConfig({ roots: [scanRoot] });
+    }
+    const winner = createVaultService(deviceOptions('winner', server.fetch));
+    await configure(winner, 'winner');
+    await winner.signUp(identity);
+    const { recoveryPhrase } = await winner.beginKeySetup();
+    await winner.confirmRecoveryPhrase(recoveryPhrase);
+
+    let losingKey: string | undefined;
+    let winnerKey: string | undefined;
+    let limitRejections = 0;
+    let manifestReadsAfterLimit = 0;
+    let deleteAttempts = 0;
+    const loserOptions = deviceOptions('loser', async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/v1/storage/commit') {
+        const request = JSON.parse(await bodyText(init)) as CommitRequest;
+        if (request.uploaded.length && losingKey === undefined) {
+          const response = await server.fetch(input, init);
+          losingKey = request.uploaded[0]!;
+          expect(server.finalizedKeys.has(losingKey)).toBe(true);
+          expect((await winner.backup()).uploaded).toBe(1);
+          winnerKey = [...server.finalizedKeys].find((key) => key !== losingKey);
+          return response;
+        }
+        if (request.deleted.length) {
+          expect(request.deleted).toEqual([losingKey]);
+          deleteAttempts += 1;
+          if (restart && deleteAttempts === 1) {
+            return jsonResponse({ error: { code: 'invalid_request', message: 'storage state changed during commit' } }, 409);
+          }
+        }
+      }
+      const response = await server.fetch(input, init);
+      if (path === '/v1/storage/upload-urls' && response.status === 403) limitRejections += 1;
+      if (path === '/v1/storage/download-urls' && limitRejections) manifestReadsAfterLimit += 1;
+      return response;
+    });
+    const loser = createVaultService(loserOptions);
+    await configure(loser, 'loser');
+    await loser.signIn(identity);
+    await loser.restoreKeyFromPhrase(recoveryPhrase);
+
+    await expect(loser.backup()).rejects.toMatchObject({ code: 'sync_limit_exceeded' });
+    expect(limitRejections).toBe(1);
+    expect(manifestReadsAfterLimit).toBe(1);
+    expect(deleteAttempts).toBe(1);
+    expect(server.finalizedKeys.has(losingKey!)).toBe(restart);
+    if (restart) {
+      const restarted = createVaultService(loserOptions);
+      const progress = vi.fn();
+      await expect(restarted.backup({ onProgress: progress })).rejects.toMatchObject({ code: 'sync_limit_exceeded' });
+      expect(progress).not.toHaveBeenCalled();
+      expect(manifestReadsAfterLimit).toBe(2);
+      expect(deleteAttempts).toBe(2);
+    }
+    expect(server.objects.has(losingKey!)).toBe(false);
+    expect(server.finalizedKeys).toEqual(new Set([winnerKey]));
+    expect(server.manifestVersion).toBe(1);
+    await expect(winner.restore({ destDir: join(root, 'restore') })).resolves.toMatchObject({ restored: 1, errors: [] });
+  });
+
+  it.skipIf(!supportedPlatform).each([['free', 0], [null, 0], ['plus', 1]] as const)(
+    'does not classify plan %s with a reported limit of %s as exhausted Free', async (plan, monthlySyncLimit) => {
+      const root = await tempDirectory();
+      const scanRoot = join(root, 'scan');
+      await mkdir(scanRoot);
+      const email = 'plan-limit@example.invalid';
+      const server = createFakeServer(randomBytes(32).toString('base64url'), randomBytes(12).toString('hex'), email, {
+        account: { plan, includeLimits: true, limits: { monthlySyncLimit, syncsUsedThisMonth: monthlySyncLimit, llmEnabled: false } },
+      });
+      const service = createVaultService({
+        dataDir: join(root, 'data'), secrets: memorySecrets(), defaultApiUrl: 'https://api.test',
+        platform: process.platform as 'win32' | 'darwin', fetch: server.fetch,
+      });
+      await service.updateConfig({ roots: [scanRoot] });
+      await service.signUp({ email, password: 'Dummy-pass-123!' });
+      const { recoveryPhrase } = await service.beginKeySetup();
+      await service.confirmRecoveryPhrase(recoveryPhrase);
+      await expect(service.backup()).resolves.toMatchObject({ uploaded: 0, failed: [] });
+      expect(server.manifestVersion).toBe(0);
+    },
+  );
+
+  it.skipIf(!supportedPlatform).each(['basic', 'plus', 'pro'] as const)('restores with the legacy %s account response', async (plan) => {
+    const root = await tempDirectory();
+    const scanRoot = join(root, 'scan');
+    await mkdir(scanRoot);
+    await writeFile(join(scanRoot, 'fixture.jpg'), 'legacy fixture');
+    const email = 'legacy@example.invalid';
+    const quotaBytes = { basic: 100 * 1024 ** 3, plus: 500 * 1024 ** 3, pro: 2 * 1024 ** 4 }[plan];
+    const account = {
+      plan: 'plus', quotaBytes, includeLimits: true,
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, llmEnabled: false },
+    };
+    const server = createFakeServer(randomBytes(32).toString('base64url'), randomBytes(12).toString('hex'), email, { account });
+    const service = createVaultService({
+      dataDir: join(root, 'data'), secrets: memorySecrets(), defaultApiUrl: 'https://api.test',
+      platform: process.platform as 'win32' | 'darwin', fetch: server.fetch,
     });
     await service.updateConfig({ roots: [scanRoot] });
     await service.signUp({ email, password: 'Dummy-pass-123!' });
-    const setup = await service.beginKeySetup();
-    await service.confirmRecoveryPhrase(setup.recoveryPhrase);
+    const { recoveryPhrase } = await service.beginKeySetup();
+    await service.confirmRecoveryPhrase(recoveryPhrase);
+    await expect(service.backup()).resolves.toMatchObject({ uploaded: 1, failed: [] });
 
-    await expect(service.backup()).rejects.toMatchObject({ code: 'sync_limit_exceeded' });
-    expect(server.commitCalls).toBe(1);
-    expect(server.uploadedKeys.size).toBeGreaterThan(0);
+    account.plan = plan;
+    account.includeLimits = false;
+    const normalized = { basic: 'plus', plus: 'pro', pro: 'ultra' }[plan];
+    await expect(service.getAccount()).resolves.toMatchObject({ plan: normalized, legacyPlan: plan, usage: { quotaBytes } });
+    const destDir = join(root, 'restore');
+    await expect(service.restore({ destDir })).resolves.toMatchObject({ restored: 1, errors: [] });
+    const [restored] = await listFiles(destDir);
+    expect(await readFile(restored!, 'utf8')).toBe('legacy fixture');
+    await expect(service.getBillingUrl('checkout', 'basic' as never)).rejects.toMatchObject({ code: 'invalid_input' });
   });
 
-  it.skipIf(!supportedPlatform).each(['plan_not_allowed', 'llm_budget_exceeded'] as const)('%s from LLM falls back to review and backup continues', async (llmErrorCode) => {
+  it.skipIf(!supportedPlatform).each(['disabled', 'plan_not_allowed', 'llm_budget_exceeded'] as const)('%s LLM falls back to review and backup continues', async (mode) => {
     const root = await tempDirectory();
     const scanRoot = join(process.cwd(), 'test', `llm-fallback-${randomUUID()}`);
     tempDirs.push(scanRoot);
@@ -389,7 +521,10 @@ describe('createVaultService', () => {
     const token = randomBytes(32).toString('base64url');
     const userId = randomBytes(12).toString('hex');
     const email = 'llm-fallback@example.invalid';
-    const server = createFakeServer(token, userId, email, { llmErrorCode });
+    const server = createFakeServer(token, userId, email, {
+      account: { includeLimits: true, limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, llmEnabled: mode !== 'disabled' } },
+      ...(mode === 'disabled' ? {} : { llmErrorCode: mode }),
+    });
     const service = createVaultService({
       dataDir: join(root, 'data'),
       secrets: memorySecrets(),
@@ -407,9 +542,40 @@ describe('createVaultService', () => {
     expect(plan.summary.verdicts.review).toBe(1);
     const result = await service.backup();
 
-    expect(server.llmRequests).toHaveLength(2);
+    expect(server.llmRequests).toHaveLength(mode === 'disabled' ? 0 : 2);
     expect(result).toMatchObject({ uploaded: 1, failed: [] });
     expect(server.manifestVersion).toBe(1);
+  });
+
+  it.skipIf(!supportedPlatform)('sends one LLM request after a budget 429 across classifier and scan batches', async () => {
+    const root = await tempDirectory();
+    const scanRoot = join(process.cwd(), 'test', `llm-budget-${randomUUID()}`);
+    tempDirs.push(scanRoot);
+    const count = 129;
+    for (let i = 0; i < count; i += 1) {
+      const folder = join(scanRoot, `folder-${i}`);
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, 'fixture.blob'), 'unclassified fixture');
+    }
+    const email = 'llm-budget@example.invalid';
+    const server = createFakeServer(randomBytes(32).toString('base64url'), randomBytes(12).toString('hex'), email, {
+      account: { includeLimits: true, limits: { monthlySyncLimit: null, syncsUsedThisMonth: 0, llmEnabled: true } },
+      llmErrorCode: 'llm_budget_exceeded',
+    });
+    const service = createVaultService({
+      dataDir: join(root, 'data'), secrets: memorySecrets(), defaultApiUrl: 'https://api.test',
+      homeDir: join(root, 'home'), platform: process.platform as 'win32' | 'darwin', fetch: server.fetch,
+    });
+    await service.updateConfig({ roots: [scanRoot] });
+    await service.signUp({ email, password: 'Dummy-pass-123!' });
+    const { recoveryPhrase } = await service.beginKeySetup();
+    await service.confirmRecoveryPhrase(recoveryPhrase);
+
+    const plan = await service.plan();
+    expect(plan.summary).toMatchObject({ scannedFiles: count, verdicts: { review: count }, uploadFiles: count });
+    expect(server.llmRequests).toHaveLength(1);
+    expect(server.llmRequests[0]).toMatchObject({ items: expect.any(Array) });
+    expect((server.llmRequests[0] as { items: unknown[] }).items).toHaveLength(100);
   });
 
   it.skipIf(!supportedPlatform)('protects files below a skipped symlink but marks an ordinary disappearance missing', async () => {

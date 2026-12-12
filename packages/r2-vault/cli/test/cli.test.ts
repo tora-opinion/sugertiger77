@@ -172,6 +172,27 @@ describe('r2vault commands', () => {
     });
   });
 
+  it.each(['whoami', 'status'])('uses the server quota and omits the unknown price for legacy Plus in %s', async (command) => {
+    const { service } = makeService();
+    const quotaBytes = 500 * 1024 ** 3;
+    const current = await service.getAccount();
+    const account: AccountInfo = {
+      ...current, plan: 'pro', legacyPlan: 'plus', usage: { ...current.usage, quotaBytes },
+    };
+    const legacy = { ...service, getAccount: async () => account };
+    const human = makeHarness(legacy);
+    await expect(runCli([command], human)).resolves.toBe(0);
+    expect(human.stdout).toContain('プラン: プラス');
+    expect(human.stdout).toContain('容量: 500.0 GiB');
+    expect(human.stdout).not.toContain('月額:');
+
+    const json = makeHarness(legacy);
+    await expect(runCli(['--json', command], json)).resolves.toBe(0);
+    const summary = JSON.parse(json.stdout).planSummary;
+    expect(summary).toMatchObject({ plan: 'plus', quotaBytes });
+    expect(summary).not.toHaveProperty('monthlyPriceJpy');
+  });
+
   it.each([
     ['free', 'フリー', '0 円', '5.0 GiB', '0 / 1 回', 5 * 1024 ** 3, 1, 0],
     ['plus', 'プラス', '500 円', '100.0 GiB', '3 回（上限なし）', 100 * 1024 ** 3, null, 3],
@@ -446,6 +467,21 @@ describe('r2vault commands', () => {
     expect(harness.stdout).toContain('月額: 500 円');
     expect(harness.stdout).toContain('容量: 100.0 GiB');
     expect(harness.stdout).toContain('今月の同期: 3 回（上限なし）');
+  });
+
+  it.each(['getSession', 'getAccount'] as const)('prints local status when %s fails offline', async (method) => {
+    const offline = vi.fn(async () => { throw new VaultServiceError('network', 'offline'); });
+    const { service } = makeService({ [method]: offline });
+    const human = makeHarness(service);
+    await expect(runCli(['status'], human)).resolves.toBe(0);
+    expect(human.stdout).toContain('最後のバックアップ');
+    expect(human.stdout).toContain('2026-12-12');
+    expect(human.stderr).toBe('');
+
+    const json = makeHarness(service);
+    await expect(runCli(['--json', 'status'], json)).resolves.toBe(0);
+    expect(JSON.parse(json.stdout)).toEqual(status);
+    expect(offline).toHaveBeenCalledTimes(2);
   });
 
   it('accepts Ultra checkout and shows the new paid plan list in help', async () => {

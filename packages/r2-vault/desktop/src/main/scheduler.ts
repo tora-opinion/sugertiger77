@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isSubscriptionUsable } from 'r2-vault-contracts';
-import { VaultServiceError } from 'r2-vault-client';
+import { hasReachedMonthlySyncLimit, VaultServiceError } from 'r2-vault-client';
 import type { BackupResult, DesktopEvent, RunStatus, ScheduleConfig, VaultService } from 'r2-vault-client';
 
 const HOUR_MS = 60 * 60 * 1_000;
@@ -308,13 +308,14 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     scheduleTimer?.unref?.();
   }
 
-  async function checkPrerequisites(): Promise<void> {
+  async function checkPrerequisites(): Promise<boolean> {
     if (!(await deps.service.getSession())) throw new VaultServiceError('not_signed_in', 'Sign in before scheduled backup.');
     if (!(await deps.service.hasKey())) throw new VaultServiceError('no_key', 'Set up a recovery key before scheduled backup.');
     const account = await deps.service.getAccount();
     if (!isSubscriptionUsable(account.subscriptionStatus)) {
       throw new VaultServiceError('subscription_inactive', 'An active subscription is required for scheduled backup.');
     }
+    return hasReachedMonthlySyncLimit(account);
   }
 
   async function deferBusyAttempt(scheduledAt: Date, retryCount: number): Promise<void> {
@@ -337,18 +338,24 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       await deferBusyAttempt(scheduledAt, retryCount);
       return;
     }
-    if (schedule.mode === 'hourly' && deps.isOnBatteryPower()) {
+    const skipAttempt = async (): Promise<void> => {
       state = { ...state, lastSkippedAt: scheduledAt.toISOString(), retryAt: undefined, retryCount: undefined };
       busyRecheckAt = undefined;
       await persistState();
       await publishStatus();
+    };
+    if (schedule.mode === 'hourly' && deps.isOnBatteryPower()) {
+      await skipAttempt();
       return;
     }
 
     let started = false;
     const previousState = state;
     try {
-      await checkPrerequisites();
+      if (await checkPrerequisites()) {
+        await skipAttempt();
+        return;
+      }
       if (deps.isBusy()) {
         await deferBusyAttempt(scheduledAt, retryCount);
         return;
