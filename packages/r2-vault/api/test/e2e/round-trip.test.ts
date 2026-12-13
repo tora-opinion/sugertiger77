@@ -43,6 +43,10 @@ vi.mock('stripe', () => ({
       expire: async (id: string) => { stripeState.calls.push(`expire:${id}`); },
     } };
 
+    readonly invoices = {
+      listLineItems: async () => ({ data: [], has_more: false }),
+    };
+
     readonly subscriptions = {
       retrieve: async (id: string) => {
         stripeState.calls.push(`retrieve:${id}`);

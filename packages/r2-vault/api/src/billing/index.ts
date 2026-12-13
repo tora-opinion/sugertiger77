@@ -7,6 +7,7 @@ import {
   PAID_PLAN_IDS,
   effectiveLlmModel,
   isSubscriptionUsable,
+  llmModelPriceUsdPerMillionTokens,
 } from 'r2-vault-contracts';
 import type {
   AiAddonResponse,
@@ -24,7 +25,6 @@ import {
   type InternalSubscriptionStore,
 } from '../auth/index.js';
 import { isAccountUnavailable } from '../auth/account-state.js';
-import { minimumClassifyReservationCostMicroUsd } from '../llm/index.js';
 import type { Env } from '../env.js';
 
 export interface BillingEnv extends Env {
@@ -89,6 +89,13 @@ export interface StripeLikeClient {
       starting_after?: string;
     }): Promise<{ data: unknown[]; has_more: boolean }>;
   };
+  invoices: {
+    listLineItems(
+      invoiceId: string,
+      params?: Stripe.InvoiceListLineItemsParams,
+      options?: Stripe.RequestOptions,
+    ): Promise<{ data: unknown[]; has_more: boolean }>;
+  };
   webhooks: {
     constructEventAsync(
       payload: string,
@@ -138,6 +145,10 @@ class BillingInputError extends Error {}
 class BillingConfigurationError extends Error {}
 
 const systemClock: BillingClock = { now: () => Date.now() };
+const STRIPE_MINIMUM_INVOICE_AMOUNT_JPY = 50;
+const AI_ADDON_CLOCK_ROUNDING_MARGIN_JPY = 10;
+const MINIMUM_AI_ADDON_PRORATED_PAYMENT_JPY =
+  STRIPE_MINIMUM_INVOICE_AMOUNT_JPY + AI_ADDON_CLOCK_ROUNDING_MARGIN_JPY;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -462,7 +473,32 @@ function invoiceLineIsProration(line: Record<string, unknown>): boolean {
   return isRecord(details) && details.proration === true;
 }
 
-function invoiceLinePaidJpy(line: Record<string, unknown>, amount: number): number {
+function invoiceInteger(record: Record<string, unknown>, key: string): number | null {
+  const value = record[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+    throw new BillingInputError('invalid webhook payload');
+  }
+  return value;
+}
+
+function hasPretaxCreditAmounts(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (value === null) return false;
+  if (!Array.isArray(value)) throw new BillingInputError('invalid webhook payload');
+  let hasCredit = false;
+  for (const credit of value) {
+    if (!isRecord(credit)) throw new BillingInputError('invalid webhook payload');
+    const amount = credit.amount;
+    if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || !isNonEmptyString(credit.type)) {
+      throw new BillingInputError('invalid webhook payload');
+    }
+    if (credit.type !== 'discount') hasCredit = true;
+  }
+  return hasCredit;
+}
+
+function invoiceLineSignedNetJpy(line: Record<string, unknown>, amount: number): number {
   const discountAmounts = line.discount_amounts;
   if (discountAmounts !== undefined && discountAmounts !== null && !Array.isArray(discountAmounts)) {
     throw new BillingInputError('invalid webhook payload');
@@ -479,17 +515,68 @@ function invoiceLinePaidJpy(line: Record<string, unknown>, amount: number): numb
 
   const subtotal = line.subtotal;
   if (subtotal !== undefined && subtotal !== null) {
-    if (typeof subtotal !== 'number' || !Number.isSafeInteger(subtotal) || subtotal < 0) {
+    if (typeof subtotal !== 'number' || !Number.isSafeInteger(subtotal)) {
       throw new BillingInputError('invalid webhook payload');
     }
+    if (amount < 0) return Math.min(amount, subtotal - discountJpy);
     return Math.max(0, Math.min(amount, subtotal - discountJpy));
   }
+  if (amount < 0) return amount - discountJpy;
   return invoiceLineIsProration(line) ? Math.max(0, amount - discountJpy) : amount;
+}
+
+async function completeInvoiceLines(
+  invoice: Record<string, unknown>,
+  invoiceId: string,
+  deps: BillingDependencies,
+): Promise<Record<string, unknown>[] | null> {
+  const lines = invoice.lines;
+  if (!isRecord(lines) || !Array.isArray(lines.data) || typeof lines.has_more !== 'boolean') {
+    throw new BillingInputError('invalid webhook payload');
+  }
+  const embeddedLines: Record<string, unknown>[] = [];
+  for (const rawLine of lines.data) {
+    if (!isRecord(rawLine)) throw new BillingInputError('invalid webhook payload');
+    embeddedLines.push(rawLine);
+  }
+  if (!lines.has_more) return embeddedLines;
+
+  try {
+    const allLines: Record<string, unknown>[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let pageCount = 0; pageCount < 100; pageCount += 1) {
+      const params: { limit: number; starting_after?: string } = { limit: 100 };
+      if (cursor !== undefined) params.starting_after = cursor;
+      const page = await deps.stripe.invoices.listLineItems(invoiceId, params);
+      if (!isRecord(page) || !Array.isArray(page.data) || typeof page.has_more !== 'boolean') {
+        throw new Error('invalid Stripe invoice line list response');
+      }
+      let lastId: string | undefined;
+      for (const rawLine of page.data) {
+        if (!isRecord(rawLine) || !isNonEmptyString(rawLine.id)) {
+          throw new Error('invalid Stripe invoice line list response');
+        }
+        lastId = rawLine.id;
+        allLines.push(rawLine);
+      }
+      if (!page.has_more) return allLines;
+      if (lastId === undefined || seenCursors.has(lastId)) throw new Error('invalid Stripe pagination');
+      seenCursors.add(lastId);
+      cursor = lastId;
+    }
+    throw new Error('Stripe invoice line list exceeded the page limit');
+  } catch {
+    console.warn('stripe_invoice_line_list_incomplete');
+    return null;
+  }
 }
 
 function paidInvoiceAiLines(
   invoice: Record<string, unknown>,
   aiPriceIds: ReadonlySet<string>,
+  lineRecords: readonly Record<string, unknown>[],
+  invoiceId: string,
 ): PaidInvoiceAiLine[] {
   const status = invoice.status;
   if (!isNonEmptyString(status)) throw new BillingInputError('invalid webhook payload');
@@ -502,12 +589,45 @@ function paidInvoiceAiLines(
     if (amountRemaining !== 0) return [];
   }
 
-  const lines = invoice.lines;
-  if (!isRecord(lines) || !Array.isArray(lines.data)) throw new BillingInputError('invalid webhook payload');
-  if (lines.has_more === true) throw new Error('Stripe invoice line list is incomplete');
-  const paidLines: PaidInvoiceAiLine[] = [];
-  for (const rawLine of lines.data) {
-    if (!isRecord(rawLine)) throw new BillingInputError('invalid webhook payload');
+  const invoiceCurrency = invoice.currency;
+  if (!isNonEmptyString(invoiceCurrency)) throw new BillingInputError('invalid webhook payload');
+  if (invoiceCurrency !== 'jpy') return [];
+  const amountPaid = invoiceInteger(invoice, 'amount_paid');
+  const amountDue = invoiceInteger(invoice, 'amount_due');
+  const total = invoiceInteger(invoice, 'total');
+  if (amountPaid === null || amountPaid < 0 || amountDue === null || amountDue < 0 || total === null) {
+    throw new BillingInputError('invalid webhook payload');
+  }
+  const paidOutOfBand = invoice.paid_out_of_band;
+  if (paidOutOfBand !== undefined && paidOutOfBand !== null && typeof paidOutOfBand !== 'boolean') {
+    throw new BillingInputError('invalid webhook payload');
+  }
+  const amountPaidOffStripe = invoiceInteger(invoice, 'amount_paid_off_stripe');
+  if (amountPaidOffStripe !== null && amountPaidOffStripe < 0) {
+    throw new BillingInputError('invalid webhook payload');
+  }
+  const outOfBandKnown = typeof paidOutOfBand === 'boolean' || amountPaidOffStripe !== null;
+  const startingBalance = invoiceInteger(invoice, 'starting_balance');
+  const endingBalance = invoiceInteger(invoice, 'ending_balance');
+  if (
+    !outOfBandKnown ||
+    paidOutOfBand === true ||
+    (amountPaidOffStripe !== null && amountPaidOffStripe !== 0) ||
+    amountPaid <= 0 ||
+    total <= 0 ||
+    (amountDue > 0 && amountDue < STRIPE_MINIMUM_INVOICE_AMOUNT_JPY) ||
+    startingBalance === null || startingBalance !== 0 ||
+    endingBalance === null || endingBalance !== 0 ||
+    hasPretaxCreditAmounts(invoice.total_pretax_credit_amounts)
+  ) {
+    return [];
+  }
+
+  const netByPeriodEnd = new Map<string, number>();
+  for (const rawLine of lineRecords) {
+    const lineCurrency = rawLine.currency;
+    if (!isNonEmptyString(lineCurrency)) throw new BillingInputError('invalid webhook payload');
+    if (lineCurrency !== 'jpy' || hasPretaxCreditAmounts(rawLine.pretax_credit_amounts)) return [];
     const priceId = invoiceLinePriceId(rawLine);
     if (priceId === null || !aiPriceIds.has(priceId)) continue;
     const lineId = rawLine.id;
@@ -516,19 +636,30 @@ function paidInvoiceAiLines(
     if (typeof amount !== 'number' || !Number.isSafeInteger(amount)) {
       throw new BillingInputError('invalid webhook payload');
     }
-    if (amount < 0) continue;
     if (!isNonEmptyString(lineId) || !isRecord(period)) {
       throw new BillingInputError('invalid webhook payload');
     }
     const periodEndIso = periodEnd(period.end);
     if (periodEndIso === null) throw new BillingInputError('invalid webhook payload');
-    paidLines.push({
-      lineId,
-      paidJpy: invoiceLinePaidJpy(rawLine, amount),
-      periodEnd: periodEndIso,
-    });
+    netByPeriodEnd.set(
+      periodEndIso,
+      (netByPeriodEnd.get(periodEndIso) ?? 0) + invoiceLineSignedNetJpy(rawLine, amount),
+    );
   }
-  return paidLines;
+  if (netByPeriodEnd.size === 0) return [];
+
+  return Array.from(netByPeriodEnd, ([periodEndIso, netJpy]) => {
+    const cashJpy = netJpy <= 0
+      ? 0
+      : amountPaid >= total
+        ? netJpy
+        : Math.floor(netJpy * amountPaid / total);
+    return {
+      lineId: `net:${invoiceId}:${periodEndIso}`,
+      paidJpy: cashJpy,
+      periodEnd: periodEndIso,
+    };
+  });
 }
 
 async function recordPaidInvoiceAiBudget(
@@ -536,10 +667,13 @@ async function recordPaidInvoiceAiBudget(
   userId: string,
   invoice: Record<string, unknown>,
   aiPriceIds: ReadonlySet<string>,
+  deps: BillingDependencies,
 ): Promise<void> {
   const invoiceId = readOptionalString(invoice, 'id');
   if (invoiceId === null) throw new BillingInputError('invalid webhook payload');
-  const lines = paidInvoiceAiLines(invoice, aiPriceIds);
+  const lineRecords = await completeInvoiceLines(invoice, invoiceId, deps);
+  if (lineRecords === null) return;
+  const lines = paidInvoiceAiLines(invoice, aiPriceIds, lineRecords, invoiceId);
   if (lines.length === 0) return;
   const createdAt = new Date().toISOString();
   for (const line of lines) {
@@ -896,13 +1030,10 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
           nowMs,
         );
         if (expectedPaymentJpy === null) return internalError();
-        let minimumReservationMicroUsd: number;
-        try {
-          minimumReservationMicroUsd = minimumClassifyReservationCostMicroUsd(effectiveLlmModel(env.LLM_MODEL));
-        } catch {
+        if (llmModelPriceUsdPerMillionTokens(effectiveLlmModel(env.LLM_MODEL)) === null) {
           throw new BillingConfigurationError('LLM model is not priced');
         }
-        if (aiAddonBudgetMicroUsdForPaidJpy(expectedPaymentJpy) < minimumReservationMicroUsd) {
+        if (expectedPaymentJpy < MINIMUM_AI_ADDON_PRORATED_PAYMENT_JPY) {
           return apiError(
             409,
             'ai_addon_period_ending',
@@ -1233,7 +1364,7 @@ async function applyWebhookEvent(
           : null);
       if (!user) return;
       const aiPriceIds = persisted?.aiPriceIds ?? priceConfiguration(env).aiPriceIds;
-      await recordPaidInvoiceAiBudget(env, user.userId, parsed.invoice, aiPriceIds);
+      await recordPaidInvoiceAiBudget(env, user.userId, parsed.invoice, aiPriceIds, deps);
       return;
     }
   }

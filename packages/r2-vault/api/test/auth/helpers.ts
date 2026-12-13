@@ -765,7 +765,7 @@ export class FakeD1 {
       return result([], 1);
     }
     if (normalized.startsWith('update users set plan = coalesce(?1, plan)')) {
-      const [plan, status, subscriptionId, customerId, periodEnd, aiAddon, userId, expectedId] = values;
+      const [plan, status, subscriptionId, customerId, periodEnd, aiAddon, userId, expectedId, budgetCap] = values;
       const user = this.users.get(String(userId));
       if (!user || user.deletion_started_at !== null || user.stripe_subscription_id !== expectedId) return result();
       if (plan !== null) user.plan = plan as FakeUser['plan'];
@@ -776,6 +776,15 @@ export class FakeD1 {
       }
       user.current_period_end = periodEnd as string | null;
       if (aiAddon !== null) user.ai_addon = Number(aiAddon);
+      const ledgerRows = user.current_period_end === null ? [] : [...this.aiBudgetLedger.values()]
+        .filter((row) => row.user_id === user.id && row.period_end === user.current_period_end);
+      if (ledgerRows.length > 0) {
+        user.ai_budget_period_end = user.current_period_end;
+        user.ai_budget_granted_microusd = Math.min(
+          ledgerRows.reduce((sum, row) => sum + row.granted_microusd, 0),
+          Number(budgetCap),
+        );
+      }
       return result([], 1);
     }
     if (normalized.startsWith('update users set ')) {

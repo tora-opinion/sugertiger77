@@ -19,9 +19,13 @@ const R2_USD_PER_GB_MONTH = 0.0185;
 const BYTES_PER_GB = 1000 ** 3;
 
 // T25 の月次試算で固定した為替と消費税率。Stripe 手数料は税込価格に掛ける。
+// R2 操作料・Workers・D1 は未算入。本体プランと AI オプションのサブスク売上には、
+// 決済手数料 3.6% に加えて Stripe Billing 0.7% を差し引く。
 const JPY_PER_USD = 150;
 const TAX_RATE = 0.10;
-const STRIPE_FEE_RATE = 0.036; // https://stripe.com/jp/pricing
+const STRIPE_PAYMENTS_FEE_RATE = 0.036; // https://stripe.com/jp/pricing
+const STRIPE_BILLING_FEE_RATE = 0.007;
+const STRIPE_FEE_RATE = STRIPE_PAYMENTS_FEE_RATE + STRIPE_BILLING_FEE_RATE;
 const MIN_MARGIN_JPY: Record<PaidPlanId, number> = { plus: 0, pro: 300, ultra: 300 };
 
 function netRevenueJpy(priceJpy: number): number {
