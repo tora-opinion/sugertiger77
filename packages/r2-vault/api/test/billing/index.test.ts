@@ -258,6 +258,9 @@ function makeStripeFixture(): {
         return { data: structuredClone(listedSubscriptions), has_more: false };
       },
     },
+    invoices: {
+      listLineItems: async () => ({ data: [], has_more: false }),
+    },
     webhooks: {
       constructEventAsync: async (payload, signature, secret, tolerance, cryptoProvider) => {
         calls.webhookBody = payload;
@@ -414,6 +417,8 @@ function invoiceLine(
   return {
     id,
     amount,
+    currency: 'jpy',
+    pretax_credit_amounts: null,
     price: { id: price },
     period: { start: periodEnd - 2_592_000, end: periodEnd },
   };
@@ -425,12 +430,21 @@ function invoiceObject(
   lines: Record<string, unknown>[],
   overrides: object = {},
 ): Record<string, unknown> {
+  const total = lines.reduce((sum, line) => sum + (typeof line.amount === 'number' ? line.amount : 0), 0);
   return {
     id: 'in_test',
     customer,
     subscription: subscriptionId,
     status: 'paid',
+    currency: 'jpy',
+    amount_paid: Math.max(0, total),
     amount_remaining: 0,
+    amount_due: Math.max(0, total),
+    total,
+    starting_balance: 0,
+    ending_balance: 0,
+    paid_out_of_band: false,
+    total_pretax_credit_amounts: null,
     lines: { data: lines, has_more: false },
     ...overrides,
   };
@@ -1005,7 +1019,7 @@ describe('billing AI add-on', () => {
     expect(budgetRow()).toEqual({
       ai_addon: 1, ai_budget_period_end: endIso, ai_budget_granted_microusd: 500_000,
     });
-    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 2 });
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 1 });
 
     // Renewal grants the newly paid line under the advanced period key; subscription sync alone does not reset it.
     const nextEnd = end + 2_592_000;
@@ -1080,7 +1094,7 @@ describe('billing AI add-on', () => {
     expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
   });
 
-  it('records a zero-yen paid AI line once without granting budget', async () => {
+  it('does not grant or record budget for a zero-cash invoice', async () => {
     const { sqlite, env, fixture, handler, toggle } = setup();
     expect((await toggle(true)).status).toBe(200);
     fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
@@ -1093,12 +1107,10 @@ describe('billing AI add-on', () => {
     );
     expect(response.status).toBe(200);
     expect(sqlite.prepare('SELECT ai_budget_period_end, ai_budget_granted_microusd FROM users').get()).toEqual({
-      ai_budget_period_end: new Date(1_800_000_000 * 1000).toISOString(),
+      ai_budget_period_end: null,
       ai_budget_granted_microusd: 0,
     });
-    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').get()).toEqual({
-      paid_jpy: 0, granted_microusd: 0,
-    });
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
   });
 
   it('ignores a credit AI line without granting budget', async () => {
@@ -1118,6 +1130,234 @@ describe('billing AI add-on', () => {
       .toEqual({ ai_budget_period_end: null, ai_budget_granted_microusd: 0 });
   });
 
+  it.each([
+    ['cash collection is zero', { amount_paid: 0, total: 300 }],
+    ['a minimum-charge carryover', { amount_paid: 0, total: 20, amount_due: 20, ending_balance: 20 }],
+    ['a customer credit balance', { starting_balance: -300 }],
+    ['invoice-level billing credits', {
+      total_pretax_credit_amounts: [{ amount: 100, type: 'credit_balance_transaction' }],
+    }],
+    ['an out-of-band payment', { paid_out_of_band: true }],
+    ['an unknown out-of-band shape', { paid_out_of_band: undefined }],
+    ['an off-Stripe payment amount', { amount_paid_off_stripe: 300 }],
+  ] as const)('does not grant AI budget when %s', async (_label, overrides) => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_uncollected_ai', 'price_ai', 300, 1_800_000_000),
+    ], { id: `in_uncollected_${_label.length}`, ...overrides }), `evt_uncollected_${_label.length}`, 23));
+    const response = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
+    expect(sqlite.prepare('SELECT ai_budget_period_end, ai_budget_granted_microusd FROM users').get())
+      .toEqual({ ai_budget_period_end: null, ai_budget_granted_microusd: 0 });
+  });
+
+  it('does not grant AI budget when an invoice line has billing credits', async () => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const line = invoiceLine('li_credit_grant_ai', 'price_ai', 300, 1_800_000_000);
+    line.pretax_credit_amounts = [{ amount: 150, type: 'credit_balance_transaction' }];
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      line,
+    ], { id: 'in_line_credit_grant' }), 'evt_line_credit_grant', 24));
+    const response = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
+    expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get())
+      .toEqual({ ai_budget_granted_microusd: 0 });
+  });
+
+  it.each([
+    ['invoice', 'usd', 'jpy'],
+    ['line', 'jpy', 'usd'],
+  ] as const)('does not grant AI budget for non-jpy %s currency', async (_label, invoiceCurrency, lineCurrency) => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const line = invoiceLine('li_foreign_currency_ai', 'price_ai', 300, 1_800_000_000);
+    line.currency = lineCurrency;
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      line,
+    ], { id: `in_currency_${invoiceCurrency}`, currency: invoiceCurrency }), `evt_currency_${invoiceCurrency}`, 25));
+    const response = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
+    expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get())
+      .toEqual({ ai_budget_granted_microusd: 0 });
+  });
+
+  it.each([
+    ['fully offset', -300, 0],
+    ['partially offset', -150, 500_000],
+  ] as const)('nets positive and negative AI lines before granting when %s', async (_label, creditAmount, expectedGrant) => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const end = 1_800_000_000;
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_base_net', 'price_plus', 300, end),
+      invoiceLine('li_ai_positive_net', 'price_ai', 300, end),
+      invoiceLine('li_ai_negative_net', 'price_ai', creditAmount, end),
+    ], { id: `in_net_${Math.abs(creditAmount)}` }), `evt_net_${Math.abs(creditAmount)}`, 26));
+    const response = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(sqlite.prepare('SELECT COALESCE(SUM(granted_microusd), 0) AS granted FROM ai_budget_ledger').get())
+      .toEqual({ granted: expectedGrant });
+    expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get())
+      .toEqual({ ai_budget_granted_microusd: expectedGrant });
+  });
+
+  it('scales the net AI amount by the cash-paid fraction of the invoice', async () => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_cash_fraction_ai', 'price_ai', 300, 1_800_000_000),
+    ], { id: 'in_cash_fraction', amount_paid: 150, total: 300 }), 'evt_cash_fraction', 27));
+    const response = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').get()).toEqual({
+      paid_jpy: 150,
+      granted_microusd: 500_000,
+    });
+  });
+
+  it('paginates incomplete invoice line lists before granting budget', async () => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const end = 1_800_000_000;
+    const baseLine = invoiceLine('li_base_page', 'price_plus', 300, end);
+    const aiLine = invoiceLine('li_ai_second_page', 'price_ai', 300, end);
+    const listParams: Array<Stripe.InvoiceListLineItemsParams | undefined> = [];
+    fixture.stripe.invoices.listLineItems = async (_invoiceId, params?) => {
+      listParams.push(params ? { ...params } : params);
+      return listParams.length === 1
+        ? { data: [structuredClone(baseLine)], has_more: true }
+        : { data: [structuredClone(aiLine)], has_more: false };
+    };
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      baseLine,
+    ], {
+      id: 'in_paged_lines',
+      total: 600,
+      amount_paid: 600,
+      lines: { data: [baseLine], has_more: true },
+    }), 'evt_paged_lines', 28));
+    const response = await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(listParams).toEqual([{ limit: 100 }, { limit: 100, starting_after: 'li_base_page' }]);
+    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').get()).toEqual({
+      paid_jpy: 300,
+      granted_microusd: 1_000_000,
+    });
+  });
+
+  it('fails closed without retries when invoice lines cannot be paginated', async () => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    let listCalls = 0;
+    fixture.stripe.invoices.listLineItems = async () => {
+      listCalls += 1;
+      throw new Error('Stripe unavailable');
+    };
+    const line = invoiceLine('li_ai_unlisted', 'price_ai', 300, 1_800_000_000);
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      line,
+    ], {
+      id: 'in_unlisted_lines',
+      lines: { data: [line], has_more: true },
+    }), 'evt_unlisted_lines', 29));
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    onTestFinished(() => warning.mockRestore());
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await billingResponse(
+        handler,
+        request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+        env,
+      );
+      expect(response.status).toBe(200);
+    }
+    expect(listCalls).toBe(1);
+    expect(warning).toHaveBeenCalledWith('stripe_invoice_line_list_incomplete');
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
+    expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get())
+      .toEqual({ ai_budget_granted_microusd: 0 });
+  });
+
+  it('grants a mismatched paid ledger entry once the subscription period catches up', async () => {
+    const { sqlite, env, fixture, handler, toggle } = setup();
+    const oldEnd = 1_800_000_000;
+    const newEnd = oldEnd + 2_592_000;
+    const newEndIso = new Date(newEnd * 1000).toISOString();
+    const subscriptionAt = (end: number) => ({
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus', end),
+      items: { data: [
+        {
+          id: 'si_base', price: 'price_plus', quantity: 1,
+          current_period_start: end - 2_592_000,
+          current_period_end: end,
+        },
+        { id: 'si_price_ai', price: 'price_ai', quantity: 1 },
+      ] },
+      metadata: { aiPriceId: 'price_ai' },
+    });
+    fixture.setSubscription('sub_123', subscriptionAt(oldEnd));
+    expect((await toggle(true)).status).toBe(200);
+
+    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_early_period_ai', 'price_ai', 300, newEnd),
+    ], { id: 'in_early_period' }), 'evt_early_period_invoice', 30));
+    expect((await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    )).status).toBe(200);
+    expect(sqlite.prepare('SELECT current_period_end, ai_budget_period_end, ai_budget_granted_microusd FROM users').get())
+      .toEqual({
+        current_period_end: new Date(oldEnd * 1000).toISOString(),
+        ai_budget_period_end: null,
+        ai_budget_granted_microusd: 0,
+      });
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 1 });
+
+    fixture.setSubscription('sub_123', subscriptionAt(newEnd));
+    fixture.setEvent(webhookEvent('customer.subscription.updated',
+      { id: 'sub_123', customer: TEST_CUSTOMER_ID }, 'evt_period_caught_up', 31));
+    expect((await billingResponse(
+      handler,
+      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
+      env,
+    )).status).toBe(200);
+    expect(sqlite.prepare('SELECT current_period_end, ai_budget_period_end, ai_budget_granted_microusd FROM users').get())
+      .toEqual({
+        current_period_end: newEndIso,
+        ai_budget_period_end: newEndIso,
+        ai_budget_granted_microusd: 1_000_000,
+      });
+  });
+
   it('grants only the discounted amount from a modern invoice line', async () => {
     const { sqlite, env, fixture, handler, toggle } = setup();
     expect((await toggle(true)).status).toBe(200);
@@ -1126,6 +1366,7 @@ describe('billing AI add-on', () => {
     line.pricing = { price_details: { price: 'price_ai' }, type: 'price_details' };
     line.parent = { type: 'subscription_item_details', subscription_item_details: { proration: true } };
     line.discount_amounts = [{ amount: 60, discount: 'di_test' }];
+    line.pretax_credit_amounts = [{ amount: 60, type: 'discount' }];
     fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       line,
     ], { id: 'in_discounted' }), 'evt_discounted', 22));
@@ -1456,6 +1697,28 @@ describe('billing AI add-on', () => {
     });
     expect(update).not.toHaveBeenCalled();
     expect(stored()?.ai_addon).toBe(0);
+  });
+
+  it.each([
+    ['59 yen', 509_760, 409],
+    ['60 yen', 518_400, 200],
+  ] as const)('handles the expected proration boundary for %s', async (_label, remainingSeconds, expectedStatus) => {
+    const { fixture, toggle, update, stored } = setup();
+    const end = 1_700_000_000 + remainingSeconds;
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      current_period_start: end - 2_592_000,
+      current_period_end: end,
+      items: { data: [{
+        id: 'si_base', price: 'price_plus', quantity: 1,
+        current_period_start: end - 2_592_000,
+        current_period_end: end,
+      }] },
+    });
+    const response = await toggle(true);
+    expect(response.status).toBe(expectedStatus);
+    expect(update).toHaveBeenCalledTimes(expectedStatus === 200 ? 1 : 0);
+    expect(stored()?.ai_addon).toBe(expectedStatus === 200 ? 1 : 0);
   });
 
   it('leaves an in-flight webhook lock intact and allows a retry once it completes', async () => {

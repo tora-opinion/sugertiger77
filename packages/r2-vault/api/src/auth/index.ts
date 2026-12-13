@@ -1,4 +1,5 @@
 import {
+  AI_ADDON_MONTHLY_BUDGET_MICROUSD,
   PLAN_MONTHLY_SYNC_LIMIT,
   PLAN_QUOTA_BYTES,
   effectiveLlmModel,
@@ -767,7 +768,28 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
         `UPDATE users
          SET plan = COALESCE(?1, plan), subscription_status = ?2, stripe_subscription_id = ?3,
              stripe_customer_id = COALESCE(CASE WHEN ?3 IS NULL THEN stripe_customer_id END, ?4, stripe_customer_id),
-             current_period_end = ?5, ai_addon = COALESCE(?6, ai_addon)
+             current_period_end = ?5, ai_addon = COALESCE(?6, ai_addon),
+             ai_budget_period_end = CASE
+               WHEN ?5 IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM ai_budget_ledger
+                 WHERE user_id = users.id AND period_end = ?5
+               ) THEN ?5
+               ELSE ai_budget_period_end
+             END,
+             ai_budget_granted_microusd = CASE
+               WHEN ?5 IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM ai_budget_ledger
+                 WHERE user_id = users.id AND period_end = ?5
+               ) THEN (
+                 SELECT CASE
+                   WHEN COALESCE(SUM(granted_microusd), 0) < ?9 THEN COALESCE(SUM(granted_microusd), 0)
+                   ELSE ?9
+                 END
+                 FROM ai_budget_ledger
+                 WHERE user_id = users.id AND period_end = ?5
+               )
+               ELSE ai_budget_granted_microusd
+             END
          WHERE id = ?7 AND deletion_started_at IS NULL AND stripe_subscription_id IS ?8`,
       ).bind(
         ended ? 'free' : state.plan ?? null,
@@ -778,6 +800,7 @@ export function createSubscriptionStore(env: Env): InternalSubscriptionStore {
         ended ? 0 : state.aiAddon === undefined ? null : Number(state.aiAddon),
         userId,
         expectedSubscriptionId,
+        AI_ADDON_MONTHLY_BUDGET_MICROUSD,
       ).run();
       return result.meta.changes === 1;
     },
