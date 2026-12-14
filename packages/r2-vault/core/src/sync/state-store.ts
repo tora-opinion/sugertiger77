@@ -8,8 +8,8 @@ import { TextDecoder } from 'node:util';
 // 署名は司令塔が固定済み（J4=同期エンジンがこの署名に依存している）。署名を変えず、中身だけ実装すること。
 
 export type StateRecoveryReason = 'invalid-json' | 'invalid-schema';
-/** First the data commit is unconfirmed, then the key is eligible for publication. A number records an attempted CAS. */
-export interface DeferredRescue {
+/** Metadata recorded before sending the data commit, with the object key as the journal key. */
+export interface UnpublishedUpload {
   path: string;
   sha256: string;
   size: number;
@@ -18,7 +18,8 @@ export interface DeferredRescue {
   dataCommitPending?: true;
 }
 
-export type UnpublishedUploadState = 'data-commit-pending' | 'legacy-rescue-unknown' | null | number | DeferredRescue;
+/** Older journals used scalars for data uploads and staging objects. */
+export type UnpublishedUploadState = 'data-commit-pending' | 'legacy-rescue-unknown' | null | number | UnpublishedUpload;
 
 export interface PendingManifest {
   stagingKey: string;
@@ -82,16 +83,16 @@ function isValidIso8601DateTime(value: string): boolean {
   return Number.isFinite(Date.parse(value));
 }
 
-function normalizeDeferredRescue(value: object, key: string): DeferredRescue {
-  const { path, sha256, size, mtimeMs, createdAt, dataCommitPending } = value as Partial<DeferredRescue>;
+function normalizeUnpublishedUpload(value: object, key: string): UnpublishedUpload {
+  const { path, sha256, size, mtimeMs, createdAt, dataCommitPending } = value as Partial<UnpublishedUpload>;
   if (!/^[A-Za-z0-9_-]{43}$/.test(key)
-    || typeof path !== 'string' || path.length === 0 || /\p{Cc}/u.test(path)
+    || typeof path !== 'string' || path.length === 0 || path.includes('\0')
     || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)
     || typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0
     || typeof mtimeMs !== 'number' || !Number.isFinite(mtimeMs)
     || typeof createdAt !== 'string' || !isValidIso8601DateTime(createdAt)
     || (dataCommitPending !== undefined && dataCommitPending !== true)) {
-    throw new TypeError('Invalid deferred rescue');
+    throw new TypeError('Invalid unpublished upload metadata');
   }
   return { path, sha256, size, mtimeMs, createdAt, ...(dataCommitPending ? { dataCommitPending: true } : {}) };
 }
@@ -127,7 +128,7 @@ function normalizeSyncState(state: unknown): SyncState {
         throw new TypeError('Invalid unpublished upload');
       }
       if (uploadState !== null && typeof uploadState === 'object' && !Array.isArray(uploadState)) {
-        uploads.set(key, normalizeDeferredRescue(uploadState, key));
+        uploads.set(key, normalizeUnpublishedUpload(uploadState, key));
       } else if (uploadState === null || uploadState === 'data-commit-pending'
         || (uploadState === 'legacy-rescue-unknown' && /^[A-Za-z0-9_-]{43}$/.test(key))
         || (typeof uploadState === 'number' && Number.isSafeInteger(uploadState) && uploadState >= 0)) {

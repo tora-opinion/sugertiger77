@@ -1495,7 +1495,7 @@ describe('createSyncEngine', () => {
     expect(storage.objects.has(key)).toBe(true);
     currentTime = new Date('2026-02-09T00:00:00.000Z');
     storage.state.serverTimeMs = currentTime.getTime();
-    await sync.run([]);
+    await sync.run([], undefined, { scope: { scannedRoots: [dir], unreadable: [] } });
     expect(storage.commits.at(-1)?.deleted).toContain(reappeared.manifest.entries[filePath]!.objectKey);
   });
 
@@ -2074,7 +2074,10 @@ describe('createSyncEngine', () => {
       const first = await engine(storage, crypto, { stateStore, retentionDays: 7 }).run([await candidate(a)], undefined, options(a));
       expect(first.failed).toEqual([{ path: MANIFEST_OBJECT_KEY, error: expect.stringContaining('Connection lost') }]);
       const key = storage.commits[0]!.uploaded[0]!;
-      expect((await stateStore.load()).unpublishedUploads).toEqual([[key, 0]]);
+      expect((await stateStore.load()).unpublishedUploads).toEqual([[key, {
+        path: a, sha256: createHash('sha256').update('first').digest('hex'),
+        size: 5, mtimeMs: fixedTime.getTime(), createdAt: fixedTime.toISOString(),
+      }]]);
       storage.api.commit = commit;
       const restart = (retentionDays: 0 | 7 = 7) => engine(storage, crypto, {
         stateStore: createFileStateStore(dir, 'account'), retentionDays,
@@ -2129,11 +2132,12 @@ describe('createSyncEngine', () => {
       expect(result.manifest.entries[a].sha256).toBe(staged.entries[a].sha256);
       expect(storage.commits.at(-1)?.manifest?.stagingKey).not.toBe(original.stagingKey);
       expect(storage.objects.has(original.stagingKey)).toBe(false);
-      expect(storage.objects.has(key)).toBe(false);
+      expect(result.manifest.entries[a].objectKey).toBe(key);
+      expect(storage.objects.has(key)).toBe(true);
     });
 
-    it.each([true, false])('backs up B instead of publishing A after a root change (fence: %s)', async (fenced) => {
-      const { b, storage, key, original, options, stateStore, restart } = await interruptFirstBackup();
+    it.each([true, false])('recovers committed A alongside B after a root change (fence: %s)', async (fenced) => {
+      const { a, b, storage, key, original, options, stateStore, restart } = await interruptFirstBackup();
       if (!fenced) {
         const download = storage.api.downloadUrls;
         storage.api.downloadUrls = async (keys) => {
@@ -2144,13 +2148,14 @@ describe('createSyncEngine', () => {
       }
       const result = await restart().run([await candidate(b, 'review')], undefined, options(b));
       expect(result.failed).toEqual([]);
-      expect(Object.keys(result.manifest.entries)).toEqual([b]);
+      expect(Object.keys(result.manifest.entries).sort()).toEqual([a, b]);
+      expect(result.manifest.entries[a].objectKey).toBe(key);
       expect(storage.state.manifestVersion).toBe(1);
       expect(storage.commits.some(({ manifest }) => manifest?.stagingKey === original.stagingKey)).toBe(false);
-      expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual(fenced ? [key, original.stagingKey] : []);
-      expect(storage.objects.has(key)).toBe(!fenced);
+      expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual(fenced ? [original.stagingKey] : []);
+      expect(storage.objects.has(key)).toBe(true);
       expect(storage.objects.has(original.stagingKey)).toBe(!fenced);
-      expect((await stateStore.load()).unpublishedUploads).toEqual(fenced ? undefined : [[key, 0], [original.stagingKey, null]]);
+      expect((await stateStore.load()).unpublishedUploads).toEqual(fenced ? undefined : [[original.stagingKey, null]]);
       if (fenced) {
         expect(storage.state.deletionEpoch).toBe(1);
         // The fenced cleanup already released and deleted the abandoned staging
@@ -2188,19 +2193,19 @@ describe('createSyncEngine', () => {
       const { a, b, storage, key, original, options, restart } = await interruptFirstBackup();
       const commit = storage.api.commit;
       storage.api.commit = async (uploaded, deleted, manifest, deleteBaseVersion) => {
-        if (deleted.includes(key)) await commit([], [], original);
+        if (deleted.includes(original.stagingKey)) await commit([], [], original);
         return commit(uploaded, deleted, manifest, deleteBaseVersion);
       };
       const result = await restart().run([await candidate(b)], undefined, options(b));
       expect(result.failed).toEqual([]);
-      expect(result.warnings).toEqual(['pending-delete-failed:2']);
+      expect(result.warnings).toEqual(['pending-delete-failed:1']);
       expect(result.manifest.entries[a]?.objectKey).toBe(key);
       expect(result.manifest.entries[b]).toBeDefined();
       expect(storage.objects.has(key)).toBe(true);
     });
 
-    it('can still reclaim A after its deletion failed and the response for B was lost at the same base version', async () => {
-      const { b, key, original, storage, options, restart } = await interruptFirstBackup();
+    it('preserves both files when stage cleanup fails and the replacement publication loses its reply', async () => {
+      const { a, b, key, original, storage, options, restart, stateStore } = await interruptFirstBackup();
       const commit = storage.api.commit;
       storage.api.commit = async (uploaded, deleted, manifest, deleteBaseVersion) => {
         if (deleted.length) throw new Error('Cleanup offline');
@@ -2213,12 +2218,15 @@ describe('createSyncEngine', () => {
       expect(interrupted.failed).toEqual([
         { path: MANIFEST_OBJECT_KEY, error: expect.stringContaining('Manifest save failed') },
       ]);
-      expect(interrupted.warnings).toEqual(['pending-delete-failed:2']);
+      expect(interrupted.warnings).toEqual(['pending-delete-failed:1']);
       expect(storage.objects.has(key)).toBe(true);
       storage.api.commit = commit;
       const result = await restart().run(scan, undefined, options(b));
-      expect(result).toMatchObject({ uploaded: 1, failed: [] });
-      expect(storage.objects.has(key)).toBe(false);
+      expect(result).toMatchObject({ uploaded: 2, failed: [] });
+      expect(result.manifest.entries[a].objectKey).toBe(key);
+      expect(storage.objects.has(key)).toBe(true);
+      expect(storage.objects.has(original.stagingKey)).toBe(false);
+      expect((await stateStore.load()).unpublishedUploads).toBeUndefined();
       expect(storage.objects.has(result.manifest.entries[b]!.objectKey)).toBe(true);
       expect(storage.state.manifestVersion).toBe(1);
     });
@@ -2235,8 +2243,8 @@ describe('createSyncEngine', () => {
         const result = await restart(retention).run([await candidate(a)], undefined, { scope });
         expect(result.failed).toEqual([]);
         expect(result.manifest.retentionDays).toBe(retention);
-        expect(result.manifest.entries[a]!.objectKey).not.toBe(key);
-        expect(storage.objects.has(key)).toBe(false);
+        expect(result.manifest.entries[a]!.objectKey).toBe(key);
+        expect(storage.objects.has(key)).toBe(true);
         expect(storage.commits.some(({ manifest }) => manifest?.stagingKey === original.stagingKey)).toBe(false);
       },
     );
@@ -2251,17 +2259,19 @@ describe('createSyncEngine', () => {
       expect(result.failed).toEqual([]);
       expect(result.manifest.entries[a]?.sha256).toBe(createHash('sha256').update('other').digest('hex'));
       expect(storage.state.manifestVersion).toBe(applied ? 2 : 1);
-      expect(storage.objects.has(key)).toBe(applied);
-      if (applied) expect(result.manifest.entries[a]?.versions?.[0]?.objectKey).toBe(key);
+      expect(storage.objects.has(key)).toBe(true);
+      expect(result.manifest.entries[a]?.versions?.[0]?.objectKey).toBe(key);
     });
 
-    it('does not consume a publication when all selected files become unreadable', async () => {
-      const { a, storage, options, restart } = await interruptFirstBackup();
+    it('publishes already committed data when the selected source becomes unreadable', async () => {
+      const { a, key, storage, options, restart } = await interruptFirstBackup();
       const stale = await candidate(a);
       await rm(a);
       const result = await restart().run([stale], undefined, options(a));
       expect(result.failed).toEqual([{ path: a, error: expect.any(String) }]);
-      expect(storage.state.manifestVersion).toBe(0);
+      expect(result.manifest.entries[a].objectKey).toBe(key);
+      expect(result.uploaded).toBe(1);
+      expect(storage.state.manifestVersion).toBe(1);
     });
   });
 
@@ -2502,27 +2512,18 @@ describe('createSyncEngine', () => {
     expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     currentTime = new Date('2026-01-08T00:00:00.000Z');
     storage.state.serverTimeMs = currentTime.getTime();
-    await sync.run([]);
+    await sync.run([], undefined, { scope: { scannedRoots: ['/saved'], unreadable: [] } });
     expect(storage.commits.at(-1)?.deleted).toContain(baseManifest.entries[expiredPath]?.objectKey);
     expect(storage.commits.filter(({ manifest }) => manifest !== undefined).map(({ manifest }) => manifest?.baseVersion)).toEqual([1, 2]);
   });
 
-  it('retries a failed cleanup at the start of the next run before uploading a fresh object', async () => {
+  it('confirms a data commit on the next run and publishes the existing object', async () => {
     const dir = await makeTempDir();
     const filePath = path.join(dir, 'commit-retry.txt');
     await writeFile(filePath, 'saved before commit');
     const crypto = fakeCipher();
     const storage = makeFakeStorage(crypto);
     storage.state.commitFailuresRemaining = 1;
-    const commit = storage.api.commit;
-    let failDelete = true;
-    storage.api.commit = async (uploaded, deleted, manifest, deleteBaseVersion) => {
-      if (deleted.length > 0 && failDelete) {
-        failDelete = false;
-        storage.state.commitFailuresRemaining = 1;
-      }
-      return commit(uploaded, deleted, manifest, deleteBaseVersion);
-    };
     const sync = engine(storage, crypto);
     const candidates = [await candidate(filePath)];
     const first = await sync.run(candidates);
@@ -2532,19 +2533,29 @@ describe('createSyncEngine', () => {
     expect(first.failed).toEqual([
       { path: filePath, error: expect.stringContaining('Commit failed') },
     ]);
-    expect(first.warnings).toEqual(['pending-delete-failed:1']);
+    expect(first.warnings).toBeUndefined();
     expect(storage.objects.has(objectKey)).toBe(true);
-    expect(storage.commits.at(-1)?.deleted).toEqual([objectKey]);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+
+    storage.state.commitFailuresRemaining = 1;
+    expect(await sync.run(candidates)).toMatchObject({
+      uploaded: 0, failed: [{ path: filePath, error: 'Previous upload could not be confirmed' }],
+    });
+    expect(storage.putContentLengths).toHaveLength(1);
+    expect(storage.objects.has(objectKey)).toBe(true);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+
     const beforeRetry = storage.commits.length;
     const second = await sync.run(candidates);
 
     expect(second.uploaded).toBe(1);
     expect(second.failed).toEqual([]);
     expect(second.manifest.entries[filePath]).toBeDefined();
-    expect(second.manifest.entries[filePath]!.objectKey).not.toBe(objectKey);
-    expect(storage.commits[beforeRetry]?.deleted).toEqual([objectKey]);
-    expect(storage.commits.filter(({ uploaded }) => uploaded.includes(objectKey))).toHaveLength(2);
-    expect(storage.objects.has(objectKey)).toBe(false);
+    expect(second.manifest.entries[filePath]!.objectKey).toBe(objectKey);
+    expect(storage.commits[beforeRetry]?.uploaded).toEqual([objectKey]);
+    expect(storage.commits.filter(({ uploaded }) => uploaded.includes(objectKey))).toHaveLength(3);
+    expect(storage.objects.has(objectKey)).toBe(true);
+    expect(storage.putContentLengths).toHaveLength(2);
     await sync.run(candidates);
     expect(storage.commits.at(-1)?.uploaded ?? []).not.toContain(objectKey);
   });
@@ -2662,7 +2673,7 @@ describe('createSyncEngine', () => {
     expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     currentTime = new Date('2026-01-08T00:00:00.000Z');
     storage.state.serverTimeMs = currentTime.getTime();
-    expect((await sync.run(candidates)).failed).toEqual([]);
+    expect((await sync.run(candidates, undefined, { scope: { scannedRoots: [dir, '/expired'], unreadable: [] } })).failed).toEqual([]);
     expect(storage.commits.map(({ uploaded, manifest, deleted }) => [uploaded.length, Boolean(manifest), deleted.length])).toEqual([
       [500, false, 0], [1, false, 0], [0, true, 0], [0, false, 500], [0, false, 1],
     ]);
@@ -2684,7 +2695,7 @@ describe('createSyncEngine', () => {
     expect(uploadedKeys.some((key) => deletedKeys.includes(key))).toBe(false);
   });
 
-  it('publishes successful batches, deletes failed batch keys, and uploads only missing paths on retry', async () => {
+  it('publishes successful batches and confirms the other batch on retry without uploading it again', async () => {
     const dir = await makeTempDir();
     const candidates = [];
     for (let index = 0; index < 1000; index += 1) {
@@ -2705,9 +2716,9 @@ describe('createSyncEngine', () => {
     expect(first.failed).toHaveLength(failedKeys.length);
     expect(first.failed.every(({ path, error }) => !first.manifest.entries[path] && error.includes('Commit failed'))).toBe(true);
     expect(storage.commits[2]?.manifest).toBeDefined();
-    expect(storage.commits[3]).toEqual({ uploaded: failedKeys, deleted: [] });
-    expect(storage.commits[4]).toEqual({ uploaded: [], deleted: failedKeys });
-    expect(failedKeys.every((key) => !storage.objects.has(key))).toBe(true);
+    expect(storage.commits).toHaveLength(3);
+    expect(failedKeys.every((key) => storage.objects.has(key))).toBe(true);
+    const writes = storage.putContentLengths.length;
 
     const beforeRetry = storage.commits.length;
     const second = await sync.run(candidates);
@@ -2717,7 +2728,9 @@ describe('createSyncEngine', () => {
     expect(Object.keys(second.manifest.entries)).toHaveLength(candidates.length);
     expect(storage.commits.at(-1)?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
     const retriedKeys = storage.commits.slice(beforeRetry).flatMap(({ uploaded }) => uploaded);
-    expect([...successfulKeys, ...failedKeys].some((key) => retriedKeys.includes(key))).toBe(false);
+    expect(retriedKeys).toEqual(failedKeys);
+    expect(storage.putContentLengths).toHaveLength(writes + 1);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     expect(successfulKeys.length).toBeGreaterThan(0);
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
   }, 15_000);
@@ -2753,7 +2766,7 @@ describe('createSyncEngine', () => {
     expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     currentTime = new Date('2026-01-08T00:00:00.000Z');
     storage.state.serverTimeMs = currentTime.getTime();
-    expect((await sync.run([])).failed).toEqual([]);
+    expect((await sync.run([], undefined, { scope: { scannedRoots: ['/deleted'], unreadable: [] } })).failed).toEqual([]);
     expect(storage.commits.map(({ deleted }) => deleted.length)).toEqual([0, 500, 500, 1]);
     expect(storage.commits.at(-1)?.uploaded).toEqual([]);
     expect(storage.commits[0]?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
@@ -2779,11 +2792,11 @@ describe('createSyncEngine', () => {
     currentTime = new Date('2026-01-08T00:00:00.000Z');
     storage.state.serverTimeMs = currentTime.getTime();
     storage.state.failCommitCalls.add(storage.state.commitCallCount + 1);
-    expect(await sync.run([])).toMatchObject({ failed: [], warnings: ['pending-delete-failed:1'] });
+    expect(await sync.run([], undefined, { scope: { scannedRoots: [dir], unreadable: [] } })).toMatchObject({ failed: [], warnings: ['pending-delete-failed:1'] });
     expect(storage.objects.has(oldKey)).toBe(true);
 
     const beforeRetry = storage.commits.length;
-    const recovered = await sync.run([await candidate(filePath)]);
+    const recovered = await sync.run([await candidate(filePath)], undefined, { scope: { scannedRoots: [dir], unreadable: [] } });
     const newKey = recovered.manifest.entries[filePath]!.objectKey;
     expect(newKey).not.toBe(oldKey);
     expect(storage.objects.has(newKey)).toBe(true);

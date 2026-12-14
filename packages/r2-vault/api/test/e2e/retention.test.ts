@@ -132,7 +132,7 @@ it('keeps a superseded version for seven days, restores it as of an earlier time
     expect(harness.bucket.objects.has(v1R2Key)).toBe(true);
 
     currentTime = new Date(currentTime.getTime() + 7 * DAY_MS + 1);
-    const reclaimed = await engine.run(v2Candidates);
+    const reclaimed = await engine.run(v2Candidates, undefined, { scope: { scannedRoots: [tempRoot], unreadable: [] } });
     expect(reclaimed.failed).toEqual([]);
     expect(harness.bucket.objects.has(v1R2Key)).toBe(false);
     // The acknowledged delete leaves the queue on the next sync, even with no file changes.

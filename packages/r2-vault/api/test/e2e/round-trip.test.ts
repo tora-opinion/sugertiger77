@@ -364,7 +364,9 @@ describe('real router + core end-to-end round trips', () => {
       expect(harness.objectBytes.has(twoR2Key)).toBe(true);
 
       currentTime = new Date(currentTime.getTime() + 7 * 24 * 60 * 60 * 1000 + 1);
-      const reclaimed = await engine.run(toCandidates(afterDeleteEntries));
+      const reclaimed = await engine.run(toCandidates(afterDeleteEntries), undefined, {
+        scope: { scannedRoots: [source], unreadable: [] },
+      });
       expect(reclaimed.failed).toEqual([]);
       expect(harness.objectBytes.has(twoR2Key)).toBe(false);
       expect(harness.bucket.objects.has(twoR2Key)).toBe(false);
