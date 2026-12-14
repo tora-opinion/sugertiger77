@@ -1,22 +1,32 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { access, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { access, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import { Readable } from 'node:stream';
 import {
   PAID_PLAN_IDS,
   PLAN_IDS,
+  isSubscriptionUsable,
 } from 'r2-vault-contracts';
 import {
   createApiClient,
   createClassifier,
   createFileStateStore,
   createSyncEngine,
+  connectDiskVault,
+  diskDestinationStatus,
+  DiskDestinationError,
+  isDiskBackupPath,
   listScanRoots,
+  openDiskDestination,
+  readVaultVersions,
   scan,
+  selectDiskVault,
   VaultApiError,
   vaultCrypto,
+  type DiskIdentity,
   type RunResult as CoreRunResult,
+  type SyncEngine,
 } from 'r2-vault-core';
 import type {
   AiAddonRequest,
@@ -34,12 +44,16 @@ import type {
   Verdict,
 } from 'r2-vault-contracts';
 import type { SecretStore } from './key-store.js';
+import { createDiskSettings, digest, diskErrorToService, validateDestination, validateDiskPath } from './disk-settings.js';
 import {
   hasReachedMonthlySyncLimit,
   isCheckoutOptions,
+  isDiskVaultId,
+  DiskPlanNotAllowedError,
   VaultServiceError,
   type AccountInfo,
   type BackupResult,
+  type DestinationStatus,
   type PlanReport,
   type ProgressEvent,
   type RestoreRequest,
@@ -60,6 +74,7 @@ const MASTER_KEY_PREFIX = 'master-key-';
 const MAX_USER_ID_LENGTH = 64 - MASTER_KEY_PREFIX.length;
 const SCAN_BATCH_SIZE = 128;
 const REQUEST_TIMEOUT_MS = 30_000;
+const STARTUP_REQUEST_TIMEOUT_MS = 3_000;
 const UPLOAD_CHUNK_BYTES = 64 * 1024;
 const REQUEST_RETRIES = 3;
 const UPLOAD_LIMIT_MESSAGE = '今月のアップロード回数の上限に達しました。残りのファイルは来月のバックアップで保存します。';
@@ -79,11 +94,17 @@ export interface VaultServiceDeps {
   secrets: SecretStore;
   /** 既定の API URL を上書き（テスト用） */
   defaultApiUrl?: string;
+  /** Product entry points enable this only in development. */
+  allowApiUrlOverride?: boolean;
   homeDir?: string;
   platform?: 'win32' | 'darwin';
   fetch?: typeof fetch;
   /** Scanner override for deterministic I/O error handling tests. */
   scan?: typeof scan;
+}
+
+export function allowsDevelopmentApiUrl(flag: string | undefined, isPackaged = false): boolean {
+  return !isPackaged && flag === '1';
 }
 
 interface ConfigState {
@@ -101,16 +122,22 @@ function invalidInput(message = '入力内容を確認してください。'): V
   return new VaultServiceError('invalid_input', message);
 }
 
+function validateReadVaultId(path: unknown, vaultId: unknown): string | undefined {
+  if (vaultId === undefined) return undefined;
+  if (path === undefined || !isDiskVaultId(vaultId)) throw invalidInput();
+  return vaultId;
+}
+
 function internalError(): VaultServiceError {
   return new VaultServiceError('internal', '処理に失敗しました。');
 }
 
-function safeFailureText(error: string, token: string, key: Uint8Array): string {
+function safeFailureText(error: string, token: string | null, key: Uint8Array): string {
   let message = error.slice(0, 2000);
   const encodedKey = Buffer.from(key).toString('base64');
   const hexKey = Buffer.from(key).toString('hex');
   for (const secret of [token, encodedKey, hexKey]) {
-    if (secret.length > 0) message = message.replaceAll(secret, '[redacted]');
+    if (secret) message = message.replaceAll(secret, '[redacted]');
   }
   return message;
 }
@@ -203,6 +230,7 @@ function validateConfig(value: unknown, platform: 'win32' | 'darwin'): VaultConf
     exclude: validateGlobList(value.exclude),
     include: validateGlobList(value.include),
     schedule: validateSchedule(value.schedule),
+    destination: validateDestination(value.destination, platform),
   };
 }
 
@@ -340,6 +368,7 @@ function uploadLimitMessage(scope?: UploadLimitScope): string {
 }
 
 function apiErrorToService(error: unknown): VaultServiceError {
+  if (error instanceof DiskDestinationError) return diskErrorToService(error);
   if (!(error instanceof VaultApiError)) return internalError();
   switch (error.code) {
     case 'unauthorized': return new VaultServiceError('not_signed_in', 'ログインし直してください。');
@@ -486,7 +515,7 @@ function trackUploadProgress(body: BodyInit | null | undefined, onProgress: () =
   };
 }
 
-export function createTimedFetch(fetchImpl: typeof fetch, signal?: AbortSignal): typeof fetch {
+export function createTimedFetch(fetchImpl: typeof fetch, signal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_MS): typeof fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const requestSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     if (signal?.aborted || requestSignal?.aborted) throw abortException();
@@ -504,7 +533,7 @@ export function createTimedFetch(fetchImpl: typeof fetch, signal?: AbortSignal):
     };
     const resetTimeout = (): void => {
       clearTimeout(timer);
-      timer = setTimeout(() => controller.abort(new TypeError('Request timed out')), REQUEST_TIMEOUT_MS);
+      timer = setTimeout(() => controller.abort(new TypeError('Request timed out')), timeoutMs);
     };
     signal?.addEventListener('abort', abortFromParent, { once: true });
     if (requestSignal !== signal) requestSignal?.addEventListener('abort', abortFromParent, { once: true });
@@ -588,7 +617,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
   const dataDir = resolve(deps.dataDir);
   const configPath = join(dataDir, 'config.json');
   const statusPath = join(dataDir, 'status.json');
-  const defaultApiUrl = deps.defaultApiUrl ?? DEFAULT_API_URL;
+  const allowApiUrlOverride = deps.allowApiUrlOverride ?? (deps.defaultApiUrl !== undefined);
+  const defaultApiUrl = allowApiUrlOverride ? deps.defaultApiUrl ?? DEFAULT_API_URL : DEFAULT_API_URL;
   const homeDir = deps.homeDir ?? homedir();
   const baseFetch = deps.fetch ?? globalThis.fetch;
   const scanFiles = deps.scan ?? scan;
@@ -596,11 +626,14 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
   let configPromise: Promise<ConfigState> | undefined;
   let configWrite = Promise.resolve();
   let configUpdateQueue = Promise.resolve();
+  let sessionWrites = Promise.resolve();
   let running: Operation = null;
   let operationLocked = false;
   let accountDeletionInProgress = false;
   let lastBackup: BackupResult | undefined;
   let pendingRecoveryPhrase: { userId: string; phrase: string } | undefined;
+
+  const diskSettings = createDiskSettings(dataDir, platform, deps.secrets, atomicWrite);
 
   async function atomicWrite(filePath: string, contents: string): Promise<void> {
     await mkdir(dirname(filePath), { recursive: true });
@@ -635,6 +668,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       exclude: [...value.exclude],
       include: [...value.include],
       schedule: { ...value.schedule },
+      destination: { ...value.destination },
     };
   }
 
@@ -665,11 +699,14 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       return { config: fallback, retentionDaysExplicit: false };
     }
     try {
+      if (!allowApiUrlOverride && isRecord(parsed)) parsed = { ...parsed, apiUrl: DEFAULT_API_URL };
       return {
         config: validateConfig(parsed, platform),
         retentionDaysExplicit: isRecord(parsed) && Object.prototype.hasOwnProperty.call(parsed, 'retentionDays'),
       };
-    } catch {
+    } catch (error) {
+      // Fail closed when a stored disk configuration cannot be read safely.
+      if (isRecord(parsed) && isRecord(parsed.destination) && parsed.destination.kind === 'disk') throw error;
       await quarantine(configPath);
       await atomicWrite(configPath, serializeConfig(fallback, false));
       return { config: fallback, retentionDaysExplicit: false };
@@ -706,7 +743,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     return cloneConfig(next);
   }
 
-  type SecretName = 'session-token' | `master-key-${string}`;
+  type SecretName = 'session-token' | 'session-info' | `master-key-${string}`;
 
   async function readSecret(name: SecretName): Promise<Uint8Array | null> {
     try {
@@ -749,6 +786,37 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     return key?.byteLength === 32 ? new Uint8Array(key) : null;
   }
 
+  async function cachedSession(apiUrl: string, token: string): Promise<SessionInfo | null> {
+    const stored = await readSecret('session-info');
+    if (!stored) return null;
+    try {
+      const value: unknown = JSON.parse(Buffer.from(stored).toString('utf8'));
+      if (!isRecord(value) || value.apiUrl !== apiUrl || value.login !== digest(token)
+        || !isValidUserId(value.userId) || typeof value.email !== 'string' || value.email.length > MAX_EMAIL_LENGTH) return null;
+      return { userId: value.userId, email: value.email };
+    } catch {
+      return null;
+    }
+  }
+
+  async function cacheSession(apiUrl: string, token: string, { userId, email }: SessionInfo): Promise<void> {
+    await writeSecret('session-info', Buffer.from(JSON.stringify({ apiUrl, login: digest(token), userId, email })));
+  }
+
+  async function updateSession(task: () => Promise<void>): Promise<void> {
+    const write = sessionWrites.then(task);
+    sessionWrites = write.catch(() => undefined);
+    return write;
+  }
+
+  async function clearSession(expectedToken?: string): Promise<void> {
+    await updateSession(async () => {
+      if (expectedToken !== undefined && expectedToken !== await tokenValue()) return;
+      await deleteSecret('session-token');
+      await deleteSecret('session-info');
+    });
+  }
+
   async function saveAuthSession(path: '/v1/auth/register' | '/v1/auth/login', input: { email: string; password: string }): Promise<SessionInfo> {
     if (typeof input.email !== 'string' || typeof input.password !== 'string') throw invalidInput();
     const email = input.email.trim().toLowerCase();
@@ -768,7 +836,10 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       throw internalError();
     }
     const auth: AuthResponse = { token: result.token, userId: result.userId };
-    await writeSecret('session-token', new TextEncoder().encode(auth.token));
+    await updateSession(async () => {
+      await cacheSession(config.apiUrl, auth.token, { userId: auth.userId, email });
+      await writeSecret('session-token', new TextEncoder().encode(auth.token));
+    });
     return { userId: auth.userId, email };
   }
 
@@ -780,8 +851,9 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     bearer?: string,
     retry = true,
     signal?: AbortSignal,
+    timeoutMs?: number,
   ): Promise<Response> {
-    const fetchWithTimeout = createTimedFetch(baseFetch, signal);
+    const fetchWithTimeout = createTimedFetch(baseFetch, signal, timeoutMs);
     const headers = new Headers({ accept: 'application/json' });
     if (body !== undefined) headers.set('content-type', 'application/json');
     if (bearer !== undefined) headers.set('authorization', `Bearer ${bearer}`);
@@ -791,8 +863,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       try {
         response = await fetchWithTimeout(`${apiUrl}${path}`, {
           method, headers, body: serialized,
-          // 307/308 で課金 POST が再送されるのも防ぐ。
-          redirect: method === 'POST' && !retry ? 'error' : 'follow',
+          // Keep API requests, including credential submissions, on this origin.
+          redirect: 'error',
         });
       } catch (error) {
         if (signal?.aborted || isAbortError(error)) throw cancelledError();
@@ -812,13 +884,14 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     body?: unknown,
     signal?: AbortSignal,
     tokenOverride?: string,
+    apiUrlOverride?: string,
   ): Promise<unknown> {
     const token = tokenOverride ?? await tokenValue();
     if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
-    const config = await getConfigInternal();
+    const apiUrl = apiUrlOverride ?? (await getConfigInternal()).apiUrl;
     // Checkout 作成・契約変更は、応答を失ってもサーバー側で完了している可能性がある。
     const retry = method === 'GET' || path === '/v1/billing/portal';
-    const response = await request(config.apiUrl, path, method, body, token, retry, signal);
+    const response = await request(apiUrl, path, method, body, token, retry, signal);
     if (response.status === 401) {
       await response.body?.cancel().catch(() => undefined);
       throw new VaultServiceError('not_signed_in', 'ログインし直してください。');
@@ -828,16 +901,215 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
   }
 
   async function readAccount(signal?: AbortSignal, tokenOverride?: string): Promise<AccountInfo> {
-    const value = await authenticatedJson('/v1/me', 'GET', undefined, signal, tokenOverride);
+    const token = tokenOverride ?? await tokenValue();
+    if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
+    const { apiUrl } = await getConfigInternal();
+    const value = await authenticatedJson('/v1/me', 'GET', undefined, signal, token, apiUrl);
     const account = normalizeMe(value);
     if (account === undefined) throw internalError();
+    await rememberSession(apiUrl, token, account);
     return account;
   }
 
-  async function readLastBackup(): Promise<BackupResult | undefined> {
+  async function rememberSession(apiUrl: string, token: string, session: SessionInfo): Promise<void> {
+    // A refresh that finishes after sign-out or another login must not replace its metadata.
+    await updateSession(async () => {
+      if (token !== await tokenValue() || apiUrl !== (await getConfigInternal()).apiUrl) return;
+      const previous = await cachedSession(apiUrl, token);
+      if (previous?.userId === session.userId && previous.email === session.email) return;
+      await cacheSession(apiUrl, token, session);
+    });
+  }
+
+  async function refreshSession(): Promise<SessionInfo | null> {
+    const token = await tokenValue();
+    if (!token) return null;
+    const { apiUrl } = await getConfigInternal();
+    const cached = await cachedSession(apiUrl, token);
+    const response = await request(apiUrl, '/v1/me', 'GET', undefined, token, false, undefined, STARTUP_REQUEST_TIMEOUT_MS)
+      .catch(() => undefined);
+    if (!response) return token === await tokenValue() ? cached : null;
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => undefined);
+      if (cached) await diskSettings.revokeLogin(diskSettings.owner(apiUrl, cached.userId).accountId, token);
+      await clearSession(token);
+      return null;
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return token === await tokenValue() ? cached : null;
+    }
+    const account = normalizeMe(await parseJsonResponse(response).catch(() => undefined));
+    if (token !== await tokenValue()) return null;
+    if (!account) return cached;
+    await rememberSession(apiUrl, token, account);
+    return { userId: account.userId, email: account.email };
+  }
+
+  type RegisteredDisk = Awaited<ReturnType<typeof diskSettings.registrations>>[number];
+
+  async function registrationsAt(config: VaultConfig, path: string): Promise<RegisteredDisk[]> {
+    return (await diskSettings.registrations(config.apiUrl, path))
+      .filter((entry) => entry.path && diskSettings.samePath(config.apiUrl, entry.path, path));
+  }
+
+  async function checkDiskPlan(apiUrl: string, token: string, existing: RegisteredDisk[], signal?: AbortSignal): Promise<
+    { account: AccountInfo; serverTimeMs?: () => number } | { binding: RegisteredDisk }
+  > {
+    async function offlineBinding(): Promise<RegisteredDisk | undefined> {
+      for (const binding of existing) {
+        if (await diskSettings.allowedOffline(binding.accountId, token)) return binding;
+      }
+    }
+    let response: Response | undefined;
+    try {
+      response = await request(apiUrl, '/v1/me', 'GET', undefined, token, true, signal);
+    } catch (error) {
+      if (!(error instanceof VaultServiceError) || error.code !== 'network') throw error;
+    }
+    if (response?.status === 401 || response?.status === 403) {
+      await response.body?.cancel().catch(() => undefined);
+      if (response.status === 401) {
+        const accounts = new Set(existing.map(({ accountId }) => accountId));
+        const session = await cachedSession(apiUrl, token);
+        if (session) accounts.add(diskSettings.owner(apiUrl, session.userId).accountId);
+        await Promise.all([...accounts].map((accountId) => diskSettings.revokeLogin(accountId, token)));
+      }
+      throw new DiskPlanNotAllowedError();
+    }
+    const receivedAt = performance.now();
+    const serverDate = Date.parse(response?.headers.get('date') ?? '');
+    let account: AccountInfo | undefined;
+    if (response?.status === 200) {
+      account = normalizeMe(await parseJsonResponse(response).catch((error: unknown) => {
+        if (signal?.aborted || (error instanceof VaultServiceError && error.code === 'cancelled')) throw error;
+        return undefined;
+      }));
+    } else {
+      await response?.body?.cancel().catch(() => undefined);
+    }
+    signal?.throwIfAborted();
+    if (!account) {
+      const binding = await offlineBinding();
+      if (binding) return { binding };
+      throw new DiskPlanNotAllowedError();
+    }
+    await rememberSession(apiUrl, token, account);
+    const owner = diskSettings.owner(apiUrl, account.userId);
+    const allowed = PAID_PLAN_IDS.some((plan) => plan === account.plan) && account.legacyPlan !== 'basic'
+      && isSubscriptionUsable(account.subscriptionStatus);
+    await diskSettings.confirm(owner.accountId, token, allowed);
+    if (!allowed) throw new DiskPlanNotAllowedError();
+    return {
+      account,
+      ...(Number.isFinite(serverDate) ? { serverTimeMs: () => serverDate + performance.now() - receivedAt } : {}),
+    };
+  }
+
+  async function configureDisk(config: VaultConfig, path: string): Promise<void> {
+    const token = await tokenValue();
+    if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
+    const existing = await registrationsAt(config, path);
+    const confirmation = await checkDiskPlan(config.apiUrl, token, existing);
+    try {
+      const canonical = await realpath(path).catch(() => { throw new DiskDestinationError('destination_unavailable'); });
+      if (isDiskBackupPath(canonical, platform)) throw invalidInput();
+      if ('binding' in confirmation) {
+        await connectDiskVault(path, confirmation.binding);
+        return;
+      }
+      const { account } = confirmation;
+      const previous = existing.find(({ userId }) => userId === account.userId);
+      if (previous) await connectDiskVault(path, previous);
+      const identity = previous ?? await selectDiskVault(path, diskSettings.owner(config.apiUrl, account.userId));
+      await diskSettings.saveBinding(config.apiUrl, path, identity, account.email);
+    } catch (error) {
+      if (error instanceof DiskDestinationError) throw diskErrorToService(error);
+      throw error;
+    }
+  }
+
+  async function diskBindingForRead(config: VaultConfig, path: string, explicitRead: boolean, vaultId?: string) {
+    const registrations = (await diskSettings.registrations(config.apiUrl, path))
+      .filter((entry) => vaultId === undefined || entry.vaultId === vaultId);
+    let matches = registrations.filter((entry) => entry.path && diskSettings.samePath(config.apiUrl, entry.path, path));
+    if (matches.length === 0 && explicitRead) {
+      const unique = new Map(registrations.map((entry) => [entry.vaultId, entry]));
+      for (const entry of unique.values()) {
+        if (await connectDiskVault(path, entry).catch(() => undefined)) matches.push(entry);
+      }
+    }
+    const token = await tokenValue();
+    const session = token && await cachedSession(config.apiUrl, token);
+    const own = session ? matches.find((entry) => entry.userId === session.userId) : undefined;
+    if (!explicitRead && session) return own;
+    if (own) return own;
+    if (matches.length > 1) throw invalidInput('このフォルダーには複数の登録済み保管庫があります。保管庫を選んでください。');
+    return matches[0];
+  }
+
+  async function diskCredentials(identity: DiskIdentity) {
+    const key = await masterKeyValue(identity.userId);
+    if (!key) throw new VaultServiceError('no_key', 'この端末に暗号鍵がありません。');
+    return { identity, key, userId: identity.userId };
+  }
+
+  async function openDiskEngine(
+    config: VaultConfig, path: string, retentionDaysExplicit: boolean, signal: AbortSignal | undefined,
+    access: 'write' | 'read' | 'explicit-read', vaultId?: string,
+  ) {
+    let token: string | null = null;
+    let account: AccountInfo | undefined;
+    let identity: DiskIdentity | undefined;
+    let serverTimeMs: (() => number) | undefined;
+    if (access === 'write') {
+      token = await tokenValue();
+      if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
+      const existing = await registrationsAt(config, path);
+      const confirmation = await checkDiskPlan(config.apiUrl, token, existing, signal);
+      if ('binding' in confirmation) identity = confirmation.binding;
+      else {
+        account = confirmation.account;
+        serverTimeMs = confirmation.serverTimeMs;
+        identity = existing.find(({ userId }) => userId === account?.userId);
+      }
+    } else {
+      identity = await diskBindingForRead(config, path, access === 'explicit-read', vaultId);
+    }
+    if (!identity) throw new DiskDestinationError('destination_unavailable');
+    const credentials = await diskCredentials(identity);
+    const disk = await openDiskDestination(path, identity, { signal, serverTimeMs, manifestKey: credentials.key });
+    if (access === 'write') await disk.verify();
+    const stateStore = createFileStateStore(join(dataDir, 'state', 'disk', credentials.identity.vaultId), credentials.userId);
+    const engine = createSyncEngine({
+      ...disk,
+      crypto: vaultCrypto,
+      key: credentials.key,
+      stateStore,
+      ...(retentionDaysExplicit ? { retentionDays: config.retentionDays } : {}),
+      multipartSleep: (milliseconds) => sleep(milliseconds, signal),
+    });
+    return { disk, engine, credentials: { ...credentials, token, account } };
+  }
+
+  async function destinationStatus(config: VaultConfig, identity?: DiskIdentity): Promise<DestinationStatus> {
+    if (config.destination.kind === 'cloud') return { kind: 'cloud' };
+    const { path } = config.destination;
+    if (identity) {
+      try {
+        const roots = config.roots === 'all' ? await listScanRoots(platform) : config.roots;
+        return { kind: 'disk', path, connected: true, ...await diskDestinationStatus(path, identity, roots) };
+      } catch {
+        // Status is still available while the selected disk is disconnected.
+      }
+    }
+    return { kind: 'disk', path, connected: false, freeBytes: null, sameVolume: false };
+  }
+
+  async function readLastBackup(filePath = statusPath): Promise<BackupResult | undefined> {
     let raw: string;
     try {
-      raw = await readFile(statusPath, 'utf8');
+      raw = await readFile(filePath, 'utf8');
     } catch (error) {
       if (isRecord(error) && error.code === 'ENOENT') return undefined;
       throw internalError();
@@ -846,11 +1118,11 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     try {
       value = JSON.parse(raw) as unknown;
     } catch {
-      await quarantine(statusPath);
+      await quarantine(filePath);
       return undefined;
     }
     if (!isBackupResult(value)) {
-      await quarantine(statusPath);
+      await quarantine(filePath);
       return undefined;
     }
     return value;
@@ -882,10 +1154,11 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       .map((name) => rm(join(stateDirectory, name), { recursive: true, force: true })));
   }
 
-  async function cleanupDeletedAccount(userId: string): Promise<void> {
+  async function cleanupDeletedAccount(apiUrl: string, userId: string): Promise<void> {
     const cleanup = await Promise.allSettled([
-      deleteSecret('session-token'),
+      clearSession(),
       deleteSecret(masterKeyName(userId)),
+      diskSettings.clearAccount(diskSettings.owner(apiUrl, userId).accountId),
       clearUserState(userId),
       rm(statusPath, { force: true }),
     ]);
@@ -895,9 +1168,11 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
 
   async function validateRestoreDestination(destDir: string): Promise<string> {
     const resolved = resolve(destDir);
+    if (isDiskBackupPath(resolved, platform)) throw invalidInput('バックアップ保管庫の中には復元できません。');
     try {
       const targetInfo = await stat(resolved);
       if (!targetInfo.isDirectory()) throw invalidInput('復元先はフォルダーを指定してください。');
+      if (isDiskBackupPath(await realpath(resolved), platform)) throw invalidInput('バックアップ保管庫の中には復元できません。');
       await access(resolved, 2);
       return resolved;
     } catch (error) {
@@ -909,6 +1184,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       try {
         const info = await stat(ancestor);
         if (!info.isDirectory()) throw invalidInput('復元先を作成できません。');
+        if (isDiskBackupPath(await realpath(ancestor), platform)) throw invalidInput('バックアップ保管庫の中には復元できません。');
         await access(ancestor, 2);
         return resolved;
       } catch (error) {
@@ -942,7 +1218,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     config: VaultConfig,
     signal: AbortSignal | undefined,
     report: (event: ProgressEvent, force?: boolean) => void,
-    { token, account }: { token: string; account: AccountInfo },
+    { token, account }: { token: string | null; account?: AccountInfo },
   ): Promise<{
     candidates: Array<{ entry: FileEntry; classification: Classification }>;
     scanned: number;
@@ -973,7 +1249,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       }
     }
     if (signal?.aborted) throw cancelledError();
-    const llm = account.limits.llmEnabled ? createApiClient({
+    const llm = token && account?.limits.llmEnabled ? createApiClient({
       baseUrl: config.apiUrl,
       token,
       fetch: createTimedFetch(baseFetch, signal),
@@ -1033,6 +1309,10 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       };
       for await (const entry of scanFiles(roots, scanOptions)) {
         if (signal?.aborted) throw cancelledError();
+        if (isDiskBackupPath(entry.path, platform)) {
+          protectPath(entry.path);
+          continue;
+        }
         scanned += 1;
         batch.push(entry);
         report({ phase: 'scan', done: scanned, total: 0, path: entry.path });
@@ -1125,7 +1405,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     } catch (error) {
       if (signal?.aborted || isAbortError(error)) throw cancelledError();
       if (error instanceof VaultServiceError) throw error;
-      if (error instanceof VaultApiError) throw apiErrorToService(error);
+      if (error instanceof VaultApiError || error instanceof DiskDestinationError) throw apiErrorToService(error);
       throw internalError();
     } finally {
       running = null;
@@ -1135,13 +1415,12 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
 
   async function makePlan(
     config: VaultConfig,
-    credentials: Awaited<ReturnType<typeof requireBackupCredentials>>,
-    retentionDaysExplicit: boolean,
+    credentials: { token: string | null; account?: AccountInfo },
+    engine: SyncEngine,
     signal: AbortSignal | undefined,
     report: (event: ProgressEvent, force?: boolean) => void,
   ): Promise<PlanReport> {
     const collected = await makeCandidates(config, signal, report, credentials);
-    const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, signal);
     let items: SyncPlanItem[];
     try {
       items = await engine.plan(collected.candidates, { scope: collected.scope });
@@ -1179,9 +1458,9 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     };
   }
 
-  async function saveBackupResult(result: BackupResult): Promise<void> {
-    await atomicWrite(statusPath, JSON.stringify(result, null, 2));
-    lastBackup = result;
+  async function saveBackupResult(result: BackupResult, identity?: DiskIdentity): Promise<void> {
+    await atomicWrite(identity ? diskSettings.statusPath(identity.vaultId) : statusPath, JSON.stringify(result, null, 2));
+    if (!identity) lastBackup = result;
   }
 
   async function getLastBackup(): Promise<BackupResult | undefined> {
@@ -1196,8 +1475,11 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     },
     async updateConfig(patch) {
       if (!isRecord(patch)) throw invalidInput();
-      const allowed = ['apiUrl', 'retentionDays', 'roots', 'exclude', 'include', 'schedule'];
+      const allowed = ['apiUrl', 'retentionDays', 'roots', 'exclude', 'include', 'schedule', 'destination'];
       if (Object.keys(patch).some((key) => !allowed.includes(key))) throw invalidInput();
+      if (!allowApiUrlOverride && Object.hasOwn(patch, 'apiUrl')) {
+        throw invalidInput('API URL の変更は開発モードでのみ利用できます。');
+      }
       const update = configUpdateQueue.catch(() => undefined).then(async () => {
         const current = await getConfigStateInternal();
         const retentionDaysWasSet = Object.prototype.hasOwnProperty.call(patch, 'retentionDays')
@@ -1206,28 +1488,30 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         if (!retentionDaysWasSet) delete configPatch.retentionDays;
         const retentionDaysExplicit = current.retentionDaysExplicit
           || retentionDaysWasSet;
-        return setConfigInternal({ ...current.config, ...configPatch } as VaultConfig, retentionDaysExplicit);
+        if (patch.destination === undefined) delete configPatch.destination;
+        const config = validateConfig({ ...current.config, ...configPatch }, platform);
+        if (patch.destination !== undefined && config.destination.kind === 'disk') await configureDisk(config, config.destination.path);
+        return setConfigInternal(config, retentionDaysExplicit);
       });
       configUpdateQueue = update.then(() => undefined, () => undefined);
       return update;
     },
     async getSession() {
-      const token = await tokenValue();
-      if (!token) return null;
-      try {
-        const me = await readAccount();
-        return { userId: me.userId, email: me.email };
-      } catch (error) {
-        if (error instanceof VaultServiceError && error.code === 'not_signed_in') {
-          await deleteSecret('session-token');
-          return null;
-        }
-        throw error;
-      }
+      return refreshSession();
     },
     async hasKey() {
-      const account = await readAccount();
-      return (await masterKeyValue(account.userId)) !== null;
+      const config = await getConfigInternal();
+      const token = await tokenValue();
+      if (token) {
+        const session = await cachedSession(config.apiUrl, token) ?? await refreshSession();
+        if (session) return (await masterKeyValue(session.userId)) !== null;
+      }
+      if (config.destination.kind === 'disk') {
+        for (const identity of await registrationsAt(config, config.destination.path)) {
+          if (await masterKeyValue(identity.userId)) return true;
+        }
+      }
+      return false;
     },
     async signUp(input) {
       if (accountDeletionInProgress) throw new VaultServiceError('busy', '別の処理が実行中です。');
@@ -1240,7 +1524,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     async signOut() {
       if (accountDeletionInProgress) throw new VaultServiceError('busy', '別の処理が実行中です。');
       pendingRecoveryPhrase = undefined;
-      await deleteSecret('session-token');
+      await clearSession();
     },
     async beginKeySetup() {
       if (accountDeletionInProgress) throw new VaultServiceError('busy', '別の処理が実行中です。');
@@ -1343,7 +1627,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
           throw new VaultServiceError('network', '退会が完了したか確認できません。もう一度ログインして、もう一度退会をお試しください。');
         }
         pendingRecoveryPhrase = undefined;
-        await cleanupDeletedAccount(account.userId);
+        await cleanupDeletedAccount(config.apiUrl, account.userId);
       } finally {
         accountDeletionInProgress = false;
         operationLocked = false;
@@ -1351,19 +1635,29 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     },
     async plan(opts) {
       return runExclusive('plan', opts?.signal, async (report) => {
-        const credentials = await requireBackupCredentials(opts?.signal);
         const { config, retentionDaysExplicit } = await getConfigStateInternal();
-        const plan = await makePlan(config, credentials, retentionDaysExplicit, opts?.signal, report);
-        return plan;
+        if (config.destination.kind === 'disk') {
+          const { engine, credentials, disk } = await openDiskEngine(config, config.destination.path, retentionDaysExplicit, opts?.signal, 'write');
+          const result = await makePlan(config, credentials, engine, opts?.signal, report);
+          await disk.verify();
+          return result;
+        }
+        const credentials = await requireBackupCredentials(opts?.signal);
+        const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal);
+        return makePlan(config, credentials, engine, opts?.signal, report);
       }, opts?.onProgress);
     },
     async backup(opts) {
       return runExclusive('backup', opts?.signal, async (report) => {
         const startedAt = new Date().toISOString();
-        const credentials = await requireBackupCredentials(opts?.signal);
         const { config, retentionDaysExplicit } = await getConfigStateInternal();
-        const syncLimitGuard = { reached: hasReachedMonthlySyncLimit(credentials.account) };
-        const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal, syncLimitGuard);
+        const local = config.destination.kind === 'disk'
+          ? await openDiskEngine(config, config.destination.path, retentionDaysExplicit, opts?.signal, 'write')
+          : undefined;
+        const cloud = local ? undefined : await requireBackupCredentials(opts?.signal);
+        const credentials = local?.credentials ?? cloud!;
+        const syncLimitGuard = { reached: cloud !== undefined && hasReachedMonthlySyncLimit(cloud.account) };
+        const engine = local?.engine ?? createEngine(cloud!.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal, syncLimitGuard);
         if (syncLimitGuard.reached) {
           await engine.cleanupAfterSyncLimit(() => makeCandidates(config, opts?.signal, report, credentials), opts?.signal)
             .catch((error: unknown) => {
@@ -1376,16 +1670,18 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         if (opts?.signal?.aborted) throw cancelledError();
         let coreResult: CoreRunResult;
         report({ phase: 'upload', done: 0, total: 0 }, true);
-        try {
-          coreResult = await engine.run(collected.candidates, (done, total, path) => {
+        const run = () => engine.run(collected.candidates, (done, total, path) => {
             report({ phase: 'upload', done, total, path });
-          }, {
-            scope: collected.scope,
-            deferMaintenancePublication: credentials.account.plan === 'free'
-              && credentials.account.limits.monthlySyncLimit !== null,
-          });
+        }, {
+          scope: collected.scope,
+          deferMaintenancePublication: cloud !== undefined && cloud.account.plan === 'free'
+            && cloud.account.limits.monthlySyncLimit !== null,
+        });
+        try {
+          coreResult = local ? await local.disk.withWriteLock(run) : await run();
         } catch (error) {
           if (syncLimitGuard.reached) throw new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
+          await local?.disk.verify();
           throw apiErrorToService(error);
         }
         if (syncLimitGuard.reached) throw new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
@@ -1410,14 +1706,27 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
           ...(deferredUploads !== undefined ? { deferredUploads } : {}),
           ...(limitScope ? { limitScope } : {}),
         };
-        try {
-          const account = await readAccount(opts?.signal, credentials.token);
-          result.usage = account.usage;
-        } catch {
-          // Backup completion is independent of an optional usage refresh.
+        if (cloud) {
+          try {
+            const account = await readAccount(opts?.signal, cloud.token);
+            result.usage = account.usage;
+          } catch {
+            // Backup completion is independent of an optional usage refresh.
+          }
         }
         if (opts?.signal?.aborted) throw cancelledError();
-        await saveBackupResult(result);
+        if (local) {
+          try {
+            await local.disk.verify();
+          } catch (error) {
+            if (error instanceof DiskDestinationError && error.code === 'destination_full') {
+              result.warnings.push(diskErrorToService(error).message);
+              await saveBackupResult(result, local.credentials.identity);
+            }
+            throw error;
+          }
+        }
+        await saveBackupResult(result, local?.credentials.identity);
         return result;
       }, opts?.onProgress);
     },
@@ -1426,13 +1735,20 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         if (!isRecord(req) || typeof req.destDir !== 'string' || !absoluteForPlatform(req.destDir, platform)
           || /[\u0000-\u001f\u007f]/u.test(req.destDir)) throw invalidInput();
         if (req.asOf !== undefined && (typeof req.asOf !== 'string' || !isIsoTimestamp(req.asOf))) throw invalidInput();
+        const vaultId = validateReadVaultId(req.diskPath, req.vaultId);
         if (req.pathPrefix !== undefined && (typeof req.pathPrefix !== 'string' || req.pathPrefix.length === 0 || /[\u0000-\u001f\u007f]/u.test(req.pathPrefix))) {
           throw invalidInput();
         }
-        const credentials = await requireBackupCredentials(opts?.signal);
         const { config, retentionDaysExplicit } = await getConfigStateInternal();
+        const diskPath = req.diskPath === undefined
+          ? (config.destination.kind === 'disk' ? config.destination.path : undefined)
+          : validateDiskPath(req.diskPath, platform);
+        const local = diskPath === undefined ? undefined : await openDiskEngine(config, diskPath, retentionDaysExplicit, opts?.signal,
+          req.diskPath === undefined ? 'read' : 'explicit-read', vaultId);
+        const cloud = local ? undefined : await requireBackupCredentials(opts?.signal);
+        const credentials = local?.credentials ?? cloud!;
         const destDir = await validateRestoreDestination(req.destDir);
-        const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal);
+        const engine = local?.engine ?? createEngine(cloud!.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal);
         const prefix = req.pathPrefix?.replace(/[\\/]+/gu, '/').replace(/\/+$/u, '');
         const filter = prefix === undefined ? undefined : (filePath: string): boolean => {
           const normalizedPath = filePath.replace(/[\\/]+/gu, '/');
@@ -1445,8 +1761,10 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         try {
           restored = await engine.restore(destDir, { filter, ...(req.asOf === undefined ? {} : { asOf: req.asOf }) });
         } catch (error) {
+          await local?.disk.verify();
           throw apiErrorToService(error);
         }
+        if (!opts?.signal?.aborted) await local?.disk.verify();
         report({ phase: 'commit', done: 1, total: 1 }, true);
         const result: RestoreResult = {
           restored: restored.restored,
@@ -1458,9 +1776,60 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         ? { ...result, cancelled: true }
         : undefined);
     },
+    async listDiskVaults() {
+      const config = await getConfigInternal();
+      const knownPath = config.destination.kind === 'disk' ? config.destination.path : undefined;
+      const registrations = await diskSettings.registrations(config.apiUrl, knownPath);
+      const token = await tokenValue();
+      const session = token ? await cachedSession(config.apiUrl, token) : null;
+      const withPath = registrations.filter((binding): binding is RegisteredDisk & { path: string } => binding.path !== undefined);
+      return Promise.all(withPath.map(async (binding) => {
+        const { path, vaultId, userId } = binding;
+        return {
+          path, vaultId,
+          account: session?.userId === userId ? session.email : await diskSettings.accountLabel(binding.accountId) ?? userId,
+          connected: await connectDiskVault(path, binding).then(() => true, () => false),
+          hasKey: (await masterKeyValue(userId)) !== null,
+        };
+      }));
+    },
+    async listVersions(path, requestedVaultId) {
+      try {
+        const vaultId = validateReadVaultId(path, requestedVaultId);
+        const config = await getConfigInternal();
+        const diskPath = path === undefined
+          ? (config.destination.kind === 'disk' ? config.destination.path : undefined)
+          : validateDiskPath(path, platform);
+        if (diskPath !== undefined) {
+          const identity = await diskBindingForRead(config, diskPath, path !== undefined, vaultId);
+          if (!identity) throw new DiskDestinationError('destination_unavailable');
+          const { key } = await diskCredentials(identity);
+          const disk = await openDiskDestination(diskPath, identity);
+          const versions = await readVaultVersions(disk.api, disk.fetch, vaultCrypto, key);
+          await disk.verify();
+          return versions;
+        }
+        const { token, key } = await requireBackupCredentials();
+        const timedFetch = createTimedFetch(baseFetch);
+        const api = createApiClient({ baseUrl: config.apiUrl, token, fetch: timedFetch, homeDir, platform });
+        return await readVaultVersions(api, timedFetch, vaultCrypto, key);
+      } catch (error) {
+        if (error instanceof VaultServiceError) throw error;
+        throw apiErrorToService(error);
+      }
+    },
     async getStatus() {
-      const backup = await getLastBackup();
-      return { running, ...(backup === undefined ? {} : { lastBackup: backup }) };
+      const config = await getConfigInternal();
+      const identity = config.destination.kind === 'disk'
+        ? await diskBindingForRead(config, config.destination.path, false).catch((error: unknown) => {
+          if (error instanceof VaultServiceError && error.code === 'invalid_input') return undefined;
+          throw error;
+        })
+        : undefined;
+      const destination = await destinationStatus(config, identity);
+      const backup = destination.kind === 'cloud' ? await getLastBackup()
+        : identity ? await readLastBackup(diskSettings.statusPath(identity.vaultId)) : undefined;
+      return { destination, running, ...(backup === undefined ? {} : { lastBackup: backup }) };
     },
   };
 }

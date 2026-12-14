@@ -53,6 +53,7 @@ async function makeHarness(serviceOverrides: Partial<VaultService> = {}) {
   const webContents = { mainFrame, send: vi.fn() };
   const window = { webContents };
   const defaultConfig = {
+    destination: { kind: 'cloud' as const },
     apiUrl: 'https://example.invalid', retentionDays: 0 as const, roots: 'all' as const,
     exclude: [], include: [], schedule: { mode: 'off' as const },
   };
@@ -84,7 +85,9 @@ async function makeHarness(serviceOverrides: Partial<VaultService> = {}) {
       return result;
     }),
     restore: vi.fn(async () => ({ restored: 0, errors: [], skipped: [] })),
-    getStatus: vi.fn(async () => ({ running: null })),
+    getStatus: vi.fn(async () => ({ running: null, destination: { kind: 'cloud' as const } })),
+    listDiskVaults: vi.fn(async () => []),
+    listVersions: vi.fn(async () => []),
     ...serviceOverrides,
   } as unknown as VaultService;
   const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>();
@@ -132,6 +135,46 @@ afterEach(async () => {
 });
 
 describe('registerIpc', () => {
+  it('passes disk selection, status, restore and typed errors through the preload', async () => {
+    const path = 'D:\\Backups';
+    const destDir = 'C:\\Restored';
+    const destination = { kind: 'disk', path } as const;
+    const status = { ...destination, connected: true, freeBytes: 10 * 1024 ** 3, sameVolume: true };
+    const vaultId = '01020304-1020-3040-5060-010203040506';
+    const vaults = [{ path, vaultId, account: 'example@example.invalid', hasKey: true, connected: true }];
+    const backup = vi.fn().mockRejectedValue(new VaultServiceError('destination_full', 'Disk is full'));
+    const harness = await makeHarness({
+      backup,
+      getStatus: async () => ({ running: null, destination: status }),
+      listDiskVaults: vi.fn(async () => vaults),
+    });
+    const preload = connectPreload(harness);
+    expect(await preload.pickDirectory()).toBe(join(harness.base, 'picked'));
+    expect(await preload.updateConfig({ destination })).toMatchObject({ destination });
+    expect(await preload.getStatus()).toMatchObject({ destination: status });
+    await preload.listVersions(path);
+    expect(harness.service.listVersions).toHaveBeenCalledWith(path);
+    expect(await preload.listDiskVaults()).toEqual(vaults);
+    await preload.listVersions(path, vaultId);
+    expect(harness.service.listVersions).toHaveBeenCalledWith(path, vaultId);
+    await preload.restore({ destDir, diskPath: path });
+    expect(harness.service.restore).toHaveBeenCalledWith({ destDir, diskPath: path }, expect.any(Object));
+    await preload.restore({ destDir, diskPath: path, vaultId });
+    expect(harness.service.restore).toHaveBeenCalledWith({ destDir, diskPath: path, vaultId }, expect.any(Object));
+    for (const [method, ...args] of [
+      ['listDiskVaults', path], ['listVersions', path, 'invalid-id'], ['restore', { destDir, vaultId }],
+    ] as const) {
+      await expect(harness.invoke(method, ...args)).resolves.toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    }
+    expect(await harness.invoke('updateConfig', { destination: { kind: 'disk', path: 'relative' } }))
+      .toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    await expect(preload.backup()).rejects.toMatchObject({ code: 'destination_full' });
+    backup.mockRejectedValue(new VaultServiceError('destination_unavailable', 'Disk is disconnected'));
+    await expect(preload.backup()).rejects.toMatchObject({ code: 'destination_unavailable' });
+    backup.mockRejectedValue(new VaultServiceError('destination_state_corrupt', 'Disk state is corrupt'));
+    await expect(preload.backup()).rejects.toMatchObject({ code: 'destination_state_corrupt' });
+  });
+
   it('exposes the bundled preload bridge in a sandbox without Node globals', async () => {
     const desktopDir = fileURLToPath(new URL('..', import.meta.url));
     const { outputFiles } = await build({

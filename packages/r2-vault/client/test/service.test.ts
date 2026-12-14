@@ -360,7 +360,7 @@ describe('createVaultService', () => {
     await service.confirmRecoveryPhrase(pending.recoveryPhrase.replaceAll(' ', '\n  '));
     expect(await service.hasKey()).toBe(true);
     await service.signOut();
-    await expect(service.hasKey()).rejects.toMatchObject({ code: 'not_signed_in' });
+    expect(await service.hasKey()).toBe(false);
     expect(await service.getSession()).toBe(null);
     await service.signIn({ email, password });
     expect(await service.hasKey()).toBe(true);
@@ -399,7 +399,7 @@ describe('createVaultService', () => {
     expect(await service.getBillingUrl('portal')).toBe('https://billing.test/portal');
     await expect(service.getBillingUrl('checkout', 'free' as never)).rejects.toMatchObject({ code: 'invalid_input' });
     await service.deleteAccount(password);
-    await expect(service.hasKey()).rejects.toMatchObject({ code: 'not_signed_in' });
+    expect(await service.hasKey()).toBe(false);
     expect(await service.getSession()).toBe(null);
     expect((await service.getStatus()).lastBackup).toBeUndefined();
     expect(server.authCalls).toEqual(['/v1/auth/register', '/v1/auth/login', '/v1/auth/login']);

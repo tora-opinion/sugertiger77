@@ -44,6 +44,7 @@ function scheduledService(schedule: ScheduleConfig, lastBackupAt: string): Vault
     getConfig: vi.fn(async () => ({
       apiUrl: 'https://example.invalid', retentionDays: 0 as const, roots: 'all' as const,
       exclude: [], include: [], schedule,
+      destination: { kind: 'cloud' as const },
     })),
     getStatus: vi.fn(async () => ({ running: null, lastBackup: result })),
     getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
@@ -123,6 +124,37 @@ describe('missed runs and retry calculation', () => {
 });
 
 describe('scheduler timer', () => {
+  it.each([true, false])('delegates disk schedules to backup even without cloud preflight (connected=%s)', async (connected) => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'r2-vault-disk-schedule-'));
+    const schedule = { mode: 'daily', time: '09:00' } as const;
+    const service = scheduledService(schedule, '2026-04-11T13:00:00.000Z');
+    const config = await service.getConfig();
+    const destination = { kind: 'disk', path: join(dataDir, 'disk') } as const;
+    service.getConfig = vi.fn(async () => ({ ...config, destination }));
+    service.getSession = vi.fn(async () => { throw new VaultServiceError('network', 'Offline'); });
+    const runScheduledBackup = vi.fn(async (onStart: () => Promise<void>) => {
+      await onStart();
+      if (!connected) throw new VaultServiceError('destination_unavailable', 'Disk disconnected');
+      return (await service.getStatus()).lastBackup!;
+    });
+    const emit = vi.fn();
+    const scheduler = createScheduler({
+      service, dataDir, isBusy: () => false, isOnBatteryPower: () => false, runScheduledBackup, emit,
+      now: () => new Date('2026-04-12T15:00:00.000Z'),
+    });
+    try {
+      await scheduler.start();
+      expect(service.getSession).not.toHaveBeenCalled();
+      expect(service.getAccount).not.toHaveBeenCalled();
+      expect(runScheduledBackup).toHaveBeenCalledOnce();
+      const failures = emit.mock.calls.flat().filter((event) => event.type === 'backup-failed');
+      expect(failures).toEqual(connected ? [] : [expect.objectContaining({ code: 'destination_unavailable', trigger: 'schedule' })]);
+    } finally {
+      scheduler.stop();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('rearms after the 24-hour wake and runs weekly schedules through two continuous weeks', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-04-12T10:59:00-04:00'));
@@ -195,6 +227,7 @@ describe('scheduler timer', () => {
       getConfig: vi.fn(async () => ({
         apiUrl: 'https://example.invalid', retentionDays: 0 as const, roots: 'all' as const,
         exclude: [], include: [], schedule: { mode: 'daily' as const, time: '09:00' },
+        destination: { kind: 'cloud' as const },
       })),
       getStatus: vi.fn(async () => ({ running: null, lastBackup: { ...result, finishedAt: '2026-04-11T12:00:00.000Z' } })),
       getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
@@ -233,6 +266,7 @@ describe('scheduler timer', () => {
       getConfig: vi.fn(async () => ({
         apiUrl: 'https://example.invalid', retentionDays: 0 as const, roots: 'all' as const,
         exclude: [], include: [], schedule: { mode: 'hourly' as const },
+        destination: { kind: 'cloud' as const },
       })),
       getStatus: vi.fn(async () => ({ running: null, lastBackup: { ...result, finishedAt: '2026-04-12T14:30:00.000Z' } })),
       getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
@@ -281,6 +315,7 @@ describe('scheduler timer', () => {
       getConfig: vi.fn(async () => ({
         apiUrl: 'https://example.invalid', retentionDays: 0 as const, roots: 'all' as const,
         exclude: [], include: [], schedule: { mode: 'daily' as const, time: '11:00' },
+        destination: { kind: 'cloud' as const },
       })),
       getStatus: vi.fn(async () => ({ running: null, lastBackup: { ...result, finishedAt: '2026-04-12T13:30:00.000Z' } })),
       getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),
@@ -367,6 +402,7 @@ describe('scheduler timer', () => {
       getConfig: vi.fn(async () => ({
         apiUrl: 'https://example.invalid', retentionDays: 0 as const, roots: 'all' as const,
         exclude: [], include: [], schedule: { mode: 'hourly' as const },
+        destination: { kind: 'cloud' as const },
       })),
       getStatus: vi.fn(async () => ({ running: null, lastBackup: { ...result, finishedAt: '2026-04-12T14:30:00.000Z' } })),
       getSession: vi.fn(async () => ({ userId: 'user', email: 'user@example.invalid' })),

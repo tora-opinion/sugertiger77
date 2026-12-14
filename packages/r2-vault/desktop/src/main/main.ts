@@ -14,7 +14,7 @@ import {
   Tray,
 } from 'electron';
 import { autoUpdater } from 'electron-updater';
-import { createVaultService } from 'r2-vault-client';
+import { allowsDevelopmentApiUrl, createVaultService } from 'r2-vault-client';
 import type { BackupResult, DesktopEvent, VaultConfig, VaultService } from 'r2-vault-client';
 import { registerIpc } from './ipc.js';
 import { createSafeStorageSecretStore } from './safe-storage-store.js';
@@ -193,10 +193,12 @@ if (!hasSingleInstanceLock) {
     const dataDir = app.getPath('userData');
     try {
       // The only service construction site for the desktop application.
+      const allowApiUrlOverride = allowsDevelopmentApiUrl(process.env.R2VAULT_DEV, app.isPackaged);
       service = createVaultService({
         dataDir,
         secrets: createSafeStorageSecretStore({ dataDir, safeStorage }),
-        defaultApiUrl: process.env.R2VAULT_API_URL,
+        allowApiUrlOverride,
+        defaultApiUrl: allowApiUrlOverride ? process.env.R2VAULT_API_URL : undefined,
         platform: process.platform === 'darwin' ? 'darwin' : 'win32',
       });
     } catch {

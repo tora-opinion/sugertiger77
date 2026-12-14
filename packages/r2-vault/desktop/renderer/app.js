@@ -8,6 +8,9 @@
 
   const state = {
     ready: false,
+    // この端末に登録済みの手元ディスクの保管庫（ログインしていなくても取り出せる）
+    diskVaults: [],
+    diskRestoreResult: null,
     session: null,
     hasKey: false,
     account: null,
@@ -49,6 +52,9 @@
     bad_credentials: 'メールアドレスかパスワードが違います。',
     subscription_inactive: 'プランが有効ではありません。アカウントからプランを選んでください。',
     quota_exceeded: '容量の上限に達しました。プランを上げるか、保存対象を減らしてください。',
+    destination_unavailable: '保存先のディスクにアクセスできません。ディスクがつながっているか、フォルダーがあるかを確かめてください。',
+    destination_full: '保存先のディスクの空きが足りません（安全のため 1 GiB は空けておきます）。いらないファイルを消すか、大きいディスクに変えてください。',
+    destination_state_corrupt: '保管庫の状態を確認できません。保管庫のフォルダーはそのまま残し、復旧の手順を確認してください（中のファイルを消したり動かしたりしないでください）。',
     sync_limit_exceeded: 'Free プランの同期は月1回までです。今月分は使い切りました。プランを上げるか、来月までお待ちください。',
     upload_limit_exceeded: '今月のアップロード回数の上限に達しました。残りのファイルは来月のバックアップで保存します。急ぐ場合は、プランを上げると上限が増えます。',
     payment_method_required: '支払い方法を確認してください。決済できなかったため、契約は変わっていません（バックアップはこれまでどおり使えます）。「支払い・プランの変更・解約」から支払い方法を更新できます。',
@@ -66,8 +72,11 @@
     if (code === 'invalid_input' && e.message) return e.message;
     // バックアップ回数の上限はプランでは増えないので、プランの案内は出さない
     if (code === 'upload_limit_exceeded' && e.limitScope === 'manifest') return MANIFEST_LIMIT_MESSAGE;
+    // plan_not_allowed は AI オプションとディスク保存の両方で使う。ディスク側はメッセージで見分ける
+    if (code === 'plan_not_allowed' && e.message && String(e.message).includes('ディスク')) return DISK_PLAN_MESSAGE;
     return ERR[code] ?? (e && e.message ? String(e.message) : '失敗しました。');
   }
+  const DISK_PLAN_MESSAGE = '手元のディスクへのバックアップは、Plus 以上のプランで使えます。保存済みのファイルは、プランに関係なく取り出せます。';
   const MANIFEST_LIMIT_MESSAGE = '今月のバックアップ回数の上限に達しました。来月になるとバックアップを再開できます。保存済みのファイルはそのまま取り出せます。';
   // 自動バックアップを止めている人には「自動で再開」と言わない
   const autoBackupOn = () => !!(state.config && state.config.schedule && state.config.schedule.mode !== 'off');
@@ -103,6 +112,7 @@
     state.account = r.ok ? r.value : null;
     renderNavFoot();
   }
+  async function refreshDiskVaults() { state.diskVaults = (await guard(() => api.listDiskVaults())).value ?? []; }
   async function refreshStatus() { state.status = (await guard(() => api.getStatus())).value ?? null; }
   async function refreshCore() {
     const [session, config] = await Promise.all([api.getSession(), api.getConfig()]);
@@ -111,12 +121,12 @@
     state.session = session;
     state.hasKey = hasKey;
     state.config = config;
-    await Promise.all([refreshStatus(), refreshAccount()]);
+    await Promise.all([refreshStatus(), refreshAccount(), refreshDiskVaults()]);
   }
 
   // ───────── ルーティング ─────────
   function gate() {
-    if (!state.session) return 'auth';
+    if (!state.session) return location.hash === '#/diskrestore' ? 'diskrestore' : 'auth';
     if (!state.hasKey) return 'keysetup';
     return null;
   }
@@ -148,9 +158,9 @@
   // 価格・容量・アップロード回数は packages/r2-vault/contracts の PLAN_PRICE_JPY / PLAN_QUOTA_BYTES / PLAN_MONTHLY_UPLOAD_OPS と一致させること（レンダラーは契約を import できないため表示用に複製）
   const PLANS = [
     { id: 'free', name: 'Free', price: 0, cap: '5 GB', feats: ['同期は月1回まで', 'アップロード月2万回まで'] },
-    { id: 'plus', name: 'Plus', price: 500, cap: '100 GB', feats: ['同期は無制限', 'アップロード月15万回まで', '容量が足りなくなったら上位プランへ'] },
-    { id: 'pro', name: 'Pro', price: 2480, cap: '500 GB', feats: ['同期は無制限', 'アップロード月60万回まで'], pick: true },
-    { id: 'ultra', name: 'Ultra', price: 9800, cap: '2 TB', feats: ['同期は無制限', 'アップロード月300万回まで'] },
+    { id: 'plus', name: 'Plus', price: 500, cap: '100 GB', feats: ['同期は無制限', 'アップロード月15万回まで', '手元のディスクにも保存', '容量が足りなくなったら上位プランへ'] },
+    { id: 'pro', name: 'Pro', price: 2480, cap: '500 GB', feats: ['同期は無制限', 'アップロード月60万回まで', '手元のディスクにも保存'], pick: true },
+    { id: 'ultra', name: 'Ultra', price: 9800, cap: '2 TB', feats: ['同期は無制限', 'アップロード月300万回まで', '手元のディスクにも保存'] },
   ];
   // AI分類オプションの価格は contracts の AI_ADDON_PRICE_JPY と一致させること（表示用に複製）
   const AI_ADDON_JPY = 300;
@@ -168,6 +178,17 @@
       && l.syncsUsedThisMonth >= l.monthlySyncLimit;
   };
   const subscriptionOk = () => !!state.account && ['active', 'trialing'].includes(state.account.subscriptionStatus);
+  // 手元のディスクへの保存は、支払いが確認できている Plus 以上だけ（client の checkDiskPlan と同じ条件）
+  const diskAllowed = () => !!state.account && !!state.account.plan && state.account.plan !== 'free'
+    && state.account.legacyPlan !== 'basic' && subscriptionOk();
+  const destination = () => (state.config && state.config.destination) || { kind: 'cloud' };
+  const backupAllowed = () => (onDisk() ? !state.account || diskAllowed() : subscriptionOk());
+  const onDisk = () => destination().kind === 'disk';
+  // 保存先ディスクの今の様子（つながっているか・空き・同じディスクか）。取れないときは null
+  const diskStatus = () => {
+    const d = state.status && state.status.destination;
+    return d && d.kind === 'disk' ? d : null;
+  };
   // 今月のアップロード回数を使い切ったか（上限導入前のサーバーでは uploadOps が無い）
   const uploadOpsUsedUp = () => {
     const u = state.account && state.account.uploadOps;
@@ -182,13 +203,13 @@
 
   function render() {
     state.route = currentRoute();
-    const bare = state.route === 'auth' || state.route === 'keysetup';
+    const bare = state.route === 'auth' || state.route === 'keysetup' || state.route === 'diskrestore';
     $shell.classList.toggle('bare', bare);
     if (state.route !== 'keysetup') state.phrase = null;
     document.querySelectorAll('[data-route]').forEach((a) => {
       if (a.dataset.route === state.route) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
-    const views = { auth: viewAuth, keysetup: viewKeySetup, home: viewHome, review: viewReview, restore: viewRestore, settings: viewSettings, account: viewAccount };
+    const views = { auth: viewAuth, keysetup: viewKeySetup, diskrestore: viewDiskRestore, home: viewHome, review: viewReview, restore: viewRestore, settings: viewSettings, account: viewAccount };
     $main.innerHTML = state.ready ? views[state.route]() : '<div class="empty">読み込み中…</div>';
     renderNavFoot();
     afterRender();
@@ -213,7 +234,8 @@
         <p class="error-text" id="authErr" role="alert">${esc(state.error)}</p>
         <button class="btn primary block" type="submit" ${state.busy ? 'disabled' : ''}>${up ? '作成して続ける' : 'ログイン'}</button>
       </form>
-      <p class="switch">${up ? 'アカウントをお持ちの方は' : 'はじめての方は'} <button type="button" data-action="auth-switch">${up ? 'ログイン' : 'アカウントを作成'}</button></p>`);
+      <p class="switch">${up ? 'アカウントをお持ちの方は' : 'はじめての方は'} <button type="button" data-action="auth-switch">${up ? 'ログイン' : 'アカウントを作成'}</button></p>
+      ${state.diskVaults.length ? '<p class="switch"><a href="#/diskrestore">ログインせずに、手元のディスクから取り出す</a></p>' : ''}`);
   }
   async function submitAuth(form) {
     const email = form.querySelector('#email').value.trim();
@@ -232,6 +254,43 @@
     state.keyStep = 'choose';
     go(state.hasKey ? 'home' : 'keysetup');
     render();
+  }
+
+  // 同期エンジンの警告コード（client が文字列のまま渡すもの）を利用者向けの文に直す。知らないコードはそのまま出す。
+  const WARN = {
+    'pending-delete-limit': '削除待ちが上限（5,000 件）に達したため、古い版の整理を見合わせています。バックアップは続けています。',
+    'deletion-paused-untrusted-clock': '時刻を確かめられなかったため、古いバックアップの削除を見合わせました。次に確かめられたときに再開します。',
+    'state-recovered-invalid-json': 'この端末の同期の記録が読めなかったため、作り直しました。バックアップは続けています。',
+    'state-recovered-invalid-schema': 'この端末の同期の記録が読めなかったため、作り直しました。バックアップは続けています。',
+  };
+  const warnText = (w) => {
+    const failed = /^pending-delete-failed:(\d+)$/.exec(w);
+    if (failed) return `削除待ちのバックアップを ${fmtNum(Number(failed[1]))} 件削除できませんでした。次回の同期でもう一度試します。`;
+    const kept = /^pending-delete-protected:(\d+)$/.exec(w);
+    if (kept) return `安全に消せると確かめられなかった古いバックアップが ${fmtNum(Number(kept[1]))} 件あります。消さずに残しています（外したドライブをつなぐと整理が進みます）。`;
+    return WARN[w] || w;
+  };
+
+  // ───────── ログインなしでディスクから取り出す ─────────
+  const vaultLabel = (v) => `${v.path}${v.account ? `（${v.account}）` : ''}${!v.connected ? ' — 見つかりません' : !v.hasKey ? ' — 鍵がありません' : ''}`;
+  function viewDiskRestore() {
+    const rr = state.diskRestoreResult;
+    const usable = state.diskVaults.filter((v) => v.connected && v.hasKey);
+    return `<div class="auth-wrap"><div class="card auth-card wide">
+      <h1>手元のディスクから取り出す</h1>
+      <p class="lead">この端末で使っていたディスクの保管庫から、ログインせずにファイルを取り出せます。プランや通信の状態は関係ありません。</p>
+      <form class="form" id="diskRestoreForm">
+        <div class="field"><label for="drVault">保管庫</label><select id="drVault">${state.diskVaults.map((v, i) => `<option value="${i}" ${v.connected && v.hasKey ? '' : 'disabled'}>${esc(vaultLabel(v))}</option>`).join('')}</select>
+          ${usable.length ? '' : '<span class="help">使える保管庫がありません。ディスクをつないでから、もう一度開いてください。</span>'}</div>
+        <div class="field"><label for="drDest">取り出し先フォルダー</label>
+          <div class="row"><input id="drDest" type="text" placeholder="例: D:\\restore" autocomplete="off"><button class="btn" type="button" data-action="pick-drdest">選ぶ…</button></div>
+          <span class="help">空のフォルダーを推奨します。既存のファイルは上書きしません。</span></div>
+        <div class="field"><label for="drAsof">どの時点に戻しますか</label><select id="drAsof"><option value="">最新の状態</option><option value="1">1日前</option><option value="3">3日前</option><option value="7">7日前</option></select><span class="help">過去の時点に戻せるのは、その時点の版が保管庫に残っているファイルだけです（旧版を7日間残す設定のとき）。残っていないファイルは取り出さず、件数を結果に出します。</span></div>
+        <div id="progressHost"></div>
+        <div class="row"><button class="btn primary" type="submit" ${state.busy || !usable.length ? 'disabled' : ''}>取り出す</button><a class="btn" href="#/auth">ログイン画面に戻る</a></div>
+      </form>
+      ${rr ? `<p style="margin-top:14px">${fmtNum(rr.restored)} 件を取り出しました。${rr.skipped.length ? `スキップ ${fmtNum(rr.skipped.length)} 件。` : ''}${rr.errors.length ? `失敗 ${fmtNum(rr.errors.length)} 件。` : ''}</p>` : ''}
+    </div></div>`;
   }
 
   // ───────── 鍵の設定 ─────────
@@ -277,7 +336,15 @@
     const used = a ? a.usage.bytesUsed : 0;
     const quota = a ? a.usage.quotaBytes : 0;
     const pct = quota > 0 ? Math.min(100, (used / quota) * 100) : 0;
-    const banner = !a ? ''
+    const disk = onDisk() ? destination() : null;
+    const ds = diskStatus();
+    const diskBanner = !disk ? ''
+      : ds && !ds.connected ? `<div class="banner"><div class="grow"><b>保存先のディスクが見つかりません。</b> ${esc(disk.path)} のディスクをつなぐと、バックアップを続けます。</div><a class="btn" href="#/settings">保存先を見る</a></div>`
+      : !a ? '<div class="banner"><div class="grow"><b>サーバーに接続できません。</b> 最後に契約を確認してから7日以内なら、手元のディスクへのバックアップを続けられます。取り出しはいつでもできます。</div></div>'
+      : a && !diskAllowed() ? `<div class="banner"><div class="grow"><b>手元のディスクへのバックアップは止まっています。</b> Plus 以上のプランで使えます。保存先をクラウドに戻すか、プランを選んでください。保存済みのファイルは取り出せます。</div><a class="btn primary" href="#/account">プランを見る</a><a class="btn" href="#/settings">保存先を変える</a></div>`
+      : ds && ds.connected && ds.sameVolume ? `<div class="banner"><div class="grow"><b>保存先が、バックアップするファイルと同じディスクです。</b> 同じディスクだと、ディスクが壊れたときに一緒に失われます。外付けのディスクをおすすめします。</div><a class="btn" href="#/settings">保存先を見る</a></div>`
+      : '';
+    const banner = disk ? diskBanner : !a ? ''
       : !subscriptionOk() ? `<div class="banner"><div class="grow"><b>プランが有効ではありません。</b> バックアップを始めるには、プランを選んでください。</div><a class="btn primary" href="#/account">プランを選ぶ</a></div>`
       : freeSyncUsedUp() ? `<div class="banner"><div class="grow"><b>今月の同期は使い切りました。</b> Free プランは月1回までです。続けて保存するには、プランを上げてください（Plus は月 ¥500 から）。</div><a class="btn primary" href="#/account">プランを見る</a></div>`
       : manifestOpsUsedUp() ? `<div class="banner"><div class="grow"><b>今月のバックアップ回数の上限に達しました。</b> ${esc(fmtDate(manifestOps().resetsAt))} 以降${autoBackupOn() ? 'の自動バックアップで再開します' : 'にバックアップすると再開できます'}。保存済みのファイルはそのまま取り出せます。</div></div>`
@@ -289,20 +356,23 @@
     return `
       <div class="page-head"><div><h1>ホーム</h1><p class="sub">${esc(state.session.email)}</p></div></div>
       ${banner}
-      <section class="card hero-store" aria-label="使用量">
+      ${disk ? `<section class="card hero-store" aria-label="保存先">
+        <div class="big num">${ds && ds.connected && typeof ds.freeBytes === 'number' ? fmtSize(ds.freeBytes) : '—'}<small>空き</small></div>
+        <p class="sub">保存先: 手元のディスク <span class="path">${esc(disk.path)}</span>${ds && !ds.connected ? '（見つかりません）' : ''}</p>
+      </section>` : `<section class="card hero-store" aria-label="使用量">
         <div class="big num">${fmtSize(used)}<small>${quota ? `/ ${fmtSize(quota)}` : ''}</small></div>
         <p class="sub">${quota ? `${pct.toFixed(1)}% を使用中` : '容量はプラン契約後に決まります'}</p>
         <div class="meter" role="img" aria-label="使用量 ${pct.toFixed(0)}%"><span class="c1" style="width:${pct}%"></span></div>
-      </section>
+      </section>`}
       <section class="card card-pad" aria-label="バックアップ">
         <div class="card-head"><h2>バックアップ</h2><span class="hint">${running ? (running === 'backup' ? '実行中' : '処理中') : (st && st.nextRunAt ? `次回: ${fmtDate(st.nextRunAt)}` : 'スケジュール: オフ')}</span></div>
         <p>${esc(lastLine)}</p>
-        ${last && last.warnings && last.warnings.length ? `<p class="sub" style="color:var(--review)">注意: ${esc(last.warnings.join('、'))}</p>` : ''}
+        ${last && last.warnings && last.warnings.length ? `<p class="sub" style="color:var(--review)">注意: ${esc(last.warnings.map(warnText).join(' '))}</p>` : ''}
         <div id="progressHost"></div>
         <div class="hero-actions">
           ${running
             ? '<button class="btn" type="button" data-action="cancel">中断する</button>'
-            : `<button class="btn primary" type="button" data-action="backup" ${state.busy || !subscriptionOk() ? 'disabled' : ''}>今すぐバックアップ</button>
+            : `<button class="btn primary" type="button" data-action="backup" ${state.busy || !backupAllowed() ? 'disabled' : ''}>今すぐバックアップ</button>
                <button class="btn" type="button" data-action="plan" ${state.busy ? 'disabled' : ''}>内容を確認（保存はしません）</button>`}
         </div>
       </section>
@@ -357,6 +427,14 @@
     const resultRows = rr ? [...rr.skipped.slice(0, 10).map((x) => row(x.path, skipText(x.reason))), ...rr.errors.slice(0, 10).map((x) => row(x.path, x.error))].join('') : '';
     return `<div class="page-head"><div><h1>復元</h1><p class="sub">保存したファイルを、元のフォルダー構成のまま指定した場所に書き出します。既存のファイルは上書きしません。</p></div></div>
       <section class="card card-pad"><form class="form" id="restoreForm">
+        <div class="field"><label for="src">復元元</label><select id="src">
+          <option value="">${onDisk() ? `今の保存先（手元のディスク ${esc(destination().path)}）` : '今の保存先（クラウド）'}</option>
+          <option value="disk">ほかのディスクのバックアップ…</option></select>
+          <div id="srcDiskRow" hidden>
+            ${state.diskVaults.length ? `<select id="srcVault" aria-label="保管庫">${state.diskVaults.map((v, i) => `<option value="${i}" ${v.connected && v.hasKey ? '' : 'disabled'}>${esc(vaultLabel(v))}</option>`).join('')}<option value="manual">フォルダーを指定…</option></select>` : ''}
+            <div class="row" id="srcManualRow" ${state.diskVaults.length ? 'hidden' : ''}><input id="srcDisk" type="text" placeholder="例: E:\\r2-vault" autocomplete="off"><button class="btn" type="button" data-action="pick-src">選ぶ…</button></div>
+          </div>
+          <span class="help">${onDisk() ? 'クラウドの分を取り出すときは、設定で保存先をクラウドに戻してください。' : ''}この端末で前に使ったディスクなら、プランに関係なく取り出せます。</span></div>
         <div class="field"><label for="dest">復元先フォルダー</label>
           <div class="row"><input id="dest" type="text" placeholder="例: D:\\restore" autocomplete="off"><button class="btn" type="button" data-action="pick-dest">選ぶ…</button></div>
           <span class="help">空のフォルダーを推奨します。</span></div>
@@ -373,12 +451,46 @@
   const skipText = (r) => ({ conflict: '同名のファイルが既にあるため作りませんでした', 'deleted-at-that-time': 'その時点では削除済み', 'before-history': 'その時点より前の履歴は無い', 'outside-retention': '保持期間外', 'unsafe-name': '安全でない名前のためスキップ' }[r] ?? r);
 
   // ───────── 設定 ─────────
+  function destinationSection() {
+    const disk = onDisk() ? destination() : null;
+    const ds = diskStatus();
+    // 契約が読めないとき（オフラインなど）は選択を止めない。可否は保存時にサービス側が確かめる
+    const allowed = !state.account || diskAllowed();
+    const diskInfo = !disk ? '' : `<div class="dest-disk">
+        <div class="r"><span class="path">${esc(disk.path)}</span><button class="inline-link" type="button" data-action="dest-pick">変更…</button></div>
+        <p class="help">${!ds ? '' : ds.connected ? `つながっています。空き ${esc(typeof ds.freeBytes === 'number' ? fmtSize(ds.freeBytes) : '—')}（安全のため 1 GiB は空けておきます）` : '<b>ディスクが見つかりません。</b> ディスクをつなぐと、バックアップを続けます。'}</p>
+        ${ds && ds.connected && ds.sameVolume ? '<div class="warn-box"><div><b>バックアップするファイルと同じディスクです。</b> 同じディスクだと、ディスクが壊れたときに一緒に失われます。外付けのディスクをおすすめします。</div></div>' : ''}
+        ${!allowed ? '<div class="warn-box"><div><b>今のプランでは、ディスクへのバックアップは止まっています。</b> Plus 以上のプランで使えます。保存済みのファイルは取り出せます。</div></div>' : ''}
+      </div>`;
+    return `<section class="card card-pad"><div class="card-head"><h2>保存先</h2><span class="hint">${disk ? '手元のディスク' : 'クラウド'}</span></div><div class="form">
+        <label class="check"><input type="radio" name="destkind" value="cloud" ${disk ? '' : 'checked'}><span><span class="t">クラウド（おすすめ）</span><br><span class="d">暗号化して r2-vault のサーバーに保存します。PCが壊れても、別のPCから取り出せます。</span></span></label>
+        <label class="check${allowed || disk ? '' : ' disabled'}"><input type="radio" name="destkind" value="disk" ${disk ? 'checked' : ''} ${allowed || disk ? '' : 'disabled'}><span><span class="t">手元のディスク${allowed ? '' : '（Plus 以上）'}</span><br><span class="d">暗号化して、選んだディスクのフォルダーだけに保存します。バックアップのデータはクラウドに送りません（AI分類を使う場合は、判定に必要な拡張子・サイズ・フォルダーの場所だけをこれまでどおり送ります）。使える容量はディスクの空きの分です。</span></span></label>
+        ${!allowed && !disk ? '<p class="help">手元のディスクへの保存は、Plus 以上のプランで使えます。<a class="inline-link" href="#/account">プランを見る</a></p>' : ''}
+        ${diskInfo}
+        <p class="help">保存先を変えると、次のバックアップから新しい保存先に保存します。前の保存先のバックアップは消えません。</p>
+      </div></section>`;
+  }
+  async function chooseDiskDestination() {
+    const p = await guard(() => api.pickDirectory());
+    if (!p.ok || !p.value) return render();
+    state.busy = true; render();
+    const r = await guard(() => api.updateConfig({ destination: { kind: 'disk', path: p.value } }));
+    state.busy = false;
+    if (!r.ok) { toast(errText(r.error)); return render(); }
+    state.config = r.value;
+    await refreshStatus();
+    const ds = diskStatus();
+    toast(ds && ds.sameVolume ? '保存先を設定しました。同じディスクなので、外付けのディスクをおすすめします' : '保存先を手元のディスクにしました');
+    render();
+  }
+
   function viewSettings() {
     const c = state.config;
     const sch = c.schedule;
     const roots = c.roots === 'all' ? null : c.roots;
-    return `<div class="page-head"><div><h1>設定</h1><p class="sub">自動バックアップのタイミングと、保存の範囲を決めます。</p></div></div>
-      <section class="card card-pad"><div class="card-head"><h2>スケジュール</h2></div><form class="form" id="scheduleForm">
+    return `<div class="page-head"><div><h1>設定</h1><p class="sub">保存先、自動バックアップのタイミング、保存の範囲を決めます。</p></div></div>
+      ${destinationSection()}
+      <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>スケジュール</h2></div><form class="form" id="scheduleForm">
         <div class="field"><label for="smode">自動バックアップ</label><select id="smode">
           <option value="off"${sch.mode === 'off' ? ' selected' : ''}>しない（手動のみ）</option>
           <option value="hourly"${sch.mode === 'hourly' ? ' selected' : ''}>1時間ごと（電源接続中のみ）</option>
@@ -539,6 +651,15 @@
       state.plan.largestReview = state.plan.largestReview.filter((x) => x.path !== item.path);
       toast('除外に追加しました。次回から保存されません。'); render();
     }
+    else if (act === 'dest-pick') await chooseDiskDestination();
+    else if (act === 'pick-drdest') {
+      const p = await guard(() => api.pickDirectory());
+      if (p.ok && p.value) document.getElementById('drDest').value = p.value;
+    }
+    else if (act === 'pick-src') {
+      const p = await guard(() => api.pickDirectory());
+      if (p.ok && p.value) document.getElementById('srcDisk').value = p.value;
+    }
     else if (act === 'pick-dest') {
       const p = await guard(() => api.pickDirectory());
       if (p.ok && p.value) document.getElementById('dest').value = p.value;
@@ -611,9 +732,24 @@
       if (!destDir) return toast('復元先フォルダーを入力してください。');
       const days = f.querySelector('#asof') ? Number(f.querySelector('#asof').value) : 0;
       const prefix = f.querySelector('#prefix').value.trim();
-      const req = { destDir, ...(days > 0 ? { asOf: new Date(Date.now() - days * 86400000).toISOString() } : {}), ...(prefix ? { pathPrefix: prefix } : {}) };
+      const fromDisk = f.querySelector('#src').value === 'disk';
+      const picked = fromDisk && f.querySelector('#srcVault') && f.querySelector('#srcVault').value !== 'manual'
+        ? state.diskVaults[Number(f.querySelector('#srcVault').value)] : null;
+      const diskPath = picked ? picked.path : fromDisk ? f.querySelector('#srcDisk').value.trim() : '';
+      if (fromDisk && !diskPath) return toast('復元元のディスクのフォルダーを選んでください。');
+      const req = { destDir, ...(days > 0 ? { asOf: new Date(Date.now() - days * 86400000).toISOString() } : {}), ...(prefix ? { pathPrefix: prefix } : {}),
+        ...(diskPath ? { diskPath } : {}), ...(picked ? { vaultId: picked.vaultId } : {}) };
       state.restoreResult = null;
       runOp('restore', () => api.restore(req), (res) => { state.restoreResult = res; toast(res.cancelled ? `中断しました（${fmtNum(res.restored)} 件は復元済み）` : `${fmtNum(res.restored)} 件を復元しました`); });
+    } else if (f.id === 'diskRestoreForm') {
+      const v = state.diskVaults[Number(f.querySelector('#drVault').value)];
+      const destDir = f.querySelector('#drDest').value.trim();
+      if (!v) return toast('保管庫を選んでください。');
+      if (!destDir) return toast('取り出し先フォルダーを入力してください。');
+      const days = Number(f.querySelector('#drAsof').value);
+      const req = { destDir, diskPath: v.path, vaultId: v.vaultId, ...(days > 0 ? { asOf: new Date(Date.now() - days * 86400000).toISOString() } : {}) };
+      state.diskRestoreResult = null;
+      runOp('restore', () => api.restore(req), (res) => { state.diskRestoreResult = res; toast(res.cancelled ? `中断しました（${fmtNum(res.restored)} 件は取り出し済み）` : `${fmtNum(res.restored)} 件を取り出しました`); });
     } else if (f.id === 'deleteForm') {
       const pw = f.querySelector('#dpw').value;
       const mail = f.querySelector('#dmail').value.trim();
@@ -632,6 +768,13 @@
     else if (t.id === 'smode') {
       document.getElementById('timeRow').hidden = !(t.value === 'daily' || t.value === 'weekly');
       document.getElementById('wdayField').hidden = t.value !== 'weekly';
+    } else if (t.id === 'src') {
+      document.getElementById('srcDiskRow').hidden = t.value !== 'disk';
+    } else if (t.id === 'srcVault') {
+      document.getElementById('srcManualRow').hidden = t.value !== 'manual';
+    } else if (t.name === 'destkind') {
+      if (t.value === 'cloud' && onDisk()) await saveConfig({ destination: { kind: 'cloud' } }, '保存先をクラウドに戻しました');
+      else if (t.value === 'disk' && !onDisk()) await chooseDiskDestination();
     } else if (t.name === 'rootmode') {
       if (t.value === 'all') await saveConfig({ roots: 'all' });
       else {

@@ -4,6 +4,7 @@ import { join, posix } from 'node:path';
 import type { FileEntry, Platform } from 'r2-vault-contracts';
 import type { ScanOptions } from './index.js';
 import { normalizeClassifierPath } from './paths.js';
+import { DISK_BACKUP_DIRECTORY } from '../sync/disk-files.js';
 
 interface ScanRootFileSystem {
   access(path: string, mode?: number): Promise<void>;
@@ -63,6 +64,10 @@ export const PRUNED_PATH_PATTERNS = [
   '**/.gradle/caches/**',
   '**/.m2/repository/**',
 ] as const;
+
+export function isDiskBackupPath(path: string, platform: Platform): boolean {
+  return normalizeClassifierPath(path, platform).split('/').includes(DISK_BACKUP_DIRECTORY);
+}
 
 export function shouldPruneDirectory(path: string, platform: Platform): boolean {
   const normalized = normalizeClassifierPath(path, platform);
@@ -159,7 +164,7 @@ export async function* scanImpl(
 
 async function* walk(path: string, opts: ScanOptionsWithSkip, fileSystem: ScanFileSystem): AsyncIterable<FileEntry> {
   if (opts.signal?.aborted) return;
-  if (shouldPruneDirectory(path, opts.platform)) {
+  if (isDiskBackupPath(path, opts.platform) || shouldPruneDirectory(path, opts.platform)) {
     reportSkip(opts.onSkip, path, 'pruned');
     return;
   }

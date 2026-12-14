@@ -40,6 +40,7 @@ export function createClassifier(opts: ClassifierOptions): Classifier {
 export {
   PRUNED_DIRECTORY_NAMES,
   PRUNED_PATH_PATTERNS,
+  isDiskBackupPath,
   shouldPruneDirectory,
 } from './scanner.js';
 export { globMatch, normalizeClassifierPath } from './paths.js';

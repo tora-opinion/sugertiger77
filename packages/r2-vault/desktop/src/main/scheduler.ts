@@ -312,6 +312,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   }
 
   async function checkPrerequisites(): Promise<boolean> {
+    // The service checks the disk and the paid entitlement, including its offline grace period.
+    if ((await deps.service.getConfig()).destination.kind === 'disk') return false;
     if (!(await deps.service.getSession())) throw new VaultServiceError('not_signed_in', 'Sign in before scheduled backup.');
     if (!(await deps.service.hasKey())) throw new VaultServiceError('no_key', 'Set up a recovery key before scheduled backup.');
     const account = await deps.service.getAccount();

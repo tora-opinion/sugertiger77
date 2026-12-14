@@ -14,10 +14,16 @@
   let last = null;
   let usedBytes = 12.4 * 1024 ** 3;
   let aiOn = new URLSearchParams(location.search).get('ai') === '1';
-  let config = { apiUrl: 'https://example.invalid', retentionDays: 0, roots: 'all', exclude: [], include: [], schedule: { mode: 'daily', time: '03:00' } };
+  let config = { apiUrl: 'https://example.invalid', retentionDays: 0, roots: 'all', exclude: [], include: [], schedule: { mode: 'daily', time: '03:00' }, destination: { kind: 'cloud' } };
+  // ?disk=1 で手元のディスクに保存中、?disk=same で同じディスク、?disk=gone でディスクが見つからない状態
+  const diskQ = new URLSearchParams(location.search).get('disk');
+  if (diskQ) config.destination = { kind: 'disk', path: 'E:\\r2-vault-backup' };
+  const mockPlan = () => { const q = new URLSearchParams(location.search).get('plan'); return ['free', 'plus', 'pro', 'ultra'].includes(q) ? q : 'pro'; };
+  const destStatus = () => config.destination.kind === 'cloud' ? { kind: 'cloud' }
+    : { kind: 'disk', path: config.destination.path, connected: diskQ !== 'gone', freeBytes: diskQ === 'gone' ? null : 812.6 * 1024 ** 3, sameVolume: diskQ === 'same' };
   const words = 'abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual'.split(' ');
   const err = (code, message) => Object.assign(new Error(message), { code });
-  const status = () => ({ running, ...(last ? { lastBackup: last } : {}), ...(config.schedule.mode !== 'off' ? { nextRunAt: new Date(Date.now() + 6 * 3600e3).toISOString() } : {}) });
+  const status = () => ({ running, destination: destStatus(), ...(last ? { lastBackup: last } : {}), ...(config.schedule.mode !== 'off' ? { nextRunAt: new Date(Date.now() + 6 * 3600e3).toISOString() } : {}) });
   async function simulate(operation, steps) {
     if (running) throw err('busy', 'already running');
     running = operation; cancelled = false; emit({ type: 'status', status: status() });
@@ -32,7 +38,10 @@
   }
   window.r2vault = {
     getConfig: async () => structuredClone(config),
-    updateConfig: async (p) => { config = { ...config, ...p }; return structuredClone(config); },
+    updateConfig: async (p) => {
+      if (p.destination && p.destination.kind === 'disk' && mockPlan() === 'free') throw err('plan_not_allowed', 'ディスクへのバックアップには、有効な Plus・Pro・Ultra の確認が必要です。');
+      await wait(200); config = { ...config, ...p }; return structuredClone(config);
+    },
     getSession: async () => session,
     hasKey: async () => hasKey,
     signUp: async ({ email }) => { await wait(300); session = { userId: 'u1', email }; return session; },
@@ -68,9 +77,15 @@
     backup: async () => { await simulate('backup', 30); usedBytes += 1.8 * 1024 ** 3; const opsFull = new URLSearchParams(location.search).get('ops') === 'full'; last = { startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), uploaded: 412, failed: [{ path: 'C:\\Users\\~\\Documents\\locked.docx', error: '別のプログラムが使用中です' }], retainedVersionBytes: 0, warnings: opsFull ? ['今月のアップロード回数の上限に達しました。残りのファイルは来月のバックアップで保存します。（持ち越し 37 件）'] : [], ...(opsFull ? { deferredUploads: 37 } : {}) }; emit({ type: 'backup-finished', result: last, trigger: 'manual' }); return last; },
     restore: async () => { await simulate('restore', 12); return { restored: 1280, errors: [], skipped: [{ path: 'C:\\Users\\~\\Documents\\a.txt', reason: 'conflict' }] }; },
     getStatus: async () => status(),
+    // ?vaults=1 でこの端末に登録済みの保管庫がある状態（ログイン画面から取り出せる）
+    listDiskVaults: async () => (new URLSearchParams(location.search).get('vaults') ? [
+      { path: 'E:\\r2-vault-backup', vaultId: 'v1', account: 'preview@example.test', connected: true, hasKey: true },
+      { path: 'F:\\old-backup', vaultId: 'v2', account: 'old@example.test', connected: false, hasKey: true },
+    ] : []),
+    listVersions: async () => [],
     cancel: async () => { cancelled = true; },
     onEvent: (l) => { listeners.push(l); return () => { listeners = listeners.filter((x) => x !== l); }; },
-    pickDirectory: async () => 'D:\\restore',
+    pickDirectory: async () => (location.hash.includes('settings') ? 'E:\\r2-vault-backup' : 'D:\\restore'),
     openExternal: async () => undefined,
     getAppInfo: async () => ({ version: '0.1.0-dev', platform: 'win32', launchAtLogin: false }),
     setLaunchAtLogin: async () => undefined,

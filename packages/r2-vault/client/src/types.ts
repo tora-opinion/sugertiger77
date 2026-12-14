@@ -1,5 +1,24 @@
 // 司令塔が管理する共通仕様。CLI・デスクトップ・client 実装はこの型だけに依存する。変更が必要なら報告に書くこと。
 import type { AiAddonResponse, CheckoutRequest, MeResponse, PaidPlanId, PlanId, RetentionDays, SyncPlanItem, UploadLimitScope, UploadOpsUsage, Verdict } from 'r2-vault-contracts';
+import type { VaultVersionList } from 'r2-vault-core';
+
+export type BackupDestination = { kind: 'cloud' } | { kind: 'disk'; path: string };
+export type DestinationStatus = { kind: 'cloud' } | {
+  kind: 'disk'; path: string; connected: boolean; freeBytes: number | null; sameVolume: boolean;
+};
+
+export interface RegisteredDiskVault {
+  path: string;
+  vaultId: string;
+  account: string;
+  connected: boolean;
+  hasKey: boolean;
+}
+
+export function isDiskVaultId(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 36
+    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(value);
+}
 
 /** 保存先ディレクトリ配下のファイルに永続化される設定（秘密情報は含めない） */
 export interface VaultConfig {
@@ -13,6 +32,7 @@ export interface VaultConfig {
   exclude: string[];
   include: string[];
   schedule: ScheduleConfig;
+  destination: BackupDestination;
 }
 
 export type ScheduleConfig =
@@ -96,6 +116,10 @@ export interface BackupResult {
 
 export interface RestoreRequest {
   destDir: string;
+  /** この端末で設定したディスクを、今のバックアップ先に関係なく読み取る。 */
+  diskPath?: string;
+  /** 同じフォルダーを複数のアカウントで使う場合の保管庫 ID。diskPath と一緒に指定する。 */
+  vaultId?: string;
   /** 指定時は「その時点の状態」に戻す（7日保持が有効なときだけ意味がある） */
   asOf?: string;
   /** 指定時はこのパス接頭辞に一致するものだけ復元（正規化済みパス） */
@@ -111,6 +135,7 @@ export interface RestoreResult {
 
 export interface RunStatus {
   running: null | 'backup' | 'restore' | 'plan';
+  destination: DestinationStatus;
   lastBackup?: BackupResult;
   /** スケジュールが有効なときの次回実行予定（ISO8601） */
   nextRunAt?: string;
@@ -122,6 +147,9 @@ export type VaultErrorCode =
   | 'bad_credentials'
   | 'subscription_inactive'
   | 'quota_exceeded'
+  | 'destination_full'
+  | 'destination_unavailable'
+  | 'destination_state_corrupt'
   | 'sync_limit_exceeded'
   | 'upload_limit_exceeded'
   | 'plan_not_allowed'
@@ -140,6 +168,12 @@ export class VaultServiceError extends Error {
     super(message);
     this.name = 'VaultServiceError';
     this.code = code;
+  }
+}
+
+export class DiskPlanNotAllowedError extends VaultServiceError {
+  constructor() {
+    super('plan_not_allowed', 'ディスクへのバックアップには、有効な Plus・Pro・Ultra の確認が必要です。');
   }
 }
 
@@ -188,5 +222,7 @@ export interface VaultService {
     req: RestoreRequest,
     opts?: { signal?: AbortSignal; onProgress?: (e: ProgressEvent) => void },
   ): Promise<RestoreResult>;
+  listDiskVaults(): Promise<RegisteredDiskVault[]>;
+  listVersions(diskPath?: string, vaultId?: string): Promise<VaultVersionList>;
   getStatus(): Promise<RunStatus>;
 }

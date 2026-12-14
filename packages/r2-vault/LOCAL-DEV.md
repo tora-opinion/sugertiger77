@@ -38,7 +38,7 @@ New-Item -ItemType Directory -Force $sourceDir, $restoreDir | Out-Null
 
 ### デスクトップ（Electron）
 
-別の PowerShell で `packages/r2-vault` から実行します。開発用のプロファイルを分けるため、`--user-data-dir` を指定します。`R2VAULT_API_URL` は新しいプロファイルの既定値です。既存の `config.json` があれば、保存済みの `apiUrl` が優先されます。
+別の PowerShell で `packages/r2-vault` から実行します。開発用のプロファイルを分けるため、`--user-data-dir` を指定します。未パッケージの Electron を `R2VAULT_DEV=1` で起動すると、`R2VAULT_API_URL` を新しいプロファイルの既定値にできます。開発モードで既存の `config.json` があれば、保存済みの `apiUrl` が優先されます。パッケージ済みのアプリは組み込みの本番 API URL を使います。
 
 ```powershell
 npm --prefix .\core ci
@@ -49,6 +49,7 @@ npm run build
 
 $desktopData = Join-Path $env:LOCALAPPDATA 'r2-vault-t24\desktop'
 New-Item -ItemType Directory -Force $desktopData | Out-Null
+$env:R2VAULT_DEV = '1'
 $env:R2VAULT_API_URL = 'http://localhost:8787'
 npx electron . "--user-data-dir=$desktopData"
 ```
@@ -57,7 +58,7 @@ npx electron . "--user-data-dir=$desktopData"
 
 ### CLI
 
-別の PowerShell で `packages/r2-vault` から実行します。手順 2 で別のフォルダー名を使った場合はパスを合わせてください。
+別の PowerShell で `packages/r2-vault` から実行します。手順 2 で別のフォルダー名を使った場合はパスを合わせてください。`R2VAULT_DEV=1` で `--api-url`、`config set api-url`、`R2VAULT_API_URL` が有効になります。通常の起動では組み込みの本番 API URL を使います。
 
 ```powershell
 npm --prefix .\core ci
@@ -69,6 +70,7 @@ npm run build
 $cliData = Join-Path $env:LOCALAPPDATA 'r2-vault-t24\cli'
 $sourceDir = Join-Path $env:USERPROFILE 'r2-vault-t24-source'
 $restoreDir = Join-Path $env:USERPROFILE 'r2-vault-t24-restored'
+$env:R2VAULT_DEV = '1'
 $vaultOptions = @('--api-url', 'http://localhost:8787', '--data-dir', $cliData)
 node .\dist\r2vault.mjs @vaultOptions signup
 node .\dist\r2vault.mjs @vaultOptions config set roots "$sourceDir"
@@ -118,6 +120,41 @@ node .\dist\r2vault.mjs @vaultOptions restore "$restoreDir"
 
 復元先には元のフォルダー構成も作られます。復元先の配下で `notes.txt` を探し、元ファイルと内容が一致することを確認してください。
 
+### 手元のディスクを保存先にする
+
+手順 4 の Ultra アカウントを使い、CLI で空き容量が 1 GiB より多いフォルダーを選びます。普通のフォルダーで試せます。`status` に同じボリュームの警告が出る場合も保存できます。
+
+```powershell
+$diskDir = Join-Path $env:USERPROFILE 'r2-vault-t49-disk'
+$diskRestoreDir = Join-Path $env:USERPROFILE 'r2-vault-t49-restored'
+New-Item -ItemType Directory -Force $diskDir, $diskRestoreDir | Out-Null
+node .\dist\r2vault.mjs @vaultOptions config set destination disk "$diskDir"
+node .\dist\r2vault.mjs @vaultOptions status
+node .\dist\r2vault.mjs @vaultOptions backup
+node .\dist\r2vault.mjs @vaultOptions versions
+node .\dist\r2vault.mjs @vaultOptions restore "$diskRestoreDir"
+```
+
+`$diskDir\r2-vault-backup` に暗号化済みのファイルが作られます。上のバックアップではローカル R2 の保存内容やアップロード使用回数は増えません。Wrangler を止めてから `versions` と、別の空フォルダーへの `restore` を試せます。契約を最後に確認してから 7 日以内なら、オフラインでのバックアップも試せます。
+
+ディスクを外した状態は、バックアップを止めた状態で `$diskDir` を一時的に別名にして再現できます。`status` は「利用不可」、`backup` は `destination_unavailable` になります。元の名前に戻すと同じ保管庫を読み取れます。クラウドへの切り替えは `config set destination cloud` です。切り替え後も `versions --disk-path "$diskDir"` と `restore "$diskRestoreDir" --disk-path "$diskDir"` で以前のディスクを指定できます。復元で確認するときは空の復元先を指定してください。
+
+同じフォルダーに複数のアカウントの保管庫がある場合は、`disk-vaults` で保管庫と ID を確認し、`versions` または `restore` に `--disk-path <path> --vault-id <id>` を指定できます。
+
+### 保管庫の状態エラーから復旧する
+
+書き込みが途中で止まり、最新の状態の枠だけが保存されている場合は、その枠で一覧・復元を続けられます。次回の書き込み時に公開の目印を補います。
+
+書き込み中に状態の整合を確認できない場合は、読み取りを最大 30 秒待ちます。`busy` が返ったら、書き込みが終わってから一覧や復元をやり直してください。
+
+保管庫は、24 時間以上経過した一時ファイル、マルチパートの部品、未コミットの暗号文、旧形式の `.reserve-*` を自動で掃除します。未コミットの暗号文は、元ファイルを読み取れる次回の同期でアップロードし直します。コミット済みの暗号文と公開待ちマニフェストは保持されます。端末の状態ファイルを失うと、ジャーナルから参照されなくなった暗号文やマニフェストが残り、容量を使うことがあります。更新前に完成した暗号文も、コミットの有無を判別できず残る場合があります。
+
+1. `destination_state_corrupt` が出たら、保存先を使うデスクトップ・CLI・予約バックアップをすべて止めます。元の保管庫はそのまま残し、`r2-vault-backup/<userId>/` 全体を別のディスクへコピーします。
+2. 問題発生前に保管庫全体を退避してあれば、そのコピーのうち同じ保管庫 ID のものを使います。コピーを含む親フォルダーを指定し、世代一覧で確認したうえで、別の空フォルダーへ復元します。復元できるデータはコピーを取った時点までです。復元結果を確かめたら、再開先には別の空の保存先フォルダーを選びます。
+3. 完全なコピーがない場合は、元の保管庫と現在のコピーを保持し、管理ファイルと暗号文の照合を保守担当者に依頼します。照合が済むまで、その保管庫への書き込みや掃除を止めます。状態ファイル・公開の目印・退避済みの旧状態・オブジェクトを個別に削除したり、古い状態ファイルだけで上書きしたりすると、復元に必要な世代を失うおそれがあります。
+
+T49 までの登録については、以前の設定パスで保存先を選び直すとアカウント名とパスも保存します。設定をクラウドに切り替え済みで旧登録のパスを一覧から特定できない場合は、元のフォルダーか目印の一致する移動先を `--disk-path` で直接指定できます。更新前のログインを端末でオフライン表示するには、更新後に一度オンラインでセッションを確認してください。オフラインでのバックアップ猶予も、更新後に有効な契約を確認した時点から始まります。
+
 ### 月間アップロード上限を試す
 
 データ書き込みの既定値は UTC 暦月あたり Free 20,000、Plus 150,000、Pro 600,000、Ultra 3,000,000 回です。
@@ -143,3 +180,4 @@ Electron は通知領域のメニューから終了し、Wrangler は `Ctrl+C` �
 - `packages/r2-vault/api/.dev.vars`（実験用の設定）
 - `%LOCALAPPDATA%\r2-vault-t24\desktop` と `%LOCALAPPDATA%\r2-vault-t24\cli`（実験用クライアントの設定・ログイン状態・鍵）
 - `%USERPROFILE%\r2-vault-t24-source` と `%USERPROFILE%\r2-vault-t24-restored`（実験用の入力と復元先）
+- `%USERPROFILE%\r2-vault-t49-disk` と `%USERPROFILE%\r2-vault-t49-restored`（実験用の暗号化保管庫と復元先。保管庫を消す場合は、中身が実験用だと確認してください）
