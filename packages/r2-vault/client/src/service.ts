@@ -1196,8 +1196,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         const syncLimitGuard = { reached: hasReachedMonthlySyncLimit(credentials.account) };
         const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal, syncLimitGuard);
         if (syncLimitGuard.reached) {
-          // The existing journal can be recovered without scanning or consuming a sync.
-          await engine.cleanupPendingUploads().catch(() => undefined);
+          await engine.cleanupAfterSyncLimit(() => makeCandidates(config, opts?.signal, report, credentials))
+            .catch(() => undefined);
           if (opts?.signal?.aborted) throw cancelledError();
           throw new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
         }

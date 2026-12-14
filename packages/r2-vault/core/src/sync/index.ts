@@ -619,6 +619,7 @@ export interface SyncOperationOptions {
 }
 
 type Candidate = { entry: FileEntry; classification: Classification };
+type PendingDeleteScan = () => Promise<{ candidates: Candidate[]; scope: SyncScope }>;
 type FileSnapshot = { size: number; mtimeMs: number; ctimeMs: number; ino: number; dev: number };
 type HashedFile = { sha256: string; size: number; mtimeMs: number; cipherSize: number; snapshot: FileSnapshot };
 type InternalPlan = { items: SyncPlanItem[]; hashes: Map<string, HashedFile>; hashErrors: Map<string, string> };
@@ -956,6 +957,8 @@ export interface SyncEngine {
   ): Promise<RunResult>;
   /** Retry removal of unpublished uploads without scanning or writing a manifest. */
   cleanupPendingUploads(): Promise<void>;
+  /** Reclaim published tombstones after the sync limit, scanning only if the grace period has elapsed. */
+  cleanupAfterSyncLimit(scan: PendingDeleteScan): Promise<void>;
   /** 復元。destDir 配下に元のパス構造（ドライブ文字は先頭ディレクトリ化）で書き出す */
   restore(destDir: string, filter?: RestoreFilter | RestoreOptions, asOf?: string | Date): Promise<RestoreResult>;
 }
@@ -1119,15 +1122,34 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
   }
 
-  async function cleanupPendingUploads(): Promise<void> {
+  function cleanupPendingUploads(): Promise<void> {
+    return cleanupWithoutPublication();
+  }
+
+  async function cleanupWithoutPublication(scan?: PendingDeleteScan): Promise<void> {
     await enqueueRun(async () => {
       const state = await stateStore.load();
       const unpublished = new Map(state.unpublishedUploads);
-      if (!unpublished.size) return;
-      protectLegacyRescues(unpublished);
+      if (!unpublished.size && !scan) return;
+      const snapshot = await readManifest();
+      const timestamp = snapshot.clock.now();
       const resolvedUploads = new Set<string>();
-      await cleanupUnpublished(unpublished, unpublished.keys(), await readManifest(), new Set(), resolvedUploads);
-      await saveUnpublished(state, unpublished, resolvedUploads);
+      if (unpublished.size) {
+        protectLegacyRescues(unpublished);
+        await cleanupUnpublished(unpublished, unpublished.keys(), snapshot, new Set(), resolvedUploads);
+        await saveUnpublished(state, unpublished, resolvedUploads);
+      }
+      if (!scan || snapshot.deletionEpoch === undefined) return;
+      const acknowledged = new Set(state.acknowledgedDeletes?.keys);
+      const expired = expiredPendingDeletes(snapshot, timestamp, acknowledged);
+      if (expired.length === 0) return;
+      const { candidates, scope } = await scan();
+      const { eligible } = await eligiblePendingDeletes(snapshot, expired, observedFiles(candidates), normalizedScope(scope));
+      const deleted = await flushDeleted(eligible, snapshot, new Set());
+      if (deleted.size > 0) {
+        for (const key of deleted) acknowledged.add(key);
+        await saveUnpublished({ ...state, acknowledgedDeletes: { keys: [...acknowledged] } }, unpublished, resolvedUploads);
+      }
     });
   }
 
@@ -1234,6 +1256,87 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     if (scope === undefined) return false;
     return !scope.scannedRoots.some((root) => isWithinPath(filePath, root))
       || scope.unreadable.some((root) => isWithinPath(filePath, root, true));
+  }
+
+  function observedFiles(candidates: Candidate[]): Map<string, FileEntry> {
+    return new Map(candidates
+      .filter(({ classification }) => classification.verdict !== 'skip' || classification.reason !== 'user-rule')
+      .map(({ entry }) => [entry.path, entry]));
+  }
+
+  function expiredPendingDeletes(snapshot: LoadedManifest, timestamp: Date, acknowledged: ReadonlySet<string>): PendingDelete[] {
+    if (!snapshot.clock.expiryEnabled) return [];
+    // Use the start of this run so even a long publication cannot age its own tombstones.
+    const cutoff = timestamp.getTime() - RESCUE_WINDOW_DAYS * DAY_MS;
+    return (snapshot.manifest.pendingDeleted ?? []).filter(({ key, enqueuedAt, enqueuedAtUnverified }) =>
+      !acknowledged.has(key) && !enqueuedAtUnverified && requireIso8601TimestampMs(enqueuedAt, 'enqueuedAt') <= cutoff);
+  }
+
+  async function eligiblePendingDeletes(
+    snapshot: LoadedManifest,
+    expired: PendingDelete[],
+    observed: ReadonlyMap<string, FileEntry>,
+    scope: SyncScope | undefined,
+    failedPaths: ReadonlySet<string> = new Set(),
+    hashes: Map<string, HashedFile> = new Map(),
+    onUnpublishedContent?: (filePath: string) => void,
+  ): Promise<{ eligible: string[]; protectedCount: number }> {
+    const eligible: string[] = [];
+    let protectedCount = 0;
+    if (expired.length === 0) return { eligible, protectedCount };
+    const { entries } = snapshot.manifest;
+    const observedByPathKey = new Map<string, FileEntry[]>();
+    for (const local of observed.values()) {
+      const key = deletionPathKey(local.path);
+      const matches = observedByPathKey.get(key) ?? [];
+      matches.push(local);
+      observedByPathKey.set(key, matches);
+    }
+    const failedPathKeys = new Set([...failedPaths].map(deletionPathKey));
+    const protectedByPublication = new Map<string, boolean>();
+    async function hasPublishedContent(local: FileEntry, tombstonePath: string): Promise<boolean> {
+      const filePath = local.path;
+      const entry = entries[filePath] ?? entries[tombstonePath];
+      if (!entry) return false;
+      let hash = hashes.get(filePath);
+      try {
+        if (hash) await verifyHashedSource(local, hash);
+        else hash = await analyzeFile(local, opts.crypto);
+        hashes.set(filePath, hash);
+        if (entryHasContent(entry, hash.sha256)) return true;
+      } catch {
+        // An unreadable source cannot authorize a delete.
+      }
+      onUnpublishedContent?.(filePath);
+      return false;
+    }
+
+    async function allObservedContentPublished(locals: readonly FileEntry[], tombstonePath: string): Promise<boolean> {
+      for (const local of locals) {
+        if (!protectedByPublication.has(local.path)) {
+          protectedByPublication.set(local.path, await hasPublishedContent(local, tombstonePath));
+        }
+        if (!protectedByPublication.get(local.path)) return false;
+      }
+      return true;
+    }
+
+    for (const { key, path: filePath } of expired) {
+      if (filePath === undefined || scope === undefined || snapshot.deletionEpoch === undefined) {
+        protectedCount += 1;
+        continue;
+      }
+      const pathKey = deletionPathKey(filePath);
+      const locals = observedByPathKey.get(pathKey) ?? [];
+      if (isScopeProtected(filePath, scope)
+        || failedPathKeys.has(pathKey)
+        || (locals.length > 0 && !await allObservedContentPublished(locals, filePath))) {
+        protectedCount += 1;
+        continue;
+      }
+      eligible.push(key);
+    }
+    return { eligible, protectedCount };
   }
 
   async function retryManifestMerge(
@@ -1720,9 +1823,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       done += 1;
       try { onProgress?.(done, total, filePath); } catch { /* callbacks must not stop synchronization */ }
     };
-    const observed = new Map(candidates
-      .filter(({ classification }) => classification.verdict !== 'skip' || classification.reason !== 'user-rule')
-      .map(({ entry }) => [entry.path, entry]));
+    const observed = observedFiles(candidates);
     for (const { path, sha256 } of missingUploads) {
       const entry = baseManifest.entries[path];
       if (!targets.has(path) && !journalHashes.get(path)?.has(sha256) && (!entry || !entryHasContent(entry, sha256))) {
@@ -1734,71 +1835,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const deferredPaths = new Set<string>();
     const unavailablePaths = new Set<string>();
     let uploadBlockedByQuota = false;
-
-    async function eligiblePendingDeletes(snapshot: LoadedManifest, failedPaths: ReadonlySet<string>): Promise<string[]> {
-      const { entries, pendingDeleted } = snapshot.manifest;
-      if (!trustedClock(snapshot) || !pendingDeleted?.length) return [];
-      const observedByPathKey = new Map<string, FileEntry[]>();
-      for (const local of observed.values()) {
-        const key = deletionPathKey(local.path);
-        const matches = observedByPathKey.get(key) ?? [];
-        matches.push(local);
-        observedByPathKey.set(key, matches);
-      }
-      const failedPathKeys = new Set([...failedPaths].map(deletionPathKey));
-      const protectedByPublication = new Map<string, boolean>();
-      async function hasPublishedContent(local: FileEntry, tombstonePath: string): Promise<boolean> {
-        const filePath = local.path;
-        const entry = entries[filePath] ?? entries[tombstonePath];
-        if (!entry) return false;
-        let hash = internal.hashes.get(filePath);
-        try {
-          if (hash) await verifyHashedSource(local, hash);
-          else hash = await analyzeFile(local, opts.crypto);
-          const { sha256 } = hash;
-          internal.hashes.set(filePath, hash);
-          if (entryHasContent(entry, sha256)) return true;
-        } catch {
-          // An unreadable source cannot authorize a delete.
-        }
-        if (targets.has(filePath)) knownPaths.delete(filePath);
-        return false;
-      }
-
-      const eligible: string[] = [];
-      async function allObservedContentPublished(locals: readonly FileEntry[], tombstonePath: string): Promise<boolean> {
-        for (const local of locals) {
-          if (!protectedByPublication.has(local.path)) {
-            protectedByPublication.set(local.path, await hasPublishedContent(local, tombstonePath));
-          }
-          if (!protectedByPublication.get(local.path)) return false;
-        }
-        return true;
-      }
-
-      // Use the start of this run so even a long publication cannot age its own tombstones.
-      const cutoff = timestamp.getTime() - RESCUE_WINDOW_DAYS * DAY_MS;
-      let protectedCount = 0;
-      for (const { key, path: filePath, enqueuedAt, enqueuedAtUnverified } of pendingDeleted) {
-        if (acknowledgedDeletes.has(key) || enqueuedAtUnverified
-          || requireIso8601TimestampMs(enqueuedAt, 'enqueuedAt') > cutoff) continue;
-        if (filePath === undefined || scope === undefined || snapshot.deletionEpoch === undefined) {
-          protectedCount += 1;
-          continue;
-        }
-        const pathKey = deletionPathKey(filePath);
-        const locals = observedByPathKey.get(pathKey) ?? [];
-        if (isScopeProtected(filePath, scope)
-          || failedPathKeys.has(pathKey)
-          || (locals.length > 0 && !await allObservedContentPublished(locals, filePath))) {
-          protectedCount += 1;
-          continue;
-        }
-        eligible.push(key);
-      }
-      if (protectedCount > 0) warnings.push(`pending-delete-protected:${protectedCount}`);
-      return eligible;
-    }
 
     // Reapply local observations on each CAS attempt. Prune the latest history,
     // and only expire a missing entry if its observed current object still matches.
@@ -2301,7 +2337,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         }
       }
       pruneAcknowledgements(manifest);
-      const eligible = await eligiblePendingDeletes(published, failedPaths);
+      const expired = trustedClock(published) ? expiredPendingDeletes(published, timestamp, acknowledgedDeletes) : [];
+      const { eligible, protectedCount } = await eligiblePendingDeletes(
+        published, expired, observed, scope, failedPaths, internal.hashes, (filePath) => {
+          if (targets.has(filePath)) knownPaths.delete(filePath);
+        },
+      );
+      if (protectedCount > 0) warnings.push(`pending-delete-protected:${protectedCount}`);
       const deleted = await flushDeleted(eligible, published, deleteFailures);
       for (const key of deleted) acknowledgedDeletes.add(key);
     } catch (error) {
@@ -2500,5 +2542,5 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return { restored, ...(errors.length > 0 ? { errors } : {}), ...(skipped.length > 0 ? { skipped } : {}) };
   }
 
-  return { plan, run, restore, cleanupPendingUploads };
+  return { plan, run, restore, cleanupPendingUploads, cleanupAfterSyncLimit: cleanupWithoutPublication };
 }
