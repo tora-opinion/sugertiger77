@@ -789,18 +789,27 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     scope: { scannedRoots: string[]; unreadable: string[] };
   }> {
     const roots = config.roots === 'all' ? await listScanRoots(platform) : config.roots;
-    const scannedRoots: string[] = [];
+    const scannedRoots = new Set<string>();
+    const unreadable = new Set<string>();
+    const protectPath = (path: string): void => {
+      const normalized = normalizePathForPlatform(path, platform);
+      scannedRoots.delete(normalized);
+      unreadable.add(normalized);
+    };
     for (const root of roots) {
       if (signal?.aborted) throw cancelledError();
       try {
         const rootInfo = await lstat(root);
-        if (!rootInfo.isSymbolicLink()) scannedRoots.push(normalizePathForPlatform(root, platform));
+        if (rootInfo.isFile() || rootInfo.isDirectory()) {
+          scannedRoots.add(normalizePathForPlatform(root, platform));
+        } else {
+          protectPath(root);
+        }
       } catch {
-        // A missing or inaccessible root is deliberately outside the scan scope.
+        protectPath(root);
       }
     }
     if (signal?.aborted) throw cancelledError();
-    const unreadable: string[] = [];
     const llm = account.limits.llmEnabled ? createApiClient({
       baseUrl: config.apiUrl,
       token,
@@ -856,10 +865,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       const scanOptions = {
         platform,
         signal,
-        onError: (path: string) => unreadable.push(normalizePathForPlatform(path, platform)),
-        onSkip: (path: string, reason: 'symlink' | 'pruned') => {
-          if (reason === 'symlink') unreadable.push(normalizePathForPlatform(path, platform));
-        },
+        onError: protectPath,
+        onSkip: protectPath,
       };
       for await (const entry of scanFiles(roots, scanOptions)) {
         if (signal?.aborted) throw cancelledError();
@@ -874,7 +881,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     }
     if (signal?.aborted) throw cancelledError();
     await classifyBatch();
-    return { candidates, scanned, verdicts, skipReasons, largestReview, scope: { scannedRoots, unreadable } };
+    return { candidates, scanned, verdicts, skipReasons, largestReview, scope: { scannedRoots: [...scannedRoots], unreadable: [...unreadable] } };
   }
 
   function createEngine(

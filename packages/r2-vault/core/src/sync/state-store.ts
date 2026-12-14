@@ -9,7 +9,16 @@ import { TextDecoder } from 'node:util';
 
 export type StateRecoveryReason = 'invalid-json' | 'invalid-schema';
 /** First the data commit is unconfirmed, then the key is eligible for publication. A number records an attempted CAS. */
-export type UnpublishedUploadState = 'data-commit-pending' | null | number;
+export interface DeferredRescue {
+  path: string;
+  sha256: string;
+  size: number;
+  mtimeMs: number;
+  createdAt: string;
+  dataCommitPending?: true;
+}
+
+export type UnpublishedUploadState = 'data-commit-pending' | 'legacy-rescue-unknown' | null | number | DeferredRescue;
 
 export interface PendingManifest {
   stagingKey: string;
@@ -25,6 +34,8 @@ export interface SyncState {
   knownPaths: string[];
   updatedAt: string; // ISO8601
   unpublishedUploads?: Array<[objectKey: string, state: UnpublishedUploadState]>;
+  /** The prior journal used a CAS version for both ordinary uploads and deferred rescues. */
+  unpublishedJournalVersion?: 2;
   pendingManifest?: PendingManifest;
   /** Successful deletes, keyed by immutable object key across manifest versions. */
   acknowledgedDeletes?: { keys: string[] };
@@ -71,15 +82,30 @@ function isValidIso8601DateTime(value: string): boolean {
   return Number.isFinite(Date.parse(value));
 }
 
+function normalizeDeferredRescue(value: object, key: string): DeferredRescue {
+  const { path, sha256, size, mtimeMs, createdAt, dataCommitPending } = value as Partial<DeferredRescue>;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(key)
+    || typeof path !== 'string' || path.length === 0 || /\p{Cc}/u.test(path)
+    || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)
+    || typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0
+    || typeof mtimeMs !== 'number' || !Number.isFinite(mtimeMs)
+    || typeof createdAt !== 'string' || !isValidIso8601DateTime(createdAt)
+    || (dataCommitPending !== undefined && dataCommitPending !== true)) {
+    throw new TypeError('Invalid deferred rescue');
+  }
+  return { path, sha256, size, mtimeMs, createdAt, ...(dataCommitPending ? { dataCommitPending: true } : {}) };
+}
+
 function normalizeSyncState(state: unknown): SyncState {
   if (typeof state !== 'object' || state === null || Array.isArray(state)) {
     throw new TypeError('Invalid sync state');
   }
 
-  const { version, knownPaths, updatedAt, unpublishedUploads, pendingManifest, acknowledgedDeletes: receipt } =
+  const { version, knownPaths, updatedAt, unpublishedUploads, unpublishedJournalVersion, pendingManifest, acknowledgedDeletes: receipt } =
     state as Partial<Record<keyof SyncState, unknown>>;
   if (version !== 1 || !Array.isArray(knownPaths)
-    || typeof updatedAt !== 'string' || !isValidIso8601DateTime(updatedAt)) {
+    || typeof updatedAt !== 'string' || !isValidIso8601DateTime(updatedAt)
+    || (unpublishedJournalVersion !== undefined && unpublishedJournalVersion !== 2)) {
     throw new TypeError('Invalid sync state');
   }
 
@@ -95,14 +121,20 @@ function normalizeSyncState(state: unknown): SyncState {
     if (!Array.isArray(unpublishedUploads)) throw new TypeError('Invalid unpublished uploads');
     for (const upload of unpublishedUploads) {
       if (!Array.isArray(upload) || upload.length !== 2) throw new TypeError('Invalid unpublished upload');
-      const [key, uploadState] = upload;
+      const [key, uploadState] = upload as unknown[];
       if (typeof key !== 'string' || uploads.has(key)
-        || (!/^[A-Za-z0-9_-]{43}$/.test(key) && !/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/.test(key))
-        || (uploadState !== null && uploadState !== 'data-commit-pending'
-          && (!Number.isSafeInteger(uploadState) || uploadState < 0))) {
+        || (!/^[A-Za-z0-9_-]{43}$/.test(key) && !/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/.test(key))) {
         throw new TypeError('Invalid unpublished upload');
       }
-      uploads.set(key, uploadState);
+      if (uploadState !== null && typeof uploadState === 'object' && !Array.isArray(uploadState)) {
+        uploads.set(key, normalizeDeferredRescue(uploadState, key));
+      } else if (uploadState === null || uploadState === 'data-commit-pending'
+        || (uploadState === 'legacy-rescue-unknown' && /^[A-Za-z0-9_-]{43}$/.test(key))
+        || (typeof uploadState === 'number' && Number.isSafeInteger(uploadState) && uploadState >= 0)) {
+        uploads.set(key, uploadState);
+      } else {
+        throw new TypeError('Invalid unpublished upload');
+      }
     }
   }
   let publication: PendingManifest | undefined;
@@ -134,6 +166,7 @@ function normalizeSyncState(state: unknown): SyncState {
   }
   return { version, knownPaths: [...paths].sort(), updatedAt,
     ...(uploads.size ? { unpublishedUploads: [...uploads] } : {}),
+    ...(uploads.size && unpublishedJournalVersion === 2 ? { unpublishedJournalVersion: 2 } : {}),
     ...(publication ? { pendingManifest: publication } : {}),
     ...(acknowledgedDeletes ? { acknowledgedDeletes } : {}) };
 }

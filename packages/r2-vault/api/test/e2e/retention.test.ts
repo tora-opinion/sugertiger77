@@ -124,7 +124,7 @@ it('keeps a superseded version for seven days, restores it as of an earlier time
     expect(manifestResponse.ok).toBe(true);
     const encryptedManifest = new Uint8Array(await manifestResponse.arrayBuffer());
     const manifest = await vaultCrypto.decryptJson<Manifest>(key, encryptedManifest);
-    expect(manifest.version).toBe(3);
+    expect(manifest.version).toBe(4);
     expect(manifest.entries[sourcePath].objectKey).toBe(v2.objectKey);
     expect(manifest.entries[sourcePath].versions ?? []).toEqual([]);
     // The pruned version waits out the rescue window before physical deletion.

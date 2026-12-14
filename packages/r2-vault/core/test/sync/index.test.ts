@@ -2125,7 +2125,7 @@ describe('createSyncEngine', () => {
       });
 
       const result = await restart().run([local], undefined, options(a));
-      expect(result).toMatchObject({ failed: [], uploaded: 1, manifest: { version: 3 } });
+      expect(result).toMatchObject({ failed: [], uploaded: 1, manifest: { version: 4 } });
       expect(result.manifest.entries[a].sha256).toBe(staged.entries[a].sha256);
       expect(storage.commits.at(-1)?.manifest?.stagingKey).not.toBe(original.stagingKey);
       expect(storage.objects.has(original.stagingKey)).toBe(false);
@@ -2192,10 +2192,8 @@ describe('createSyncEngine', () => {
         return commit(uploaded, deleted, manifest, deleteBaseVersion);
       };
       const result = await restart().run([await candidate(b)], undefined, options(b));
-      expect(result.failed).toEqual([
-        { path: key, error: expect.stringContaining('storage state changed') },
-        { path: original.stagingKey, error: expect.stringContaining('storage state changed') },
-      ]);
+      expect(result.failed).toEqual([]);
+      expect(result.warnings).toEqual(['pending-delete-failed:2']);
       expect(result.manifest.entries[a]?.objectKey).toBe(key);
       expect(result.manifest.entries[b]).toBeDefined();
       expect(storage.objects.has(key)).toBe(true);
@@ -2212,7 +2210,10 @@ describe('createSyncEngine', () => {
       };
       const scan = [await candidate(b)];
       const interrupted = await restart().run(scan, undefined, options(b));
-      expect(interrupted.failed.map(({ path }) => path)).toEqual([key, original.stagingKey, MANIFEST_OBJECT_KEY]);
+      expect(interrupted.failed).toEqual([
+        { path: MANIFEST_OBJECT_KEY, error: expect.stringContaining('Manifest save failed') },
+      ]);
+      expect(interrupted.warnings).toEqual(['pending-delete-failed:2']);
       expect(storage.objects.has(key)).toBe(true);
       storage.api.commit = commit;
       const result = await restart().run(scan, undefined, options(b));
@@ -2530,8 +2531,8 @@ describe('createSyncEngine', () => {
     expect(first.manifest.entries[filePath]).toBeUndefined();
     expect(first.failed).toEqual([
       { path: filePath, error: expect.stringContaining('Commit failed') },
-      { path: objectKey, error: expect.stringContaining('Delete commit failed') },
     ]);
+    expect(first.warnings).toEqual(['pending-delete-failed:1']);
     expect(storage.objects.has(objectKey)).toBe(true);
     expect(storage.commits.at(-1)?.deleted).toEqual([objectKey]);
     const beforeRetry = storage.commits.length;
@@ -2778,7 +2779,7 @@ describe('createSyncEngine', () => {
     currentTime = new Date('2026-01-08T00:00:00.000Z');
     storage.state.serverTimeMs = currentTime.getTime();
     storage.state.failCommitCalls.add(storage.state.commitCallCount + 1);
-    expect((await sync.run([])).failed.map((failure) => failure.path)).toEqual([oldKey]);
+    expect(await sync.run([])).toMatchObject({ failed: [], warnings: ['pending-delete-failed:1'] });
     expect(storage.objects.has(oldKey)).toBe(true);
 
     const beforeRetry = storage.commits.length;

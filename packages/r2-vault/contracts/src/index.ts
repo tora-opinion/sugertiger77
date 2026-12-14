@@ -159,8 +159,8 @@ export interface PendingDelete {
 }
 
 export interface Manifest {
-  /** 暗号化マニフェストの形式。1・2・3 を読み込み、書き込みは 3 を使う。 */
-  version: 1 | 2 | 3;
+  /** 暗号化マニフェストの形式。1〜4 を読み込み、書き込みは 4 を使う。 */
+  version: 1 | 2 | 3 | 4;
   generatedAt: string; // ISO8601
   /** 端末間で共有する世代保持の設定。省略時は 0（置き換えた版は24時間保持）。 */
   retentionDays?: RetentionDays;
