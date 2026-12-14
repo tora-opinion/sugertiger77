@@ -355,6 +355,7 @@ interface ParsedInvoiceEvent {
 interface ParsedInvoicePaymentEvent {
   kind: 'invoice-payment';
   invoiceId: string;
+  invoicePaymentId: string;
 }
 
 interface ParsedUnknownEvent {
@@ -439,8 +440,9 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
     }
     case 'invoice_payment.paid': {
       const invoiceId = readCustomerId(event.object.invoice, false);
-      if (invoiceId === null) throw new BillingInputError('invalid webhook payload');
-      return { kind: 'invoice-payment', invoiceId };
+      const invoicePaymentId = readOptionalString(event.object, 'id');
+      if (invoiceId === null || invoicePaymentId === null) throw new BillingInputError('invalid webhook payload');
+      return { kind: 'invoice-payment', invoiceId, invoicePaymentId };
     }
     default:
       return { kind: 'unknown', customerId: null };
@@ -574,10 +576,18 @@ async function listInvoiceItems(
   throw new Error('Stripe invoice list exceeded the page limit');
 }
 
-async function invoiceCashJpy(invoiceId: string, stripe: StripeLikeClient): Promise<bigint> {
+async function invoiceCashJpy(
+  invoiceId: string,
+  stripe: StripeLikeClient,
+  requiredPaymentId?: string,
+): Promise<bigint> {
   const payments = await listInvoiceItems((params) =>
     stripe.invoicePayments.list({ ...params, invoice: invoiceId, status: 'paid' }),
   );
+  // A settled invoice can become visible before this payment appears in the list.
+  if (requiredPaymentId !== undefined && !payments.some((item) => item.id === requiredPaymentId)) {
+    throw new Error('Stripe invoice payment is not visible yet');
+  }
   let cashJpy = 0n;
   for (const item of payments) {
     if (!isNonEmptyString(item.status) || !isNonEmptyString(item.currency) ||
@@ -639,12 +649,12 @@ async function retrieveBudgetInvoice(
   return { invoiceId, invoice, settled: invoice.status === 'paid' && amountRemaining <= 0 };
 }
 
-type BudgetInvoice = Awaited<ReturnType<typeof retrieveBudgetInvoice>>;
+type BudgetInvoice = Awaited<ReturnType<typeof retrieveBudgetInvoice>> & { requiredPaymentId?: string };
 
 async function recordPaidInvoiceAiBudget(
   env: Env,
   userId: string,
-  { invoiceId, invoice, settled }: BudgetInvoice,
+  { invoiceId, invoice, settled, requiredPaymentId }: BudgetInvoice,
   aiPriceIds: ReadonlySet<string>,
   deps: BillingDependencies,
 ): Promise<void> {
@@ -656,7 +666,7 @@ async function recordPaidInvoiceAiBudget(
   const lineRecords = embeddedLines.hasMore
     ? await listInvoiceItems((params) => deps.stripe.invoices.listLineItems(invoiceId, params))
     : embeddedLines.data;
-  const cashJpy = await invoiceCashJpy(invoiceId, deps.stripe);
+  const cashJpy = await invoiceCashJpy(invoiceId, deps.stripe, requiredPaymentId);
   const lines = paidInvoiceAiLines(aiPriceIds, lineRecords, invoiceId, BigInt(totalJpy), cashJpy);
   if (lines.length === 0) return;
   const createdAt = new Date().toISOString();
@@ -1310,7 +1320,7 @@ async function persistSubscriptionSignal(
 }
 
 async function applyInvoiceSignal(
-  { customerId, subscriptionId }: Pick<ParsedInvoiceEvent, 'customerId' | 'subscriptionId'>,
+  { customerId, subscriptionId }: { customerId: string; subscriptionId: string | null },
   paidInvoice: string | BudgetInvoice | null,
   deps: BillingDependencies,
   env: Env,
@@ -1320,7 +1330,7 @@ async function applyInvoiceSignal(
     : await persistSubscriptionSignal({ subscriptionId, customerId }, deps, env);
   if (paidInvoice === null) return;
   const user = persisted?.user ??
-    (subscriptionId === null && customerId
+    (subscriptionId === null
       ? await deps.store.findByStripeCustomerId(customerId)
       : null);
   if (!user) return;
@@ -1332,26 +1342,27 @@ async function applyInvoiceSignal(
 }
 
 async function applyInvoicePaymentSignal(
-  invoiceId: string,
+  { invoiceId, invoicePaymentId }: ParsedInvoicePaymentEvent,
   deps: BillingDependencies,
   env: Env,
 ): Promise<void> {
   const paidInvoice = await retrieveBudgetInvoice(invoiceId, deps.stripe);
-  // Stripe does not document that the paid InvoicePayment list is current once the
-  // invoice reads as paid. Retry a payment seen before its invoice settles, so this
-  // event can still recount it after a later invoice.paid read a stale payment list.
-  if (!paidInvoice.settled) throw new Error('Stripe invoice is not settled yet');
+  const { invoice, settled } = paidInvoice;
+  if (invoice.status === 'void' || invoice.status === 'uncollectible') return;
 
   let customerId: string | null;
   let subscriptionId: string | null;
   try {
-    customerId = readCustomerId(paidInvoice.invoice.customer, false);
-    subscriptionId = invoiceSubscriptionId(paidInvoice.invoice);
+    customerId = readCustomerId(invoice.customer, false);
+    subscriptionId = invoiceSubscriptionId(invoice);
   } catch {
     throw new Error('invalid Stripe invoice response');
   }
-  // Without the customer the lock below could not cover subscription and ledger writes.
-  if (customerId === null) throw new Error('invalid Stripe invoice response');
+  if (customerId === null) {
+    if (subscriptionId !== null) throw new Error('invalid Stripe invoice response');
+    return;
+  }
+  if (!settled) throw new Error('Stripe invoice is not settled yet');
 
   // InvoicePayment identifies the invoice. The customer lock can be acquired
   // once the invoice supplies the customer, before reading subscription state.
@@ -1360,7 +1371,12 @@ async function applyInvoicePaymentSignal(
     throw new Error('Stripe customer is busy');
   }
   try {
-    await applyInvoiceSignal({ customerId, subscriptionId }, paidInvoice, deps, env);
+    await applyInvoiceSignal(
+      { customerId, subscriptionId },
+      { ...paidInvoice, requiredPaymentId: invoicePaymentId },
+      deps,
+      env,
+    );
   } finally {
     await env.DB.prepare('DELETE FROM stripe_customer_locks WHERE event_id = ?1').bind(lockId).run();
   }
@@ -1394,11 +1410,17 @@ async function applyWebhookEvent(
       await persistSubscriptionSignal(parsed, deps, env);
       return;
     }
-    case 'invoice':
-      await applyInvoiceSignal(parsed, parsed.paidInvoiceId, deps, env);
+    case 'invoice': {
+      const { customerId, subscriptionId, paidInvoiceId } = parsed;
+      if (customerId === null) {
+        if (subscriptionId !== null) throw new Error('invalid Stripe invoice response');
+        return;
+      }
+      await applyInvoiceSignal({ customerId, subscriptionId }, paidInvoiceId, deps, env);
       return;
+    }
     case 'invoice-payment':
-      await applyInvoicePaymentSignal(parsed.invoiceId, deps, env);
+      await applyInvoicePaymentSignal(parsed, deps, env);
       return;
   }
 }

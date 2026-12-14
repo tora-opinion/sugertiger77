@@ -1250,8 +1250,9 @@ describe('billing AI add-on', () => {
       expect(retrieveSubscription).not.toHaveBeenCalled();
       expect(listPayments).not.toHaveBeenCalled();
       expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
-      expect(sqlite.prepare("SELECT processing_state FROM stripe_events WHERE id = 'evt_unsettled_payment'").get())
-        .not.toEqual({ processing_state: 'processed' });
+      expect(sqlite.prepare(
+        "SELECT processing_state, processed_at, processing_started_at FROM stripe_events WHERE id = 'evt_unsettled_payment'",
+      ).get()).toEqual({ processing_state: 'failed', processed_at: 0, processing_started_at: null });
       expect(sqlite.prepare('SELECT COUNT(*) AS count FROM stripe_customer_locks').get()).toEqual({ count: 0 });
 
       // invoice.paid reads the settled invoice while the paid payment list is still stale.
@@ -1271,7 +1272,149 @@ describe('billing AI add-on', () => {
         .toEqual({ ai_budget_granted_microusd: 1_000_000 });
     });
 
-  it('rejects a settled invoice payment whose invoice has no customer', async () => {
+  it('retries a settled invoice payment until the paid list includes that payment', async () => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_stale_payment_list', 'price_ai', 300, 1_800_000_000),
+    ]);
+    const payment = invoicePayment('inpay_list_delayed', 200);
+    const earlierPayment = invoicePayment('inpay_list_earlier', 100);
+    const paymentEvent = invoicePaymentPaidEvent(payment, invoice.id, 'evt_list_delayed', 19);
+    const eventRow = () => sqlite.prepare(
+      "SELECT processing_state, processed_at, processing_started_at FROM stripe_events WHERE id = 'evt_list_delayed'",
+    ).get();
+    const ledgerRows = () => sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').all();
+    const locks = () => sqlite.prepare('SELECT event_id FROM stripe_customer_locks').all();
+
+    fixture.setInvoice(invoice.id, invoice, []);
+    fixture.setEvent(paymentEvent);
+    expect((await deliverWebhook()).status).toBe(500);
+    expect(eventRow()).toEqual({ processing_state: 'failed', processed_at: 0, processing_started_at: null });
+    expect(locks()).toEqual([]);
+    expect(ledgerRows()).toEqual([]);
+
+    fixture.setEvent(invoicePaidEvent(fixture, invoice, 'evt_list_delayed_invoice', 20, []));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(ledgerRows()).toEqual([]);
+    expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get())
+      .toEqual({ ai_budget_granted_microusd: 0 });
+
+    fixture.setEvent(paymentEvent);
+    fixture.setInvoice(invoice.id, invoice, [earlierPayment]);
+    expect((await deliverWebhook()).status).toBe(500);
+    expect(eventRow()).toEqual({ processing_state: 'failed', processed_at: 0, processing_started_at: null });
+    expect(locks()).toEqual([]);
+    expect(ledgerRows()).toEqual([]);
+
+    const list = vi.spyOn(fixture.stripe.invoicePayments, 'list')
+      .mockResolvedValueOnce({ data: [earlierPayment], has_more: true })
+      .mockResolvedValueOnce({ data: [payment], has_more: false });
+    expect((await deliverWebhook()).status).toBe(200);
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(list.mock.calls).toEqual([
+      [{ invoice: invoice.id, status: 'paid', limit: 100 }],
+      [{ invoice: invoice.id, status: 'paid', limit: 100, starting_after: earlierPayment.id }],
+    ]);
+    expect(eventRow()).toEqual({
+      processing_state: 'processed', processed_at: makeClock().now(), processing_started_at: null,
+    });
+    expect(locks()).toEqual([]);
+    expect(ledgerRows()).toEqual([{ paid_jpy: 300, granted_microusd: 1_000_000 }]);
+    expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get())
+      .toEqual({ ai_budget_granted_microusd: 1_000_000 });
+  });
+
+  it.each([undefined, null, '', '  ', 123])('rejects an invoice payment with invalid ID %j', async (id) => {
+    const { sqlite, fixture, deliverWebhook } = setup();
+    const retrieveInvoice = vi.spyOn(fixture.stripe.invoices, 'retrieve');
+    fixture.setEvent(webhookEvent('invoice_payment.paid', { id, invoice: 'in_test' }, 'evt_invalid_payment', 20));
+    expect((await deliverWebhook()).status).toBe(400);
+    expect(retrieveInvoice).not.toHaveBeenCalled();
+    expect(sqlite.prepare('SELECT id FROM stripe_events').all()).toEqual([]);
+  });
+
+  it.each([
+    invoicePayment('inpay_visible_external', 300, 'payment_record'),
+    invoicePayment('inpay_visible_usd', 300, 'payment_intent', 'usd'),
+  ])('acknowledges visible payment $id even when it does not count as cash in yen', async (payment) => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_visible_non_cash', 'price_ai', 300, 1_800_000_000),
+    ]);
+    fixture.setInvoice(invoice.id, invoice, [payment]);
+    fixture.setEvent(invoicePaymentPaidEvent(payment, invoice.id, 'evt_visible_non_cash', 20));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(sqlite.prepare('SELECT paid_jpy FROM ai_budget_ledger').all()).toEqual([]);
+    expect(sqlite.prepare('SELECT event_id FROM stripe_customer_locks').all()).toEqual([]);
+  });
+
+  it.each([
+    ['not in yen', { currency: 'usd' }],
+    ['zero total', { total: 0 }],
+    ['negative total', { total: -300 }],
+  ] as const)('skips the payment list for a settled invoice with currency or total restriction (%s)', async (_label, overrides) => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_skip_payment_list', 'price_ai', 300, 1_800_000_000),
+    ], overrides);
+    const payment = invoicePayment('inpay_skip_list', 300);
+    const listPayments = vi.spyOn(fixture.stripe.invoicePayments, 'list');
+    fixture.setInvoice(invoice.id, invoice, []);
+    fixture.setEvent(invoicePaymentPaidEvent(payment, invoice.id, 'evt_skip_list', 20));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(listPayments).not.toHaveBeenCalled();
+    expect(sqlite.prepare('SELECT paid_jpy FROM ai_budget_ledger').all()).toEqual([]);
+    expect(sqlite.prepare('SELECT event_id FROM stripe_customer_locks').all()).toEqual([]);
+  });
+
+  it.each([
+    ['void', { status: 'void' }],
+    ['uncollectible', { status: 'uncollectible', amount_remaining: 100 }],
+    ['unlinked and open', { status: 'open', amount_remaining: 100, customer: null, parent: null }],
+  ] as const)('acknowledges an invoice payment without granting budget when the invoice is %s', async (_label, overrides) => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_ignored_payment', 'price_ai', 300, 1_800_000_000),
+    ], overrides);
+    const payment = invoicePayment('inpay_ignored', 100);
+    const retrieveSubscription = vi.spyOn(fixture.stripe.subscriptions, 'retrieve');
+    const listPayments = vi.spyOn(fixture.stripe.invoicePayments, 'list');
+    fixture.setInvoice(invoice.id, invoice, [payment]);
+    fixture.setEvent(invoicePaymentPaidEvent(payment, invoice.id, 'evt_ignored_payment', 20));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(sqlite.prepare("SELECT processing_state FROM stripe_events WHERE id = 'evt_ignored_payment'").get())
+      .toEqual({ processing_state: 'processed' });
+    expect(retrieveSubscription).not.toHaveBeenCalled();
+    expect(listPayments).not.toHaveBeenCalled();
+    expect(sqlite.prepare('SELECT paid_jpy FROM ai_budget_ledger').all()).toEqual([]);
+    expect(sqlite.prepare('SELECT event_id FROM stripe_customer_locks').all()).toEqual([]);
+  });
+
+  it.each([
+    ['invoice.paid', 'sub_123', 500, 'failed'],
+    ['invoice.payment_failed', 'sub_123', 500, 'failed'],
+    ['invoice.paid', null, 200, 'processed'],
+    ['invoice.payment_failed', null, 200, 'processed'],
+  ] as const)('handles %s with a missing customer and subscription %s', async (type, subscription, status, state) => {
+    const { sqlite, fixture, deliverWebhook } = setup();
+    const retrieveSubscription = vi.spyOn(fixture.stripe.subscriptions, 'retrieve');
+    const retrieveInvoice = vi.spyOn(fixture.stripe.invoices, 'retrieve');
+    fixture.setEvent(webhookEvent(type, { id: 'in_test', customer: null, subscription }, 'evt_invoice_no_customer', 20));
+    expect((await deliverWebhook()).status).toBe(status);
+    expect(sqlite.prepare(
+      "SELECT processing_state, processing_started_at FROM stripe_events WHERE id = 'evt_invoice_no_customer'",
+    ).get()).toEqual({ processing_state: state, processing_started_at: null });
+    expect(retrieveSubscription).not.toHaveBeenCalled();
+    expect(retrieveInvoice).not.toHaveBeenCalled();
+    expect(sqlite.prepare('SELECT paid_jpy FROM ai_budget_ledger').all()).toEqual([]);
+    expect(sqlite.prepare('SELECT event_id FROM stripe_customer_locks').all()).toEqual([]);
+  });
+
+  it('rejects a settled invoice payment with a subscription but no customer', async () => {
     const { sqlite, fixture, toggle, deliverWebhook } = setup();
     expect((await toggle(true)).status).toBe(200);
     const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
