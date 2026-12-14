@@ -1208,7 +1208,11 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         try {
           coreResult = await engine.run(collected.candidates, (done, total, path) => {
             report({ phase: 'upload', done, total, path });
-          }, { scope: collected.scope });
+          }, {
+            scope: collected.scope,
+            deferMaintenancePublication: credentials.account.plan === 'free'
+              && credentials.account.limits.monthlySyncLimit !== null,
+          });
         } catch (error) {
           if (syncLimitGuard.reached) throw new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
           throw apiErrorToService(error);

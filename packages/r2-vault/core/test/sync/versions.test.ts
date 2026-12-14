@@ -142,7 +142,7 @@ describe('supersedeCurrent', () => {
     expect(result).toEqual({
       path,
       ...replacement,
-      versions: [{ ...currentVersion, supersededAt: updateAt.toISOString() }, previous, oldest],
+      versions: [{ ...currentVersion, supersededAt: updateAt.toISOString(), deletedAt: input.missingSince }, previous, oldest],
     });
     expect(result).not.toHaveProperty('missingSince');
     expect(result).not.toBe(input);
@@ -168,9 +168,16 @@ describe('supersedeCurrent', () => {
       expect(result.versions?.[0]).toEqual({
         ...currentVersion,
         supersededAt: updateAt.toISOString(),
+        ...('missingSince' in marker ? { deletedAt: marker.missingSince } : {}),
         ...(serverTimeMissing ? { supersededAtUnverified: true } : {}),
       });
     });
+  });
+
+  it('does not end a version before its upload time when the clock runs behind', () => {
+    const earlier = new Date('2026-01-03T11:59:59.999Z');
+    const result = supersedeCurrent(current, replacement, earlier);
+    expect(result.versions?.[0]?.supersededAt).toBe(current.uploadedAt);
   });
 
   it('prepends each superseded version starting from a legacy entry without history', () => {

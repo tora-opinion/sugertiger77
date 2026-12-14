@@ -57,6 +57,8 @@ import {
   retainedVersionBytes,
   selectVersionAsOfDetailed,
   supersedeCurrent,
+  versionEndAt,
+  type HistoricalVersion,
   type NewVersionInput,
 } from './versions.js';
 
@@ -612,6 +614,8 @@ export interface SyncScope {
 
 export interface SyncOperationOptions {
   scope?: SyncScope;
+  /** Keep the monthly sync available when only manifest maintenance would be published. */
+  deferMaintenancePublication?: boolean;
 }
 
 type Candidate = { entry: FileEntry; classification: Classification };
@@ -722,14 +726,16 @@ function validateManifest(value: unknown, clock: SyncClock): Manifest {
       || (rawEntry.versions !== undefined && !Array.isArray(rawEntry.versions))) {
       throw new Error('Remote manifest contains an invalid entry');
     }
-    const versions = rawEntry.versions?.map((rawVersion: unknown): ManifestVersion => {
+    const versions = rawEntry.versions?.map((rawVersion: unknown): HistoricalVersion => {
       if (!isRecord(rawVersion) || !isManifestDate(rawVersion.supersededAt)
+        || (rawVersion.deletedAt !== undefined && !isManifestDate(rawVersion.deletedAt))
         || (rawVersion.supersededAtUnverified !== undefined && typeof rawVersion.supersededAtUnverified !== 'boolean')) {
         throw new Error('Remote manifest contains an invalid historical version');
       }
       return {
         ...validateVersionMetadata(rawVersion, objectKeys),
         supersededAt: rawVersion.supersededAt,
+        ...(rawVersion.deletedAt !== undefined ? { deletedAt: rawVersion.deletedAt } : {}),
         ...(rawVersion.supersededAtUnverified === true ? { supersededAtUnverified: true } : {}),
       };
     });
@@ -1194,6 +1200,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       : value.toLowerCase();
   }
 
+  function deletionPathKey(filePath: string): string {
+    const { kind } = absolutePathFormat(filePath, false);
+    return kind === 'windows-drive' || kind === 'windows-unc'
+      ? comparablePath(path.win32.normalize(filePath), false)
+      : filePath;
+  }
+
   function isWithinPath(filePath: string, rootPath: string, ignoreCase = false): boolean {
     const fileFormat = absolutePathFormat(filePath, ignoreCase);
     const rootFormat = absolutePathFormat(rootPath, ignoreCase);
@@ -1557,13 +1570,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     options?: SyncOperationOptions,
   ): Promise<RunResult> {
     const scope = normalizedScope(options?.scope);
-    return enqueueRun(() => runSync(candidates, onProgress, scope));
+    const deferMaintenancePublication = options?.deferMaintenancePublication === true;
+    return enqueueRun(() => runSync(candidates, onProgress, scope, deferMaintenancePublication));
   }
 
   async function runSync(
     candidates: Candidate[],
     onProgress?: (done: number, total: number, path: string) => void,
     scope?: SyncScope,
+    deferMaintenancePublication = false,
   ): Promise<RunResult> {
     const failures: SyncFailure[] = [];
     const deleteFailures = new Set<string>();
@@ -1577,6 +1592,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const timestamp = clock.now();
     let initialPlan: InternalPlan | undefined;
     const resumedKeys = new Set<string>();
+    const resumedTrackedKeys = new Set<string>();
     if (pendingManifest) {
       const { baseVersion, deletionEpoch, planFingerprint } = pendingManifest;
       if (loaded.version < baseVersion) throw new Error('Remote manifest version regressed');
@@ -1621,13 +1637,25 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       return clock.expiryEnabled && snapshot.clock.expiryEnabled;
     }
     const baseManifest = loaded.manifest;
+    const targets = targetCandidates(candidates, baseManifest);
+    const selectedPaths = new Set(candidates
+      .filter(({ classification }) => classification.verdict !== 'skip')
+      .map(({ entry }) => entry.path));
+    const protectsPeerBackup = (filePath: string): boolean => targets.has(filePath) && !selectedPaths.has(filePath);
+    const recordKnownPath = (filePath: string): void => {
+      // A skip promoted only to protect a peer's backup does not claim the path.
+      if (!protectsPeerBackup(filePath)) knownPaths.add(filePath);
+    };
     const publishedKeys = referencedKeys(baseManifest);
     const pendingKeys = new Set(baseManifest.pendingDeleted?.map(({ key }) => key));
     const recoverableRescues = new Map<string, UnpublishedUpload>();
     const uploadsToConfirm: Array<[string, UnpublishedUpload]> = [];
     const verifyKeys = new Set<string>();
     for (const [key, journal] of unpublished) {
-      if (publishedKeys.has(key)) resumedKeys.add(key);
+      if (publishedKeys.has(key)) {
+        resumedKeys.add(key);
+        if (!journal || typeof journal !== 'object' || !journal.protectionOnly) resumedTrackedKeys.add(key);
+      }
       if (publishedKeys.has(key) || pendingKeys.has(key)) {
         resolveUpload(unpublished, resolvedUploads, key);
         continue;
@@ -1672,10 +1700,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
     pruneAcknowledgements(baseManifest);
     if (!trustedClock(loaded)) warnings.push('deletion-paused-untrusted-clock');
-    if (resumedKeys.size) {
+    if (resumedTrackedKeys.size) {
       for (const entry of Object.values(baseManifest.entries)) {
-        if (resumedKeys.has(entry.objectKey) || entry.versions?.some(({ objectKey }) => resumedKeys.has(objectKey))) {
-          knownPaths.add(entry.path);
+        if (resumedTrackedKeys.has(entry.objectKey) || entry.versions?.some(({ objectKey }) => resumedTrackedKeys.has(objectKey))) {
+          recordKnownPath(entry.path);
         }
       }
       state.knownPaths = [...knownPaths];
@@ -1692,7 +1720,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       done += 1;
       try { onProgress?.(done, total, filePath); } catch { /* callbacks must not stop synchronization */ }
     };
-    const targets = targetCandidates(candidates, baseManifest);
     const observed = new Map(candidates
       .filter(({ classification }) => classification.verdict !== 'skip' || classification.reason !== 'user-rule')
       .map(({ entry }) => [entry.path, entry]));
@@ -1710,10 +1737,20 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     async function eligiblePendingDeletes(snapshot: LoadedManifest, failedPaths: ReadonlySet<string>): Promise<string[]> {
       const { entries, pendingDeleted } = snapshot.manifest;
       if (!trustedClock(snapshot) || !pendingDeleted?.length) return [];
+      const observedByPathKey = new Map<string, FileEntry[]>();
+      for (const local of observed.values()) {
+        const key = deletionPathKey(local.path);
+        const matches = observedByPathKey.get(key) ?? [];
+        matches.push(local);
+        observedByPathKey.set(key, matches);
+      }
+      const failedPathKeys = new Set([...failedPaths].map(deletionPathKey));
       const protectedByPublication = new Map<string, boolean>();
-      async function hasPublishedContent(filePath: string, local: FileEntry, hash?: HashedFile): Promise<boolean> {
-        const entry = entries[filePath];
-        if (!entry || failedPaths.has(filePath)) return false;
+      async function hasPublishedContent(local: FileEntry, tombstonePath: string): Promise<boolean> {
+        const filePath = local.path;
+        const entry = entries[filePath] ?? entries[tombstonePath];
+        if (!entry) return false;
+        let hash = internal.hashes.get(filePath);
         try {
           if (hash) await verifyHashedSource(local, hash);
           else hash = await analyzeFile(local, opts.crypto);
@@ -1728,11 +1765,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
 
       const eligible: string[] = [];
-      async function verifyPublishedContent(filePath: string, local: FileEntry, hash?: HashedFile): Promise<boolean> {
-        if (!protectedByPublication.has(filePath)) {
-          protectedByPublication.set(filePath, await hasPublishedContent(filePath, local, hash));
+      async function allObservedContentPublished(locals: readonly FileEntry[], tombstonePath: string): Promise<boolean> {
+        for (const local of locals) {
+          if (!protectedByPublication.has(local.path)) {
+            protectedByPublication.set(local.path, await hasPublishedContent(local, tombstonePath));
+          }
+          if (!protectedByPublication.get(local.path)) return false;
         }
-        return protectedByPublication.get(filePath) === true;
+        return true;
       }
 
       // Use the start of this run so even a long publication cannot age its own tombstones.
@@ -1745,10 +1785,11 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           protectedCount += 1;
           continue;
         }
-        const local = observed.get(filePath);
+        const pathKey = deletionPathKey(filePath);
+        const locals = observedByPathKey.get(pathKey) ?? [];
         if (isScopeProtected(filePath, scope)
-          || failedPaths.has(filePath)
-          || (local && !await verifyPublishedContent(filePath, local, internal.hashes.get(filePath)))) {
+          || failedPathKeys.has(pathKey)
+          || (locals.length > 0 && !await allObservedContentPublished(locals, filePath))) {
           protectedCount += 1;
           continue;
         }
@@ -1765,7 +1806,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       const manifest = cloneManifest(base);
       const retention = effectiveRetention(base);
       const changedPaths = new Set<string>();
-      const publishedAt = clock.now();
+      let filesChanged = false;
+      const publishedAt = snapshot.clock.now();
       const publishedAtIso = publishedAt.toISOString();
       const expiryEnabled = trustedClock(snapshot);
       const pending = new Map<string, PendingDelete>();
@@ -1803,16 +1845,18 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
             entry.versions = [{
               ...replacement,
               uploadedAt: original.uploadedAt,
-              supersededAt: publishedAtIso,
+              supersededAt: versionEndAt(original.uploadedAt, publishedAt),
               ...(!expiryEnabled ? { supersededAtUnverified: true } : {}),
             }, ...(entry.versions ?? [])];
+            filesChanged = true;
             changedPaths.add(item.path);
             continue;
           }
-          const version = { ...replacement, uploadedAt: publishedAtIso };
+          const version = { ...replacement, uploadedAt: entry ? versionEndAt(entry.uploadedAt, publishedAt) : publishedAtIso };
           manifest.entries[item.path] = entry
             ? supersedeCurrent(entry, version, publishedAt, !expiryEnabled)
             : { path: item.path, ...version };
+          filesChanged = true;
           changedPaths.add(item.path);
           continue;
         }
@@ -1832,6 +1876,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         } else if (entry.missingSince === undefined) {
           entry.missingSince = publishedAtIso;
           if (!expiryEnabled) entry.missingSinceUnverified = true;
+          filesChanged = true;
         } else {
           continue;
         }
@@ -1849,7 +1894,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           }
           for (const version of entry.versions ?? []) {
             if (!version.supersededAtUnverified) continue;
-            version.supersededAt = publishedAtIso;
+            version.supersededAt = versionEndAt(version.uploadedAt, publishedAt);
             delete version.supersededAtUnverified;
             changedPaths.add(filePath);
           }
@@ -1915,7 +1960,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
 
       const references = referencedKeys(manifest);
-      const adoptedPaths = new Set<string>();
+      const adoptedPaths = new Map<string, boolean>();
       for (const [objectKey, rescue] of rescuesByRecency) {
         if (references.has(objectKey) || pending.has(objectKey)) continue;
         const { path: filePath, size, mtimeMs, sha256, createdAt } = rescue;
@@ -1925,7 +1970,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         if (entry) {
           entry.versions = [{
             ...version,
-            supersededAt: publishedAtIso,
+            supersededAt: versionEndAt(version.uploadedAt, publishedAt),
             ...(!expiryEnabled ? { supersededAtUnverified: true } : {}),
           }, ...(entry.versions ?? [])];
         } else {
@@ -1933,17 +1978,18 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           manifest.entries[filePath] = { path: filePath, ...version, uploadedAt: publishedAtIso };
         }
         references.add(objectKey);
-        adoptedPaths.add(filePath);
+        adoptedPaths.set(filePath, !rescue.protectionOnly || adoptedPaths.get(filePath) === true);
         changedPaths.add(filePath);
       }
-      for (const filePath of adoptedPaths) {
+      for (const [filePath, trackMissing] of adoptedPaths) {
         const entry = manifest.entries[filePath];
         entry.versions?.sort((a, b) => Date.parse(b.supersededAt) - Date.parse(a.supersededAt)
           || Date.parse(b.uploadedAt) - Date.parse(a.uploadedAt));
         // Publish the backup even when its source is gone. Start the normal grace
         // period for a new entry or a current version already observed by this scan.
         const current = base.entries[filePath];
-        if (entry.missingSince === undefined && !observed.has(filePath) && !isScopeProtected(filePath, scope)
+        if ((trackMissing || knownPaths.has(filePath))
+          && entry.missingSince === undefined && !observed.has(filePath) && !isScopeProtected(filePath, scope)
           && (!current || current.objectKey === baseManifest.entries[filePath]?.objectKey)) {
           entry.missingSince = publishedAtIso;
           if (!expiryEnabled) entry.missingSinceUnverified = true;
@@ -1954,7 +2000,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       else delete manifest.pendingDeleted;
       const changed = changedPaths.size > 0 || (snapshot.version > 0 && retention !== (base.retentionDays ?? 0))
         || pendingChanged || nextPending.length !== pending.size || base.version !== MANIFEST_FORMAT_VERSION;
-      if (!changed) return { manifest: base, deferred, changed: false };
+      if (!changed || (deferMaintenancePublication && !filesChanged && adoptedPaths.size === 0)) {
+        return { manifest: base, deferred, changed: false };
+      }
       manifest.version = MANIFEST_FORMAT_VERSION;
       manifest.generatedAt = publishedAtIso;
       return { manifest, deferred, changed: true };
@@ -2002,7 +2050,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
     function recordUpload(key: string, filePath: string, { size, mtimeMs, sha256 }: HashedFile): void {
       const createdAt = clock.now().toISOString();
-      bufferedUploads.push([key, { path: filePath, size, mtimeMs, sha256, createdAt }]);
+      bufferedUploads.push([key, { path: filePath, size, mtimeMs, sha256, createdAt,
+        ...(protectsPeerBackup(filePath) ? { protectionOnly: true } : {}),
+      }]);
       if (bufferedUploads.length === API_URL_CHUNK_SIZE) commitBufferedUploads();
       else commitTimer ??= setTimeout(commitBufferedUploads, UPLOAD_COMMIT_DELAY_MS);
     }
@@ -2205,10 +2255,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       const { published } = outcome;
       manifest = published.manifest;
       const publishedKeys = referencedKeys(manifest);
-      for (const [key, { path }] of recoverableRescues) {
+      for (const [key, { path, protectionOnly }] of recoverableRescues) {
         if (!publishedKeys.has(key)) continue;
         resolveUpload(unpublished, resolvedUploads, key);
-        knownPaths.add(path);
+        if (!protectionOnly) recordKnownPath(path);
         uploaded += 1;
       }
       if (outcome.update.deferred) warnings.push('pending-delete-limit');
@@ -2237,7 +2287,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           || (rescuePaths.has(item.path) && replacement?.sha256 === entry.sha256)
           || (journalHashes.get(item.path)?.has(entry.sha256) && internal.hashes.get(item.path)?.sha256 === entry.sha256)
           || (item.action === 'unchanged' && entry.sha256 === original?.sha256 && entry.size === targets.get(item.path)?.size))) {
-          knownPaths.add(item.path);
+          recordKnownPath(item.path);
         }
       }
       pruneAcknowledgements(manifest);

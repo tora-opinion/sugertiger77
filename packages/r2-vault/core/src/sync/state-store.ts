@@ -14,6 +14,8 @@ export interface UnpublishedUpload {
   mtimeMs: number;
   createdAt: string;
   dataCommitPending?: true;
+  /** This upload protected an existing backup without claiming the path for local deletion tracking. */
+  protectionOnly?: true;
 }
 
 /** Older journals used scalars for data uploads and staging objects. */
@@ -89,17 +91,21 @@ function isValidIso8601DateTime(value: string): boolean {
 }
 
 function normalizeUnpublishedUpload(value: object, key: string): UnpublishedUpload {
-  const { path, sha256, size, mtimeMs, createdAt, dataCommitPending } = value as Partial<UnpublishedUpload>;
+  const { path, sha256, size, mtimeMs, createdAt, dataCommitPending, protectionOnly } = value as Partial<UnpublishedUpload>;
   if (!/^[A-Za-z0-9_-]{43}$/.test(key)
     || typeof path !== 'string' || path.length === 0 || path.includes('\0')
     || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)
     || typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0
     || typeof mtimeMs !== 'number' || !Number.isFinite(mtimeMs)
     || typeof createdAt !== 'string' || !isValidIso8601DateTime(createdAt)
-    || (dataCommitPending !== undefined && dataCommitPending !== true)) {
+    || (dataCommitPending !== undefined && dataCommitPending !== true)
+    || (protectionOnly !== undefined && protectionOnly !== true)) {
     throw new TypeError('Invalid unpublished upload metadata');
   }
-  return { path, sha256, size, mtimeMs, createdAt, ...(dataCommitPending ? { dataCommitPending: true } : {}) };
+  return { path, sha256, size, mtimeMs, createdAt,
+    ...(dataCommitPending ? { dataCommitPending: true } : {}),
+    ...(protectionOnly ? { protectionOnly: true } : {}),
+  };
 }
 
 function normalizeSyncState(state: unknown): SyncState {

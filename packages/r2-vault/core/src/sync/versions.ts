@@ -12,6 +12,9 @@ const OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}(\.enc)?$/;
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const ISO8601_TIMESTAMP_PATTERN = /^(\d{4}|[+-]\d{6})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/;
 
+/** A missing version keeps its original restore boundary when retention restarts. */
+export type HistoricalVersion = ManifestVersion & { deletedAt?: string };
+
 /** UI/復元向けの1版の表示。current=true が現行版（supersededAt は null）。 */
 export interface VersionListing {
   objectKey: string;
@@ -20,6 +23,7 @@ export interface VersionListing {
   sha256: string;
   uploadedAt: string; // ISO8601
   supersededAt: string | null; // ISO8601
+  deletedAt?: string; // ISO8601
   current: boolean;
 }
 
@@ -107,9 +111,10 @@ function requireVersionMetadata(version: NewVersionInput, field: string): void {
   requireIso8601TimestampMs(version.uploadedAt, `${field}.uploadedAt`);
 }
 
-function requireManifestVersion(version: ManifestVersion, field: string): void {
+function requireManifestVersion(version: HistoricalVersion, field: string): void {
   requireVersionMetadata(version, field);
   requireIso8601TimestampMs(version.supersededAt, `${field}.supersededAt`);
+  if (version.deletedAt !== undefined) requireIso8601TimestampMs(version.deletedAt, `${field}.deletedAt`);
 }
 
 function requireManifestEntry(entry: ManifestEntry): void {
@@ -156,6 +161,11 @@ export function listVersions(entry: ManifestEntry): VersionListing[] {
   ];
 }
 
+export function versionEndAt(uploadedAt: string, now: Date): string {
+  const nowMs = requireDateMs(now, 'now');
+  return nowMs < requireIso8601TimestampMs(uploadedAt, 'uploadedAt') ? uploadedAt : new Date(nowMs).toISOString();
+}
+
 /**
  * 現行版を `versions` の先頭へ移し、`replacement` を現行にした新しいエントリを返す。
  * 新しい現行版から missingSince を外し、既存の版と同じ objectKey への置き換えは拒否する。
@@ -164,20 +174,21 @@ export function listVersions(entry: ManifestEntry): VersionListing[] {
 export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionInput, now: Date, timeUnverified = false): ManifestEntry {
   requireManifestEntry(entry);
   requireVersionMetadata(replacement, 'replacement');
-  const supersededAt = new Date(requireDateMs(now, 'now')).toISOString();
+  const supersededAt = versionEndAt(entry.uploadedAt, now);
   const { versions: history = [], missingSince, missingSinceUnverified, ...currentEntry } = entry;
   const { objectKey, size, mtimeMs, sha256, uploadedAt } = replacement;
   if (objectKey === entry.objectKey || history.some((version) => version.objectKey === objectKey)) {
     throw new Error('Version object key already in use');
   }
 
-  const previous: ManifestVersion = {
+  const previous: HistoricalVersion = {
     objectKey: entry.objectKey,
     size: entry.size,
     mtimeMs: entry.mtimeMs,
     sha256: entry.sha256,
     uploadedAt: entry.uploadedAt,
     supersededAt,
+    ...(missingSince !== undefined ? { deletedAt: missingSince } : {}),
     ...(timeUnverified ? { supersededAtUnverified: true } : {}),
   };
   return {
@@ -212,7 +223,8 @@ export function selectVersionAsOfDetailed(
   // For overlaps, use the latest upload and break ties by opaque key.
   for (const version of versions) {
     const start = requireIso8601TimestampMs(version.uploadedAt, 'uploadedAt');
-    const end = version.supersededAt === null ? missing : requireIso8601TimestampMs(version.supersededAt, 'supersededAt');
+    const end = version.supersededAt === null
+      ? missing : requireIso8601TimestampMs(version.deletedAt ?? version.supersededAt, 'version end');
     if (!version.current && start <= end && end <= cutoff) endedHistory = true;
     if (start <= cutoff && cutoff < end
       && (start > latestTime || (start === latestTime && latest && version.objectKey < latest.objectKey))) {

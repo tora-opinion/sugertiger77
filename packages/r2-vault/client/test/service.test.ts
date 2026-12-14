@@ -544,6 +544,50 @@ describe('createVaultService', () => {
     expect(server.manifestVersion).toBe(1);
   });
 
+  it.skipIf(!supportedPlatform)('defers a Free manifest upgrade until a changed file uses the monthly sync', async () => {
+    const root = await tempDirectory();
+    const scanRoot = join(root, 'scan');
+    await mkdir(scanRoot, { recursive: true });
+    const fixturePath = join(scanRoot, 'fixture.jpg');
+    await writeFile(fixturePath, 'original fixture');
+    const email = 'free-manifest-upgrade@example.invalid';
+    const server = createFakeServer(randomBytes(32).toString('base64url'), randomBytes(12).toString('hex'), email, {
+      account: { plan: 'free' }, enforceMonthlyLimit: true,
+    });
+    const service = createVaultService({
+      dataDir: join(root, 'data'),
+      secrets: memorySecrets(),
+      defaultApiUrl: 'https://api.test',
+      homeDir: join(root, 'home'),
+      platform: process.platform as 'win32' | 'darwin',
+      fetch: server.fetch,
+    });
+    await service.updateConfig({ roots: [scanRoot] });
+    await service.signUp({ email, password: randomBytes(18).toString('base64url') });
+    const setup = await service.beginKeySetup();
+    await service.confirmRecoveryPhrase(setup.recoveryPhrase);
+    expect(await service.backup()).toMatchObject({ uploaded: 1, failed: [] });
+    const key = vaultCrypto.masterKeyFromPhrase(setup.recoveryPhrase);
+    const original = await vaultCrypto.decryptJson<Manifest>(key, server.objects.get('manifest.enc')!);
+    const legacy = { ...original, version: 1, pendingDeleted: ['legacy-pending-key'] };
+    server.objects.set('manifest.enc', Buffer.from(await vaultCrypto.encryptJson(key, legacy)));
+    server.resetMonthlySyncs();
+
+    const commits = server.commitCalls;
+    expect(await service.backup()).toMatchObject({ uploaded: 0, failed: [] });
+    expect(server.commitCalls).toBe(commits);
+    expect(server.manifestVersion).toBe(1);
+
+    await writeFile(fixturePath, 'changed fixture contents');
+    expect(await service.backup()).toMatchObject({ uploaded: 1, failed: [] });
+    expect(server.manifestVersion).toBe(2);
+    const published = await vaultCrypto.decryptJson<Manifest>(key, server.objects.get('manifest.enc')!);
+    expect(published.version).toBe(4);
+    expect(published.pendingDeleted).toMatchObject([{ key: 'legacy-pending-key', enqueuedAt: published.generatedAt }]);
+    expect(Object.values(published.entries)[0]?.objectKey).not.toBe(Object.values(original.entries)[0]?.objectKey);
+    await expect(service.backup()).rejects.toMatchObject({ code: 'sync_limit_exceeded' });
+  });
+
   it.skipIf(!supportedPlatform).each([
     { change: 'roots', applied: false },
     { change: 'include/exclude', applied: false },
