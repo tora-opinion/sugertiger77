@@ -461,7 +461,7 @@ function invoiceLinePriceId(line: Record<string, unknown>): string | null {
     if (pricing === undefined || pricing === null) return null;
     if (!isRecord(pricing)) throw new Error('invalid Stripe invoice line pricing');
     const details = pricing.price_details;
-    if (details === undefined) return null;
+    if (details === undefined || details === null) return null;
     if (!isRecord(details)) throw new Error('invalid Stripe invoice line pricing');
     price = details.price;
   }
@@ -484,6 +484,24 @@ function stripeInvoiceInteger(value: unknown): number {
   return value;
 }
 
+function invoiceLineBillingCreditJpy(value: unknown): number {
+  if (value === undefined || value === null) return 0;
+  if (!Array.isArray(value)) throw new Error('invalid Stripe invoice line credits');
+
+  let creditJpy = 0;
+  for (const credit of value) {
+    if (!isRecord(credit) || !isNonEmptyString(credit.type)) {
+      throw new Error('invalid Stripe invoice line credit');
+    }
+    // Stripe also reports these discounts in discount_amounts.
+    if (credit.type === 'discount') continue;
+    const amount = stripeInvoiceInteger(credit.amount);
+    if (amount < 0) throw new Error('invalid Stripe invoice line credit');
+    creditJpy = stripeInvoiceInteger(creditJpy + amount);
+  }
+  return creditJpy;
+}
+
 function invoiceLineSignedNetJpy(line: Record<string, unknown>, amount: number): number {
   const discountAmounts = line.discount_amounts;
   if (discountAmounts !== undefined && discountAmounts !== null && !Array.isArray(discountAmounts)) {
@@ -497,14 +515,16 @@ function invoiceLineSignedNetJpy(line: Record<string, unknown>, amount: number):
     discountJpy = stripeInvoiceInteger(discountJpy + discountAmount);
   }
 
+  let discountedJpy = amount;
   const subtotal = line.subtotal;
   if (subtotal !== undefined && subtotal !== null) {
-    const discountedSubtotal = stripeInvoiceInteger(subtotal) - discountJpy;
-    if (amount < 0) return Math.min(amount, discountedSubtotal);
-    return Math.max(0, Math.min(amount, discountedSubtotal));
+    discountedJpy = Math.min(amount, stripeInvoiceInteger(subtotal) - discountJpy);
+  } else if (amount < 0 || invoiceLineIsProration(line)) {
+    discountedJpy -= discountJpy;
   }
-  if (amount < 0) return amount - discountJpy;
-  return invoiceLineIsProration(line) ? Math.max(0, amount - discountJpy) : amount;
+
+  const netJpy = discountedJpy - invoiceLineBillingCreditJpy(line.pretax_credit_amounts);
+  return stripeInvoiceInteger(amount < 0 ? netJpy : Math.max(0, netJpy));
 }
 
 type StripeInvoiceListItem = Record<string, unknown> & { id: string };
@@ -603,11 +623,13 @@ async function recordPaidInvoiceAiBudget(
     (invoice.status !== null && !isNonEmptyString(invoice.status)) || !isNonEmptyString(invoice.currency)) {
     throw new Error('invalid Stripe invoice response');
   }
-  const totalJpy = stripeInvoiceInteger(invoice.total);
-  if (invoice.status !== 'paid' || invoice.currency !== 'jpy' || totalJpy <= 0) return;
-  const amountRemaining = stripeInvoiceInteger(invoice.amount_remaining ?? 0);
+  const amountRemaining = stripeInvoiceInteger(invoice.amount_remaining);
   if (amountRemaining < 0) throw new Error('invalid Stripe invoice amount remaining');
-  if (amountRemaining > 0) return;
+  if (invoice.status !== 'paid' || amountRemaining > 0) {
+    throw new Error('Stripe invoice state conflicts with invoice.paid');
+  }
+  const totalJpy = stripeInvoiceInteger(invoice.total);
+  if (invoice.currency !== 'jpy' || totalJpy <= 0) return;
 
   const embeddedLines = readInvoicePage(invoice.lines, new Set());
   const lineRecords = embeddedLines.hasMore

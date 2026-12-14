@@ -1123,23 +1123,40 @@ describe('billing AI add-on', () => {
   });
 
   it.each([
-    ['an unpaid invoice', { status: 'open', amount_remaining: 300 }],
-    ['a partially paid invoice', { status: 'paid', amount_remaining: 1 }],
-  ] as const)('does not grant AI budget from %s', async (_label, overrides) => {
-    const { sqlite, env, fixture, handler, toggle } = setup();
+    ['an unpaid invoice', { status: 'open', amount_remaining: 0 }],
+    ['a paid invoice with an outstanding balance', { amount_remaining: 1 }],
+    ['an undefined amount remaining', { amount_remaining: undefined }],
+    ['a null amount remaining', { amount_remaining: null }],
+    ['a fractional amount remaining', { amount_remaining: 0.5 }],
+    ['a string amount remaining', { amount_remaining: '0' }],
+  ] as const)('releases the claim for %s and grants on redelivery', async (_label, overrides) => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
     expect((await toggle(true)).status).toBe(200);
-    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       invoiceLine('li_unpaid_ai', 'price_ai', 300, 1_800_000_000),
-    ], overrides), `evt_unpaid_${String(overrides.amount_remaining)}`, 20));
-    const response = await billingResponse(
-      handler,
-      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
-      env,
-    );
-    expect(response.status).toBe(200);
+    ]);
+    fixture.setEvent(invoicePaidEvent(fixture, invoice, 'evt_paid_invoice_retry', 20));
+    const retrieve = vi.spyOn(fixture.stripe.invoices, 'retrieve');
+    retrieve.mockResolvedValueOnce({ ...invoice, ...overrides });
+    const eventRow = () => sqlite.prepare(
+      "SELECT processing_state, processed_at, processing_started_at FROM stripe_events WHERE id = 'evt_paid_invoice_retry'",
+    ).get();
+    const ledgerRows = () => sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').all();
+
+    expect((await deliverWebhook()).status).toBe(500);
+    expect(eventRow()).toEqual({ processing_state: 'failed', processed_at: 0, processing_started_at: null });
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM stripe_customer_locks').get()).toEqual({ count: 0 });
     expect(sqlite.prepare('SELECT ai_budget_period_end, ai_budget_granted_microusd FROM users').get())
       .toEqual({ ai_budget_period_end: null, ai_budget_granted_microusd: 0 });
-    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
+    expect(ledgerRows()).toEqual([]);
+
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(eventRow()).toEqual({
+      processing_state: 'processed', processed_at: makeClock().now(), processing_started_at: null,
+    });
+    expect(ledgerRows()).toEqual([{ paid_jpy: 300, granted_microusd: 1_000_000 }]);
+    expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get())
+      .toEqual({ ai_budget_granted_microusd: 1_000_000 });
   });
 
   it('does not grant or record budget for a zero-cash invoice', async () => {
@@ -1203,14 +1220,35 @@ describe('billing AI add-on', () => {
       .toEqual({ ai_budget_period_end: null, ai_budget_granted_microusd: 0 });
   });
 
-  it('grants the cash fraction when billing credits cover part of the invoice', async () => {
+  it.each([
+    ['null', { price_details: null }],
+    ['omitted', {}],
+  ])('grants the AI line when a one-off line has %s price details', async (_label, priceDetails) => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const end = 1_800_000_000;
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      {
+        ...invoiceLine('li_one_off', 'price_plus', 500, end),
+        parent: { type: 'invoice_item_details' },
+        pricing: { type: 'price_details', ...priceDetails },
+      },
+      invoiceLine('li_ai_with_one_off', 'price_ai', 150, end),
+    ]), 'evt_one_off_with_ai', 24));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').all()).toEqual([
+      { paid_jpy: 150, granted_microusd: 500_000 },
+    ]);
+  });
+
+  it('deducts billing credits from the AI line when the full invoice total is paid in cash', async () => {
     const { sqlite, fixture, toggle, deliverWebhook } = setup();
     expect((await toggle(true)).status).toBe(200);
     const line = invoiceLine('li_credit_grant_ai', 'price_ai', 300, 1_800_000_000);
-    const credits = [{ amount: 150, type: 'credit_balance_transaction' }];
+    const credits = [{ amount: 150, type: 'credit_balance_transaction', credit_balance_transaction: 'cbtxn_test' }];
     fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       { ...line, pretax_credit_amounts: credits },
-    ], { total_pretax_credit_amounts: credits }), 'evt_line_credit_grant', 24, [
+    ], { total: 150, total_pretax_credit_amounts: credits }), 'evt_line_credit_grant', 24, [
       invoicePayment('inpay_after_billing_credit', 150),
     ]));
     expect((await deliverWebhook()).status).toBe(200);
@@ -1218,6 +1256,23 @@ describe('billing AI add-on', () => {
       paid_jpy: 150,
       granted_microusd: 500_000,
     });
+  });
+
+  it('floors a positive AI line after credits before adding other AI lines for the period', async () => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const end = 1_800_000_000;
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      {
+        ...invoiceLine('li_fully_credited_ai', 'price_ai', 100, end),
+        pretax_credit_amounts: [{ amount: 110, type: 'credit_balance_transaction' }],
+      },
+      invoiceLine('li_cash_ai', 'price_ai', 150, end),
+    ], { total: 150 }), 'evt_fully_credited_ai_line', 24));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').all()).toEqual([
+      { paid_jpy: 150, granted_microusd: 500_000 },
+    ]);
   });
 
   it.each([
