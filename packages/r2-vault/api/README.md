@@ -25,7 +25,8 @@ R2 のオブジェクト削除は、直前の再確認後に別の書き込み�
 Plus・Pro・Ultra では税込月額 300 円で AI 分類を追加できます。全プランの基本料金に含まれる AI 予算は 0 です。
 AI オプションは追加した時点から日割りで請求します。やめても返金はありません。
 AI 予算は `invoice.paid` または `invoice_payment.paid` を受けて Stripe API から取り直した、合計額が正の支払い済み円建て請求書をもとに台帳に記録します。
-明細と支払いは全ページ取得します。現金回収額は、円建て・`paid` の InvoicePayment のうち、Stripe が決済した
+明細は全ページ取得し、課金期間ごとの AI オプションの正味円額を確認します。正味円額が正の期間がなければ、支払い一覧の取得や支払いの反映待ちは行いません。
+付与対象の支払いは全ページ取得します。現金回収額は、円建て・`paid` の InvoicePayment のうち、Stripe が決済した
 `payment_intent` と `charge` の `amount_paid` の合計です。外部支払いの記録（`payment_record`）や未知の支払い種別は集計から除外します。
 `pricing.price_details` が省略または `null` で価格 ID を特定できない明細は、AI 明細の集計から除外します。
 正の AI 明細の割引後の金額から、`pretax_credit_amounts` の `credit_balance_transaction` を差し引き、正味額は 0 円を下限とします。
@@ -36,11 +37,15 @@ AI 予算は `invoice.paid` または `invoice_payment.paid` を受けて Stripe
 最低請求額未満の繰り越しなどで現金回収額が 0 円なら付与は 0 です。後続イベントでより多くの現金回収が確認できた場合に、同じユーザー・請求書・課金期間の台帳行を増額します。
 台帳行には確認できた最大の付与額を保持し、同じ Stripe 課金期間に利用できる合計は 1 ドルが上限です。
 取り直した請求書は `status` が `paid` かつ `amount_remaining` が 0 以下の場合に集計します。
-この条件を満たさない場合、`invoice.paid` と `invoice_payment.paid` は処理権を解放して 500 を返し、Stripe の再送時に請求書を取り直します。
+付与の判定に進む請求書がこの条件を満たさない場合、`invoice.paid` と `invoice_payment.paid` は処理権を解放して 500 を返し、Stripe の再送時に請求書を取り直します。
+部分入金で `open` のままなど、請求書が支払い済みにならず Stripe の自動再送が尽きた `invoice_payment.paid` は、配信失敗のまま残ります。
 `invoice_payment.paid` で支払い一覧を使う場合は、請求書が支払い済みになった後も、`status: 'paid'` で全ページ取得した一覧にイベントの InvoicePayment ID が現れるまで処理権を解放して 500 を返します。
 支払い種別や通貨で絞る前に ID を確認するため、先に届いた `invoice.paid` が古い一覧で確定しても、支払いイベントの再送で反映済みの一覧を取り直して増額できます。
+`invoice_payment.paid` の `data.object` と `invoicePayments.list({ invoice })` の `data[]` の各要素は、いずれも InvoicePayment です。
+同じ支払いには同じ `inpay_…` ID が入り、状態は `open`・`paid`・`canceled` のいずれかです。[イベントの型](https://docs.stripe.com/api/events/types#event_types-invoice_payment.paid)・[InvoicePayment オブジェクト](https://docs.stripe.com/api/invoice-payment/object)・[支払い一覧](https://docs.stripe.com/api/invoice-payment/list)
 `invoice_payment.paid` では `void` または `uncollectible` の請求書を付与せずに 200 で受け取ります。
-請求書に `customer` も Subscription も無い場合は 200 で受け取り、Subscription だけがある場合は応答形式の不正として 500 を返します。
+Stripe SDK 23.3.0 の `Invoice.customer` は `null` を取り得ます。v2 の Account を顧客に使う請求書では `customer_account` に Account ID が入り、`customer` は `null` になります。[Invoice オブジェクト](https://docs.stripe.com/api/invoices/object)
+r2-vault は v1 の Customer を使います。`customer` が `null` の請求書は、`invoice.paid`・`invoice.payment_failed`・`invoice_payment.paid` のいずれでも、Subscription の有無にかかわらず 200 で受け取ります。顧客ロックの取得、契約状態の更新、AI 予算の付与は行いません。
 Stripe API の取得失敗、応答形式の不正（`amount_remaining` の欠落や整数以外の値を含む）、ページ数上限の超過でも同じイベントを再送できます。
 Billing credits、過払い、税込 Price とクーポンの組み合わせは、想定した Stripe 応答を使うモックテストで確認済みです。実 Stripe の応答形状は未検証です。
 現行の Stripe では credit grant の適用先は Meters を使う従量課金 Price に限られるため、固定月額の AI Price では通常発生しません。[Stripe の Billing credits 仕様](https://docs.stripe.com/billing/subscriptions/usage-based/billing-credits#credit-grant-eligibility)
@@ -52,10 +57,11 @@ Billing credits、過払い、税込 Price とクーポンの組み合わせは�
 
 - `STRIPE_PRICE_AI` には本体 3 種と `STRIPE_LEGACY_PRICE_MAP` のどの Price とも異なる月額 Price ID を指定します。
 - Stripe の Price（本体 3 種と AI）は、円・月額・**税込（`tax_behavior: inclusive`）**で作ってください。AI の予算は支払われた円（税込）から計算し、採算ガードも税込価格を前提にしています。
-- Stripe ダッシュボードで Webhook の購読イベントに `invoice.paid` と `invoice_payment.paid` を登録してください。両イベントの配信失敗を監視し、失敗したイベントは再送してください。
-  自動再集計のきっかけは後続の Webhook 配信です。処理済みのイベント ID は再送時に処理を省略します。
-  r2-vault は分割払いを使いません。同じ Stripe アカウントで他の用途の請求書を作る場合、部分入金で `open` のままの請求書では、
-  Stripe が再送を終えるまで支払いイベントが一時的に失敗として見えることがあります。Stripe アカウントは r2-vault 専用にすることを推奨します。
+- 運用には r2-vault 専用の Stripe アカウントを使ってください。r2-vault は分割払いを使いません。
+- Stripe ダッシュボードで Webhook の購読イベントに `invoice.paid` と `invoice_payment.paid` を登録し、両イベントの配信失敗を監視してください。
+  支払い一覧への反映待ちで自動再送が尽きた場合は、請求書が支払い済みで該当の支払いが一覧に反映されたことを確認し、ダッシュボードの失敗イベントから **Resend** を実行してください。
+  同じイベントが請求書と支払いを取り直し、付与条件を満たす額を台帳に反映します。処理済みのイベント ID は再送時に処理を省略します。
+  ダッシュボードから手動再送できるのはイベント作成から 15 日以内です。[Stripe の Webhook 再送手順](https://docs.stripe.com/webhooks#manual-retries)
 - AI の販売用 Price を切り替えたら、旧 Price ID を `STRIPE_LEGACY_PRICE_AI`（カンマ区切り）に残してください。既存契約者の AI アイテムを識別して、解約時に請求が残らないようにするためです。
   空欄でも本体の決済・契約同期は動作します。空欄の間、Webhook は AI の契約状態を維持し、契約終了時に解除します。
 - 新規契約は `POST /v1/billing/checkout` で `aiAddon: true` を指定します。省略時は本体のみです。

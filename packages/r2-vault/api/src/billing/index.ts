@@ -348,7 +348,7 @@ interface ParsedSubscriptionEvent {
 interface ParsedInvoiceEvent {
   kind: 'invoice';
   subscriptionId: string | null;
-  customerId: string | null;
+  customerId: string;
   paidInvoiceId: string | null;
 }
 
@@ -426,15 +426,15 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
     case 'invoice.paid':
     case 'invoice.payment_failed': {
       const customerId = readCustomerId(event.object.customer, false);
-      const subscriptionId = invoiceSubscriptionId(event.object);
       const paidInvoiceId = event.type === 'invoice.paid' ? readOptionalString(event.object, 'id') : null;
       if (event.type === 'invoice.paid' && paidInvoiceId === null) {
         throw new BillingInputError('invalid webhook payload');
       }
+      if (customerId === null) return { kind: 'unknown', customerId: null };
       return {
         kind: 'invoice',
         customerId,
-        subscriptionId,
+        subscriptionId: invoiceSubscriptionId(event.object),
         paidInvoiceId,
       };
     }
@@ -459,12 +459,6 @@ function invoiceSubscriptionId(invoice: Record<string, unknown>): string | null 
   const nested = details.subscription;
   if (nested === undefined || nested === null) return null;
   return readCustomerId(nested, false);
-}
-
-interface PaidInvoiceAiLine {
-  lineId: string;
-  paidJpy: number;
-  periodEnd: string;
 }
 
 function invoiceLinePriceId(line: Record<string, unknown>): string | null {
@@ -603,13 +597,10 @@ async function invoiceCashJpy(
   return cashJpy;
 }
 
-function paidInvoiceAiLines(
+function positiveInvoiceAiNetByPeriod(
   aiPriceIds: ReadonlySet<string>,
   lineRecords: readonly StripeInvoiceListItem[],
-  invoiceId: string,
-  totalJpy: bigint,
-  cashJpy: bigint,
-): PaidInvoiceAiLine[] {
+): [periodEnd: string, netJpy: number][] {
   const netByPeriodEnd = new Map<string, number>();
   for (const rawLine of lineRecords) {
     const lineCurrency = rawLine.currency;
@@ -627,13 +618,7 @@ function paidInvoiceAiLines(
       stripeInvoiceInteger((netByPeriodEnd.get(periodEndIso) ?? 0) + invoiceLineSignedNetJpy(rawLine, amount)),
     );
   }
-  if (cashJpy === 0n) return [];
-  const cashAppliedJpy = cashJpy < totalJpy ? cashJpy : totalJpy;
-  return Array.from(netByPeriodEnd, ([periodEndIso, netJpy]) => ({
-    lineId: `net:${invoiceId}:${periodEndIso}`,
-    paidJpy: Number(BigInt(Math.max(netJpy, 0)) * cashAppliedJpy / totalJpy),
-    periodEnd: periodEndIso,
-  }));
+  return Array.from(netByPeriodEnd).filter(([, netJpy]) => netJpy > 0);
 }
 
 async function retrieveBudgetInvoice(
@@ -666,11 +651,15 @@ async function recordPaidInvoiceAiBudget(
   const lineRecords = embeddedLines.hasMore
     ? await listInvoiceItems((params) => deps.stripe.invoices.listLineItems(invoiceId, params))
     : embeddedLines.data;
+  const netByPeriod = positiveInvoiceAiNetByPeriod(aiPriceIds, lineRecords);
+  if (netByPeriod.length === 0) return;
   const cashJpy = await invoiceCashJpy(invoiceId, deps.stripe, requiredPaymentId);
-  const lines = paidInvoiceAiLines(aiPriceIds, lineRecords, invoiceId, BigInt(totalJpy), cashJpy);
-  if (lines.length === 0) return;
+  if (cashJpy === 0n) return;
+  const total = BigInt(totalJpy);
+  const cashAppliedJpy = cashJpy < total ? cashJpy : total;
   const createdAt = new Date().toISOString();
-  for (const line of lines) {
+  for (const [periodEnd, netJpy] of netByPeriod) {
+    const paidJpy = Number(BigInt(netJpy) * cashAppliedJpy / total);
     await env.DB.prepare(
       `INSERT INTO ai_budget_ledger
          (line_id, user_id, invoice_id, period_end, paid_jpy, granted_microusd, created_at)
@@ -681,12 +670,12 @@ async function recordPaidInvoiceAiBudget(
        WHERE ai_budget_ledger.user_id = excluded.user_id
          AND excluded.paid_jpy > ai_budget_ledger.paid_jpy`,
     ).bind(
-      line.lineId,
+      `net:${invoiceId}:${periodEnd}`,
       userId,
       invoiceId,
-      line.periodEnd,
-      line.paidJpy,
-      aiAddonBudgetMicroUsdForPaidJpy(line.paidJpy),
+      periodEnd,
+      paidJpy,
+      aiAddonBudgetMicroUsdForPaidJpy(paidJpy),
       createdAt,
     ).run();
   }
@@ -1354,13 +1343,10 @@ async function applyInvoicePaymentSignal(
   let subscriptionId: string | null;
   try {
     customerId = readCustomerId(invoice.customer, false);
+    if (customerId === null) return;
     subscriptionId = invoiceSubscriptionId(invoice);
   } catch {
     throw new Error('invalid Stripe invoice response');
-  }
-  if (customerId === null) {
-    if (subscriptionId !== null) throw new Error('invalid Stripe invoice response');
-    return;
   }
   if (!settled) throw new Error('Stripe invoice is not settled yet');
 
@@ -1411,12 +1397,7 @@ async function applyWebhookEvent(
       return;
     }
     case 'invoice': {
-      const { customerId, subscriptionId, paidInvoiceId } = parsed;
-      if (customerId === null) {
-        if (subscriptionId !== null) throw new Error('invalid Stripe invoice response');
-        return;
-      }
-      await applyInvoiceSignal({ customerId, subscriptionId }, paidInvoiceId, deps, env);
+      await applyInvoiceSignal(parsed, parsed.paidInvoiceId, deps, env);
       return;
     }
     case 'invoice-payment':
