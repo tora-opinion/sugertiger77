@@ -28,7 +28,11 @@ import {
   type RouterHarness,
 } from './helpers.js';
 
-const stripeState = vi.hoisted(() => ({ calls: [] as string[], liveAfterCancel: false }));
+const stripeState = vi.hoisted(() => ({
+  calls: [] as string[],
+  apiVersions: [] as Array<string | undefined>,
+  liveAfterCancel: false,
+}));
 
 vi.mock('stripe', () => ({
   default: class FakeStripe {
@@ -65,7 +69,9 @@ vi.mock('stripe', () => ({
       },
     };
 
-    constructor(_secret: string, _options: unknown) {}
+    constructor(_secret: string, options: { apiVersion?: string }) {
+      stripeState.apiVersions.push(options.apiVersion);
+    }
   },
 }));
 
@@ -75,6 +81,7 @@ const API_BASE = 'https://api.example.test';
 
 beforeEach(() => {
   stripeState.calls.length = 0;
+  stripeState.apiVersions.length = 0;
   stripeState.liveAfterCancel = false;
   vi.stubGlobal('fetch', async () => {
     throw new Error('unexpected outbound network request in r2-vault E2E test');
@@ -597,6 +604,7 @@ describe('real router + core end-to-end round trips', () => {
     expect(deletion.status).toBe(204);
     expect(r2KeysForUser(harness, account.userId)).toEqual([]);
     expect(harness.storageManifestStates.has(account.userId)).toBe(false);
+    expect(stripeState.apiVersions).toEqual(['2026-11-18.endive']);
     expect(stripeState.calls).toEqual([
       'list-checkout', 'expire:cs_e2e_fake', 'retrieve:sub_e2e_fake', 'cancel:sub_e2e_fake', 'list', 'list',
     ]);

@@ -161,6 +161,7 @@ function makeStripeFixture(): {
   stripe: StripeLikeClient;
   calls: StripeCalls;
   setEvent: (event: Stripe.Event) => void;
+  setInvoice: (id: string, invoice: unknown, payments: unknown[]) => void;
   setSubscription: (id: string, response: unknown) => void;
   setRetrieveError: (id: string, error: unknown) => void;
   setListedSubscriptions: (subscriptions: unknown[]) => void;
@@ -186,6 +187,7 @@ function makeStripeFixture(): {
   let listedSubscriptions: unknown[] = [];
   let cancelError: unknown = null;
   const subscriptions = new Map<string, { response?: unknown; error?: unknown }>();
+  const invoices = new Map<string, { invoice: unknown; payments: unknown[] }>();
   const stripe: StripeLikeClient = {
     customers: {
       create: async (params, options) => {
@@ -259,7 +261,19 @@ function makeStripeFixture(): {
       },
     },
     invoices: {
+      retrieve: async (id) => {
+        const stored = invoices.get(id);
+        if (!stored) throw new Error('missing fixture invoice');
+        return structuredClone(stored.invoice);
+      },
       listLineItems: async () => ({ data: [], has_more: false }),
+    },
+    invoicePayments: {
+      list: async ({ invoice }) => {
+        const stored = invoice === undefined ? undefined : invoices.get(invoice);
+        if (!stored) throw new Error('missing fixture invoice payments');
+        return { data: structuredClone(stored.payments), has_more: false };
+      },
     },
     webhooks: {
       constructEventAsync: async (payload, signature, secret, tolerance, cryptoProvider) => {
@@ -292,6 +306,9 @@ function makeStripeFixture(): {
     },
     setSubscription: (id, response) => {
       subscriptions.set(id, { response });
+    },
+    setInvoice: (id, invoice, payments) => {
+      invoices.set(id, { invoice, payments });
     },
     setRetrieveError: (id, error) => {
       subscriptions.set(id, { error });
@@ -371,11 +388,12 @@ function webhookEvent(
   object: Record<string, unknown>,
   id: string,
   created: number,
+  apiVersion = '2025-01-27.acacia',
 ): Stripe.Event {
   return {
     id,
     object: 'event',
-    api_version: '2025-01-27.acacia',
+    api_version: apiVersion,
     created,
     data: { object },
     livemode: false,
@@ -416,11 +434,13 @@ function invoiceLine(
 ): Record<string, unknown> {
   return {
     id,
+    object: 'line_item',
     amount,
     currency: 'jpy',
     pretax_credit_amounts: null,
-    price: { id: price },
+    pricing: { type: 'price_details', price_details: { price } },
     period: { start: periodEnd - 2_592_000, end: periodEnd },
+    subtotal: amount,
   };
 }
 
@@ -428,26 +448,46 @@ function invoiceObject(
   customer: string,
   subscriptionId: string,
   lines: Record<string, unknown>[],
-  overrides: object = {},
-): Record<string, unknown> {
+  overrides: Record<string, unknown> & { id?: string; total?: number } = {},
+) {
   const total = lines.reduce((sum, line) => sum + (typeof line.amount === 'number' ? line.amount : 0), 0);
   return {
-    id: 'in_test',
+    object: 'invoice',
     customer,
-    subscription: subscriptionId,
+    parent: { type: 'subscription_details', subscription_details: { subscription: subscriptionId } },
     status: 'paid',
     currency: 'jpy',
-    amount_paid: Math.max(0, total),
     amount_remaining: 0,
-    amount_due: Math.max(0, total),
-    total,
-    starting_balance: 0,
-    ending_balance: 0,
-    paid_out_of_band: false,
-    total_pretax_credit_amounts: null,
     lines: { data: lines, has_more: false },
     ...overrides,
+    id: overrides.id ?? 'in_test',
+    total: overrides.total ?? total,
   };
+}
+
+function invoicePayment(
+  id: string,
+  amountPaid: number | null,
+  type = 'payment_intent',
+  currency = 'jpy',
+  status = 'paid',
+) {
+  return {
+    id, object: 'invoice_payment', amount_paid: amountPaid, currency, status,
+    payment: { type, [type]: `${id}_source` },
+  };
+}
+
+function invoicePaidEvent(
+  fixture: ReturnType<typeof makeStripeFixture>,
+  invoice: ReturnType<typeof invoiceObject>,
+  eventId: string,
+  created: number,
+  payments = invoice.total > 0 ? [invoicePayment(`inpay_${invoice.id}`, invoice.total)] : [],
+): Stripe.Event {
+  const { id, customer, parent, object } = invoice;
+  fixture.setInvoice(id, invoice, payments);
+  return webhookEvent('invoice.paid', { id, object, customer, parent }, eventId, created, '2026-11-18.endive');
 }
 
 async function billingResponse(
@@ -913,6 +953,8 @@ describe('billing AI add-on', () => {
     sqlite.exec("UPDATE users SET plan = 'plus', stripe_subscription_id = 'sub_123'");
     fixture.setSubscription('sub_123', subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'));
     const toggle = (enabled: boolean) => billingResponse(handler, request(path, { enabled }), env);
+    const deliverWebhook = () =>
+      billingResponse(handler, request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }), env);
     const update = vi.spyOn(fixture.stripe.subscriptions, 'update');
     const stored = () => sqlite.prepare('SELECT plan, ai_addon, subscription_status, stripe_subscription_id FROM users').get();
     const sync = async (created: number) => {
@@ -921,7 +963,7 @@ describe('billing AI add-on', () => {
       const response = await billingResponse(handler, request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }), env);
       expect(response.status).toBe(200);
     };
-    return { sqlite, env, fixture, handler, toggle, update, stored, sync };
+    return { sqlite, env, fixture, handler, toggle, update, stored, sync, deliverWebhook };
   }
 
   it('requires authentication and a boolean enabled field before contacting Stripe', async () => {
@@ -1003,12 +1045,17 @@ describe('billing AI add-on', () => {
     expect((await toggle(true)).status).toBe(200);
     expect(budgetRow()).toEqual({ ...zeroBudget, ai_addon: 1 });
 
+    const proratedLine = invoiceLine('li_ai_prorated', 'price_ai', 150, end);
     const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
-      invoiceLine('li_ai_prorated', 'price_ai', 150, end),
+      {
+        ...proratedLine,
+        parent: { type: 'subscription_item_details', subscription_item_details: { proration: true } },
+        period: { start: 1_700_000_000, end },
+      },
       invoiceLine('li_ai_zero', 'price_ai', 0, end),
     ]);
     for (const eventNumber of [1, 2]) {
-      fixture.setEvent(webhookEvent('invoice.paid', invoice, `evt_invoice_paid_${eventNumber}`, eventNumber));
+      fixture.setEvent(invoicePaidEvent(fixture, invoice, `evt_invoice_paid_${eventNumber}`, eventNumber));
       const response = await billingResponse(
         handler,
         request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
@@ -1037,7 +1084,8 @@ describe('billing AI add-on', () => {
       ], },
       metadata: { aiPriceId: 'price_ai' },
     });
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_base_renewal', 'price_plus', 500, nextEnd),
       invoiceLine('li_ai_renewal', 'price_ai', 300, nextEnd),
     ], { id: 'in_renewal' }), 'evt_invoice_renewal', 3));
     const renewalResponse = await billingResponse(
@@ -1058,7 +1106,7 @@ describe('billing AI add-on', () => {
       ['evt_cap_first', 'li_cap_first', 10],
       ['evt_cap_second', 'li_cap_second', 11],
     ] as const) {
-      fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
         invoiceLine(lineId, 'price_ai', 300, 1_800_000_000),
       ], { id: `in_${lineId}` }), eventId, created));
       expect((await billingResponse(
@@ -1080,7 +1128,7 @@ describe('billing AI add-on', () => {
   ] as const)('does not grant AI budget from %s', async (_label, overrides) => {
     const { sqlite, env, fixture, handler, toggle } = setup();
     expect((await toggle(true)).status).toBe(200);
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       invoiceLine('li_unpaid_ai', 'price_ai', 300, 1_800_000_000),
     ], overrides), `evt_unpaid_${String(overrides.amount_remaining)}`, 20));
     const response = await billingResponse(
@@ -1097,7 +1145,7 @@ describe('billing AI add-on', () => {
   it('does not grant or record budget for a zero-cash invoice', async () => {
     const { sqlite, env, fixture, handler, toggle } = setup();
     expect((await toggle(true)).status).toBe(200);
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       invoiceLine('li_zero_only', 'price_ai', 0, 1_800_000_000),
     ], { id: 'in_zero_only' }), 'evt_zero_only', 21));
     const response = await billingResponse(
@@ -1116,7 +1164,7 @@ describe('billing AI add-on', () => {
   it('ignores a credit AI line without granting budget', async () => {
     const { sqlite, env, fixture, handler, toggle } = setup();
     expect((await toggle(true)).status).toBe(200);
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       invoiceLine('li_credit_ai', 'price_ai', -100, 1_800_000_000),
     ], { id: 'in_credit' }), 'evt_credit', 22));
     const response = await billingResponse(
@@ -1131,49 +1179,45 @@ describe('billing AI add-on', () => {
   });
 
   it.each([
-    ['cash collection is zero', { amount_paid: 0, total: 300 }],
-    ['a minimum-charge carryover', { amount_paid: 0, total: 20, amount_due: 20, ending_balance: 20 }],
-    ['a customer credit balance', { starting_balance: -300 }],
-    ['invoice-level billing credits', {
-      total_pretax_credit_amounts: [{ amount: 100, type: 'credit_balance_transaction' }],
-    }],
-    ['an out-of-band payment', { paid_out_of_band: true }],
-    ['an unknown out-of-band shape', { paid_out_of_band: undefined }],
-    ['an off-Stripe payment amount', { amount_paid_off_stripe: 300 }],
-  ] as const)('does not grant AI budget when %s', async (_label, overrides) => {
-    const { sqlite, env, fixture, handler, toggle } = setup();
+    { reason: 'there are no payments', total: 300, overrides: {}, payments: [] },
+    { reason: 'the amount is carried over', total: 20, overrides: { amount_due: 0, ending_balance: 20 }, payments: [] },
+    { reason: 'a customer balance covers the total', total: 300, overrides: { starting_balance: -300 }, payments: [] },
+    { reason: 'Stripe records an external payment', total: 300, overrides: {},
+      payments: [invoicePayment('inpay_external', 300, 'payment_record')] },
+    { reason: 'the payment type is unknown', total: 300, overrides: {},
+      payments: [invoicePayment('inpay_future', 300, 'future_type')] },
+    { reason: 'the payment is not in jpy', total: 300, overrides: {},
+      payments: [invoicePayment('inpay_usd', 300, 'payment_intent', 'usd')] },
+    { reason: 'the payment is still open', total: 300, overrides: {},
+      payments: [invoicePayment('inpay_open', null, 'payment_intent', 'jpy', 'open')] },
+  ])('does not grant AI budget when $reason', async ({ total, overrides, payments }) => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
     expect((await toggle(true)).status).toBe(200);
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
-      invoiceLine('li_uncollected_ai', 'price_ai', 300, 1_800_000_000),
-    ], { id: `in_uncollected_${_label.length}`, ...overrides }), `evt_uncollected_${_label.length}`, 23));
-    const response = await billingResponse(
-      handler,
-      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
-      env,
-    );
-    expect(response.status).toBe(200);
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_uncollected_ai', 'price_ai', total, 1_800_000_000),
+    ], { ...overrides, total, amount_paid: total });
+    fixture.setEvent(invoicePaidEvent(fixture, invoice, 'evt_uncollected', 23, payments));
+    expect((await deliverWebhook()).status).toBe(200);
     expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
     expect(sqlite.prepare('SELECT ai_budget_period_end, ai_budget_granted_microusd FROM users').get())
       .toEqual({ ai_budget_period_end: null, ai_budget_granted_microusd: 0 });
   });
 
-  it('does not grant AI budget when an invoice line has billing credits', async () => {
-    const { sqlite, env, fixture, handler, toggle } = setup();
+  it('grants the cash fraction when billing credits cover part of the invoice', async () => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
     expect((await toggle(true)).status).toBe(200);
     const line = invoiceLine('li_credit_grant_ai', 'price_ai', 300, 1_800_000_000);
-    line.pretax_credit_amounts = [{ amount: 150, type: 'credit_balance_transaction' }];
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
-      line,
-    ], { id: 'in_line_credit_grant' }), 'evt_line_credit_grant', 24));
-    const response = await billingResponse(
-      handler,
-      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
-      env,
-    );
-    expect(response.status).toBe(200);
-    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
-    expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get())
-      .toEqual({ ai_budget_granted_microusd: 0 });
+    const credits = [{ amount: 150, type: 'credit_balance_transaction' }];
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      { ...line, pretax_credit_amounts: credits },
+    ], { total_pretax_credit_amounts: credits }), 'evt_line_credit_grant', 24, [
+      invoicePayment('inpay_after_billing_credit', 150),
+    ]));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').get()).toEqual({
+      paid_jpy: 150,
+      granted_microusd: 500_000,
+    });
   });
 
   it.each([
@@ -1184,7 +1228,7 @@ describe('billing AI add-on', () => {
     expect((await toggle(true)).status).toBe(200);
     const line = invoiceLine('li_foreign_currency_ai', 'price_ai', 300, 1_800_000_000);
     line.currency = lineCurrency;
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       line,
     ], { id: `in_currency_${invoiceCurrency}`, currency: invoiceCurrency }), `evt_currency_${invoiceCurrency}`, 25));
     const response = await billingResponse(
@@ -1205,7 +1249,7 @@ describe('billing AI add-on', () => {
     const { sqlite, env, fixture, handler, toggle } = setup();
     expect((await toggle(true)).status).toBe(200);
     const end = 1_800_000_000;
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       invoiceLine('li_base_net', 'price_plus', 300, end),
       invoiceLine('li_ai_positive_net', 'price_ai', 300, end),
       invoiceLine('li_ai_negative_net', 'price_ai', creditAmount, end),
@@ -1222,18 +1266,67 @@ describe('billing AI add-on', () => {
       .toEqual({ ai_budget_granted_microusd: expectedGrant });
   });
 
-  it('scales the net AI amount by the cash-paid fraction of the invoice', async () => {
-    const { sqlite, env, fixture, handler, toggle } = setup();
+  it('scales the net AI amount when customer credit covers part of the invoice', async () => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
     expect((await toggle(true)).status).toBe(200);
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       invoiceLine('li_cash_fraction_ai', 'price_ai', 300, 1_800_000_000),
-    ], { id: 'in_cash_fraction', amount_paid: 150, total: 300 }), 'evt_cash_fraction', 27));
-    const response = await billingResponse(
-      handler,
-      request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
-      env,
-    );
-    expect(response.status).toBe(200);
+      invoiceLine('li_base_cash_fraction', 'price_plus', 500, 1_800_000_000),
+    ], { id: 'in_cash_fraction', starting_balance: -400 }), 'evt_cash_fraction', 27, [
+      invoicePayment('inpay_after_customer_credit', 400),
+    ]));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').get()).toEqual({
+      paid_jpy: 150,
+      granted_microusd: 500_000,
+    });
+  });
+
+  it('sums qualifying payments across pages and rounds the mixed-payment grant down to a whole yen', async () => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const end = 1_800_000_000;
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_ai_mixed', 'price_ai', 300, end),
+      invoiceLine('li_base_mixed', 'price_plus', 500, end),
+    ], { id: 'in_mixed', amount_paid: 800 });
+    const event = invoicePaidEvent(fixture, invoice, 'evt_mixed', 28);
+    const retrieve = vi.spyOn(fixture.stripe.invoices, 'retrieve');
+    const list = vi.spyOn(fixture.stripe.invoicePayments, 'list')
+      .mockResolvedValueOnce({
+      data: [invoicePayment('inpay_card', 202), invoicePayment('inpay_external', 300, 'payment_record')],
+        has_more: true,
+      })
+      .mockResolvedValueOnce({
+      data: [invoicePayment('inpay_charge', 201, 'charge'), invoicePayment('inpay_unknown', 97, 'future_type')],
+        has_more: false,
+      });
+
+    // Financial fields on the event must have no effect on a paid, yen-denominated invoice.
+    fixture.setEvent({
+      ...event,
+      data: { object: { ...event.data.object, status: 'open', currency: 'usd', total: 0 } },
+    } as Stripe.Event);
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(retrieve).toHaveBeenCalledExactlyOnceWith('in_mixed');
+    expect(list.mock.calls).toEqual([
+      [{ invoice: 'in_mixed', status: 'paid', limit: 100 }],
+      [{ invoice: 'in_mixed', status: 'paid', limit: 100, starting_after: 'inpay_external' }],
+    ]);
+    expect(sqlite.prepare('SELECT line_id, paid_jpy, granted_microusd FROM ai_budget_ledger').get()).toEqual({
+      line_id: `net:in_mixed:${new Date(end * 1000).toISOString()}`,
+      paid_jpy: 151,
+      granted_microusd: 503_333,
+    });
+  });
+
+  it('caps the cash fraction at one when qualifying payments exceed the invoice total', async () => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_ai_overpaid', 'price_ai', 150, 1_800_000_000),
+    ]), 'evt_overpaid', 28, [invoicePayment('inpay_overpaid', 160)]));
+    expect((await deliverWebhook()).status).toBe(200);
     expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').get()).toEqual({
       paid_jpy: 150,
       granted_microusd: 500_000,
@@ -1253,12 +1346,11 @@ describe('billing AI add-on', () => {
         ? { data: [structuredClone(baseLine)], has_more: true }
         : { data: [structuredClone(aiLine)], has_more: false };
     };
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       baseLine,
     ], {
       id: 'in_paged_lines',
       total: 600,
-      amount_paid: 600,
       lines: { data: [baseLine], has_more: true },
     }), 'evt_paged_lines', 28));
     const response = await billingResponse(
@@ -1274,36 +1366,86 @@ describe('billing AI add-on', () => {
     });
   });
 
-  it('fails closed without retries when invoice lines cannot be paginated', async () => {
-    const { sqlite, env, fixture, handler, toggle } = setup();
+  it.each([
+    'invoice retrieval failure',
+    'payment list failure on the second page',
+    'line list failure on the second page',
+    'malformed invoice total',
+    'malformed payment amount',
+    'malformed line period',
+    'malformed line list',
+    'payment list with a repeated item',
+    'payment list past the page limit',
+  ])('releases the webhook claim after %s and grants on redelivery', async (failure) => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
     expect((await toggle(true)).status).toBe(200);
-    let listCalls = 0;
-    fixture.stripe.invoices.listLineItems = async () => {
-      listCalls += 1;
-      throw new Error('Stripe unavailable');
-    };
-    const line = invoiceLine('li_ai_unlisted', 'price_ai', 300, 1_800_000_000);
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
-      line,
-    ], {
-      id: 'in_unlisted_lines',
-      lines: { data: [line], has_more: true },
-    }), 'evt_unlisted_lines', 29));
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    onTestFinished(() => warning.mockRestore());
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const response = await billingResponse(
-        handler,
-        request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),
-        env,
-      );
-      expect(response.status).toBe(200);
+    const end = 1_800_000_000;
+    const baseLine = invoiceLine('li_retry_base', 'price_plus', 500, end);
+    const aiLine = invoiceLine('li_retry_ai', 'price_ai', 300, end);
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [baseLine, aiLine]);
+    fixture.setEvent(invoicePaidEvent(fixture, invoice, 'evt_cash_retry', 29));
+    const retrieve = vi.spyOn(fixture.stripe.invoices, 'retrieve');
+    const listLines = vi.spyOn(fixture.stripe.invoices, 'listLineItems');
+    const listPayments = vi.spyOn(fixture.stripe.invoicePayments, 'list');
+    const cash = invoicePayment('inpay_retry_card', 800);
+    const eventRow = () => sqlite.prepare(
+      "SELECT processing_state, processed_at FROM stripe_events WHERE id = 'evt_cash_retry'",
+    ).get();
+    const ledgerRows = () => sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').all();
+
+    switch (failure) {
+      case 'invoice retrieval failure':
+        retrieve.mockRejectedValueOnce(Object.assign(new Error('Stripe unavailable'), { statusCode: 503 }));
+        break;
+      case 'payment list failure on the second page':
+        listPayments.mockResolvedValueOnce({ data: [cash], has_more: true })
+          .mockRejectedValueOnce(Object.assign(new Error('Stripe rate limit'), { statusCode: 429 }));
+        break;
+      case 'line list failure on the second page':
+        retrieve.mockResolvedValueOnce({ ...invoice, lines: { data: [baseLine], has_more: true } });
+        listLines.mockResolvedValueOnce({ data: [baseLine], has_more: true })
+          .mockRejectedValueOnce(new Error('Stripe network error'));
+        break;
+      case 'malformed invoice total':
+        retrieve.mockResolvedValueOnce({ ...invoice, total: '800' });
+        break;
+      case 'malformed payment amount':
+        listPayments.mockResolvedValueOnce({ data: [{ ...cash, amount_paid: null }], has_more: false });
+        break;
+      case 'malformed line period':
+        retrieve.mockResolvedValueOnce({
+          ...invoice, lines: { data: [{ ...aiLine, period: { end: 'invalid' } }], has_more: false },
+        });
+        break;
+      case 'malformed line list':
+        retrieve.mockResolvedValueOnce({ ...invoice, lines: { data: [baseLine], has_more: true } });
+        listLines.mockResolvedValueOnce({ data: [], has_more: true });
+        break;
+      case 'payment list with a repeated item':
+        listPayments.mockResolvedValueOnce({ data: [cash], has_more: true })
+          .mockResolvedValueOnce({ data: [cash], has_more: false });
+        break;
+      case 'payment list past the page limit':
+        for (let i = 0; i < 100; i += 1) {
+          listPayments.mockResolvedValueOnce({
+            data: [invoicePayment(`inpay_page_${i}`, 1)],
+            has_more: true,
+          });
+        }
+        break;
     }
-    expect(listCalls).toBe(1);
-    expect(warning).toHaveBeenCalledWith('stripe_invoice_line_list_incomplete');
-    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
+
+    expect((await deliverWebhook()).status).toBe(500);
+    expect(eventRow()).toEqual({ processing_state: 'failed', processed_at: 0 });
+    expect(ledgerRows()).toEqual([]);
+    if (failure === 'payment list past the page limit') expect(listPayments).toHaveBeenCalledTimes(100);
+
+    // Redeliver the same event ID after Stripe recovers.
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(eventRow()).toEqual({ processing_state: 'processed', processed_at: makeClock().now() });
+    expect(ledgerRows()).toEqual([{ paid_jpy: 300, granted_microusd: 1_000_000 }]);
     expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get())
-      .toEqual({ ai_budget_granted_microusd: 0 });
+      .toEqual({ ai_budget_granted_microusd: 1_000_000 });
   });
 
   it('grants a mismatched paid ledger entry once the subscription period catches up', async () => {
@@ -1326,7 +1468,7 @@ describe('billing AI add-on', () => {
     fixture.setSubscription('sub_123', subscriptionAt(oldEnd));
     expect((await toggle(true)).status).toBe(200);
 
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       invoiceLine('li_early_period_ai', 'price_ai', 300, newEnd),
     ], { id: 'in_early_period' }), 'evt_early_period_invoice', 30));
     expect((await billingResponse(
@@ -1361,15 +1503,15 @@ describe('billing AI add-on', () => {
   it('grants only the discounted amount from a modern invoice line', async () => {
     const { sqlite, env, fixture, handler, toggle } = setup();
     expect((await toggle(true)).status).toBe(200);
-    const line = invoiceLine('li_discounted_ai', 'price_ai', 300, 1_800_000_000);
-    line.price = null;
-    line.pricing = { price_details: { price: 'price_ai' }, type: 'price_details' };
-    line.parent = { type: 'subscription_item_details', subscription_item_details: { proration: true } };
-    line.discount_amounts = [{ amount: 60, discount: 'di_test' }];
-    line.pretax_credit_amounts = [{ amount: 60, type: 'discount' }];
-    fixture.setEvent(webhookEvent('invoice.paid', invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+    const line = {
+      ...invoiceLine('li_discounted_ai', 'price_ai', 300, 1_800_000_000),
+      parent: { type: 'subscription_item_details', subscription_item_details: { proration: true } },
+      discount_amounts: [{ amount: 60, discount: 'di_test' }],
+      pretax_credit_amounts: [{ amount: 60, type: 'discount' }],
+    };
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       line,
-    ], { id: 'in_discounted' }), 'evt_discounted', 22));
+    ], { id: 'in_discounted', total: 240 }), 'evt_discounted', 22));
     const response = await billingResponse(
       handler,
       request('/v1/billing/webhook', 'signal', { 'Stripe-Signature': 'ok' }),

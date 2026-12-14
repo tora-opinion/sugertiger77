@@ -90,11 +90,15 @@ export interface StripeLikeClient {
     }): Promise<{ data: unknown[]; has_more: boolean }>;
   };
   invoices: {
+    retrieve(invoiceId: string): Promise<unknown>;
     listLineItems(
       invoiceId: string,
       params?: Stripe.InvoiceListLineItemsParams,
       options?: Stripe.RequestOptions,
-    ): Promise<{ data: unknown[]; has_more: boolean }>;
+    ): Promise<unknown>;
+  };
+  invoicePayments: {
+    list(params: Stripe.InvoicePaymentListParams): Promise<unknown>;
   };
   webhooks: {
     constructEventAsync(
@@ -290,7 +294,7 @@ function readCustomerId(value: unknown, required: boolean): string | null {
 function periodEnd(value: unknown): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
-    throw new BillingInputError('invalid webhook payload');
+    throw new Error('invalid Stripe billing period');
   }
   const date = new Date(value * 1000);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
@@ -345,8 +349,7 @@ interface ParsedInvoiceEvent {
   kind: 'invoice';
   subscriptionId: string | null;
   customerId: string | null;
-  paid: boolean;
-  invoice: Record<string, unknown>;
+  paidInvoiceId: string | null;
 }
 
 interface ParsedUnknownEvent {
@@ -417,12 +420,15 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
     case 'invoice.payment_failed': {
       const customerId = readCustomerId(event.object.customer, false);
       const subscriptionId = invoiceSubscriptionId(event.object);
+      const paidInvoiceId = event.type === 'invoice.paid' ? readOptionalString(event.object, 'id') : null;
+      if (event.type === 'invoice.paid' && paidInvoiceId === null) {
+        throw new BillingInputError('invalid webhook payload');
+      }
       return {
         kind: 'invoice',
         customerId,
         subscriptionId,
-        paid: event.type === 'invoice.paid',
-        invoice: event.object,
+        paidInvoiceId,
       };
     }
     default:
@@ -449,21 +455,19 @@ interface PaidInvoiceAiLine {
 }
 
 function invoiceLinePriceId(line: Record<string, unknown>): string | null {
-  if (line.price !== undefined && line.price !== null) {
-    try {
-      return priceIdFromItem(line);
-    } catch {
-      throw new BillingInputError('invalid webhook payload');
-    }
+  let price = line.price;
+  if (price === undefined || price === null) {
+    const pricing = line.pricing;
+    if (pricing === undefined || pricing === null) return null;
+    if (!isRecord(pricing)) throw new Error('invalid Stripe invoice line pricing');
+    const details = pricing.price_details;
+    if (details === undefined) return null;
+    if (!isRecord(details)) throw new Error('invalid Stripe invoice line pricing');
+    price = details.price;
   }
-  if (!isRecord(line.pricing)) return null;
-  const details = line.pricing.price_details;
-  if (!isRecord(details)) return null;
-  const price = details.price;
   if (isNonEmptyString(price)) return price;
   if (isRecord(price) && isNonEmptyString(price.id)) return price.id;
-  if (price === undefined || price === null) return null;
-  throw new BillingInputError('invalid webhook payload');
+  throw new Error('invalid Stripe invoice line price');
 }
 
 function invoiceLineIsProration(line: Record<string, unknown>): boolean {
@@ -473,207 +477,144 @@ function invoiceLineIsProration(line: Record<string, unknown>): boolean {
   return isRecord(details) && details.proration === true;
 }
 
-function invoiceInteger(record: Record<string, unknown>, key: string): number | null {
-  const value = record[key];
-  if (value === undefined || value === null) return null;
+function stripeInvoiceInteger(value: unknown): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
-    throw new BillingInputError('invalid webhook payload');
+    throw new Error('invalid Stripe invoice amount');
   }
   return value;
-}
-
-function hasPretaxCreditAmounts(value: unknown): boolean {
-  if (value === undefined) return true;
-  if (value === null) return false;
-  if (!Array.isArray(value)) throw new BillingInputError('invalid webhook payload');
-  let hasCredit = false;
-  for (const credit of value) {
-    if (!isRecord(credit)) throw new BillingInputError('invalid webhook payload');
-    const amount = credit.amount;
-    if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || !isNonEmptyString(credit.type)) {
-      throw new BillingInputError('invalid webhook payload');
-    }
-    if (credit.type !== 'discount') hasCredit = true;
-  }
-  return hasCredit;
 }
 
 function invoiceLineSignedNetJpy(line: Record<string, unknown>, amount: number): number {
   const discountAmounts = line.discount_amounts;
   if (discountAmounts !== undefined && discountAmounts !== null && !Array.isArray(discountAmounts)) {
-    throw new BillingInputError('invalid webhook payload');
+    throw new Error('invalid Stripe invoice line discounts');
   }
   let discountJpy = 0;
   for (const discount of discountAmounts ?? []) {
-    if (!isRecord(discount)) throw new BillingInputError('invalid webhook payload');
-    const discountAmount = discount.amount;
-    if (typeof discountAmount !== 'number' || !Number.isSafeInteger(discountAmount) || discountAmount < 0) {
-      throw new BillingInputError('invalid webhook payload');
-    }
-    discountJpy += discountAmount;
+    if (!isRecord(discount)) throw new Error('invalid Stripe invoice line discount');
+    const discountAmount = stripeInvoiceInteger(discount.amount);
+    if (discountAmount < 0) throw new Error('invalid Stripe invoice line discount');
+    discountJpy = stripeInvoiceInteger(discountJpy + discountAmount);
   }
 
   const subtotal = line.subtotal;
   if (subtotal !== undefined && subtotal !== null) {
-    if (typeof subtotal !== 'number' || !Number.isSafeInteger(subtotal)) {
-      throw new BillingInputError('invalid webhook payload');
-    }
-    if (amount < 0) return Math.min(amount, subtotal - discountJpy);
-    return Math.max(0, Math.min(amount, subtotal - discountJpy));
+    const discountedSubtotal = stripeInvoiceInteger(subtotal) - discountJpy;
+    if (amount < 0) return Math.min(amount, discountedSubtotal);
+    return Math.max(0, Math.min(amount, discountedSubtotal));
   }
   if (amount < 0) return amount - discountJpy;
   return invoiceLineIsProration(line) ? Math.max(0, amount - discountJpy) : amount;
 }
 
-async function completeInvoiceLines(
-  invoice: Record<string, unknown>,
-  invoiceId: string,
-  deps: BillingDependencies,
-): Promise<Record<string, unknown>[] | null> {
-  const lines = invoice.lines;
-  if (!isRecord(lines) || !Array.isArray(lines.data) || typeof lines.has_more !== 'boolean') {
-    throw new BillingInputError('invalid webhook payload');
-  }
-  const embeddedLines: Record<string, unknown>[] = [];
-  for (const rawLine of lines.data) {
-    if (!isRecord(rawLine)) throw new BillingInputError('invalid webhook payload');
-    embeddedLines.push(rawLine);
-  }
-  if (!lines.has_more) return embeddedLines;
+type StripeInvoiceListItem = Record<string, unknown> & { id: string };
 
-  try {
-    const allLines: Record<string, unknown>[] = [];
-    const seenCursors = new Set<string>();
-    let cursor: string | undefined;
-    for (let pageCount = 0; pageCount < 100; pageCount += 1) {
-      const params: { limit: number; starting_after?: string } = { limit: 100 };
-      if (cursor !== undefined) params.starting_after = cursor;
-      const page = await deps.stripe.invoices.listLineItems(invoiceId, params);
-      if (!isRecord(page) || !Array.isArray(page.data) || typeof page.has_more !== 'boolean') {
-        throw new Error('invalid Stripe invoice line list response');
-      }
-      let lastId: string | undefined;
-      for (const rawLine of page.data) {
-        if (!isRecord(rawLine) || !isNonEmptyString(rawLine.id)) {
-          throw new Error('invalid Stripe invoice line list response');
-        }
-        lastId = rawLine.id;
-        allLines.push(rawLine);
-      }
-      if (!page.has_more) return allLines;
-      if (lastId === undefined || seenCursors.has(lastId)) throw new Error('invalid Stripe pagination');
-      seenCursors.add(lastId);
-      cursor = lastId;
-    }
-    throw new Error('Stripe invoice line list exceeded the page limit');
-  } catch {
-    console.warn('stripe_invoice_line_list_incomplete');
-    return null;
+function readInvoicePage(value: unknown, seenIds: Set<string>) {
+  if (!isRecord(value) || !Array.isArray(value.data) || typeof value.has_more !== 'boolean') {
+    throw new Error('invalid Stripe invoice list response');
   }
+  const data: StripeInvoiceListItem[] = value.data.map((item: unknown) => {
+    if (!isRecord(item) || !isNonEmptyString(item.id) || seenIds.has(item.id)) {
+      throw new Error('invalid Stripe invoice list item');
+    }
+    seenIds.add(item.id);
+    return { ...item, id: item.id };
+  });
+  if (value.has_more && data.length === 0) throw new Error('invalid Stripe invoice pagination');
+  return { data, hasMore: value.has_more };
+}
+
+async function listInvoiceItems(
+  list: (params: { limit: number; starting_after?: string }) => Promise<unknown>,
+): Promise<StripeInvoiceListItem[]> {
+  const items: StripeInvoiceListItem[] = [];
+  const seenIds = new Set<string>();
+  let params: { limit: number; starting_after?: string } = { limit: 100 };
+  for (let pageCount = 0; pageCount < 100; pageCount += 1) {
+    const page = readInvoicePage(await list(params), seenIds);
+    items.push(...page.data);
+    if (!page.hasMore) return items;
+    params = { limit: 100, starting_after: page.data[page.data.length - 1].id };
+  }
+  throw new Error('Stripe invoice list exceeded the page limit');
+}
+
+async function invoiceCashJpy(invoiceId: string, stripe: StripeLikeClient): Promise<bigint> {
+  const payments = await listInvoiceItems((params) =>
+    stripe.invoicePayments.list({ ...params, invoice: invoiceId, status: 'paid' }),
+  );
+  let cashJpy = 0n;
+  for (const item of payments) {
+    if (!isNonEmptyString(item.status) || !isNonEmptyString(item.currency) ||
+      !isRecord(item.payment) || !isNonEmptyString(item.payment.type)) {
+      throw new Error('invalid Stripe invoice payment');
+    }
+    if (item.status !== 'paid' || item.currency !== 'jpy') continue;
+    if (item.payment.type !== 'payment_intent' && item.payment.type !== 'charge') continue;
+    const amountPaid = stripeInvoiceInteger(item.amount_paid);
+    if (amountPaid < 0) throw new Error('invalid Stripe invoice payment amount');
+    cashJpy += BigInt(amountPaid);
+  }
+  return cashJpy;
 }
 
 function paidInvoiceAiLines(
-  invoice: Record<string, unknown>,
   aiPriceIds: ReadonlySet<string>,
-  lineRecords: readonly Record<string, unknown>[],
+  lineRecords: readonly StripeInvoiceListItem[],
   invoiceId: string,
+  totalJpy: bigint,
+  cashJpy: bigint,
 ): PaidInvoiceAiLine[] {
-  const status = invoice.status;
-  if (!isNonEmptyString(status)) throw new BillingInputError('invalid webhook payload');
-  if (status !== 'paid') return [];
-  const amountRemaining = invoice.amount_remaining;
-  if (amountRemaining !== undefined && amountRemaining !== null) {
-    if (typeof amountRemaining !== 'number' || !Number.isSafeInteger(amountRemaining) || amountRemaining < 0) {
-      throw new BillingInputError('invalid webhook payload');
-    }
-    if (amountRemaining !== 0) return [];
-  }
-
-  const invoiceCurrency = invoice.currency;
-  if (!isNonEmptyString(invoiceCurrency)) throw new BillingInputError('invalid webhook payload');
-  if (invoiceCurrency !== 'jpy') return [];
-  const amountPaid = invoiceInteger(invoice, 'amount_paid');
-  const amountDue = invoiceInteger(invoice, 'amount_due');
-  const total = invoiceInteger(invoice, 'total');
-  if (amountPaid === null || amountPaid < 0 || amountDue === null || amountDue < 0 || total === null) {
-    throw new BillingInputError('invalid webhook payload');
-  }
-  const paidOutOfBand = invoice.paid_out_of_band;
-  if (paidOutOfBand !== undefined && paidOutOfBand !== null && typeof paidOutOfBand !== 'boolean') {
-    throw new BillingInputError('invalid webhook payload');
-  }
-  const amountPaidOffStripe = invoiceInteger(invoice, 'amount_paid_off_stripe');
-  if (amountPaidOffStripe !== null && amountPaidOffStripe < 0) {
-    throw new BillingInputError('invalid webhook payload');
-  }
-  const outOfBandKnown = typeof paidOutOfBand === 'boolean' || amountPaidOffStripe !== null;
-  const startingBalance = invoiceInteger(invoice, 'starting_balance');
-  const endingBalance = invoiceInteger(invoice, 'ending_balance');
-  if (
-    !outOfBandKnown ||
-    paidOutOfBand === true ||
-    (amountPaidOffStripe !== null && amountPaidOffStripe !== 0) ||
-    amountPaid <= 0 ||
-    total <= 0 ||
-    (amountDue > 0 && amountDue < STRIPE_MINIMUM_INVOICE_AMOUNT_JPY) ||
-    startingBalance === null || startingBalance !== 0 ||
-    endingBalance === null || endingBalance !== 0 ||
-    hasPretaxCreditAmounts(invoice.total_pretax_credit_amounts)
-  ) {
-    return [];
-  }
-
   const netByPeriodEnd = new Map<string, number>();
   for (const rawLine of lineRecords) {
     const lineCurrency = rawLine.currency;
-    if (!isNonEmptyString(lineCurrency)) throw new BillingInputError('invalid webhook payload');
-    if (lineCurrency !== 'jpy' || hasPretaxCreditAmounts(rawLine.pretax_credit_amounts)) return [];
+    if (!isNonEmptyString(lineCurrency)) throw new Error('invalid Stripe invoice line currency');
+    if (lineCurrency !== 'jpy') return [];
     const priceId = invoiceLinePriceId(rawLine);
     if (priceId === null || !aiPriceIds.has(priceId)) continue;
-    const lineId = rawLine.id;
-    const amount = rawLine.amount;
+    const amount = stripeInvoiceInteger(rawLine.amount);
     const period = rawLine.period;
-    if (typeof amount !== 'number' || !Number.isSafeInteger(amount)) {
-      throw new BillingInputError('invalid webhook payload');
-    }
-    if (!isNonEmptyString(lineId) || !isRecord(period)) {
-      throw new BillingInputError('invalid webhook payload');
-    }
+    if (!isRecord(period)) throw new Error('invalid Stripe invoice line period');
     const periodEndIso = periodEnd(period.end);
-    if (periodEndIso === null) throw new BillingInputError('invalid webhook payload');
+    if (periodEndIso === null) throw new Error('invalid Stripe invoice line period');
     netByPeriodEnd.set(
       periodEndIso,
-      (netByPeriodEnd.get(periodEndIso) ?? 0) + invoiceLineSignedNetJpy(rawLine, amount),
+      stripeInvoiceInteger((netByPeriodEnd.get(periodEndIso) ?? 0) + invoiceLineSignedNetJpy(rawLine, amount)),
     );
   }
-  if (netByPeriodEnd.size === 0) return [];
-
-  return Array.from(netByPeriodEnd, ([periodEndIso, netJpy]) => {
-    const cashJpy = netJpy <= 0
-      ? 0
-      : amountPaid >= total
-        ? netJpy
-        : Math.floor(netJpy * amountPaid / total);
-    return {
-      lineId: `net:${invoiceId}:${periodEndIso}`,
-      paidJpy: cashJpy,
-      periodEnd: periodEndIso,
-    };
-  });
+  if (cashJpy === 0n) return [];
+  const cashAppliedJpy = cashJpy < totalJpy ? cashJpy : totalJpy;
+  return Array.from(netByPeriodEnd, ([periodEndIso, netJpy]) => ({
+    lineId: `net:${invoiceId}:${periodEndIso}`,
+    paidJpy: Number(BigInt(Math.max(netJpy, 0)) * cashAppliedJpy / totalJpy),
+    periodEnd: periodEndIso,
+  }));
 }
 
 async function recordPaidInvoiceAiBudget(
   env: Env,
   userId: string,
-  invoice: Record<string, unknown>,
+  invoiceId: string,
   aiPriceIds: ReadonlySet<string>,
   deps: BillingDependencies,
 ): Promise<void> {
-  const invoiceId = readOptionalString(invoice, 'id');
-  if (invoiceId === null) throw new BillingInputError('invalid webhook payload');
-  const lineRecords = await completeInvoiceLines(invoice, invoiceId, deps);
-  if (lineRecords === null) return;
-  const lines = paidInvoiceAiLines(invoice, aiPriceIds, lineRecords, invoiceId);
+  const invoice = await deps.stripe.invoices.retrieve(invoiceId);
+  if (!isRecord(invoice) || invoice.id !== invoiceId ||
+    (invoice.status !== null && !isNonEmptyString(invoice.status)) || !isNonEmptyString(invoice.currency)) {
+    throw new Error('invalid Stripe invoice response');
+  }
+  const totalJpy = stripeInvoiceInteger(invoice.total);
+  if (invoice.status !== 'paid' || invoice.currency !== 'jpy' || totalJpy <= 0) return;
+  const amountRemaining = stripeInvoiceInteger(invoice.amount_remaining ?? 0);
+  if (amountRemaining < 0) throw new Error('invalid Stripe invoice amount remaining');
+  if (amountRemaining > 0) return;
+
+  const embeddedLines = readInvoicePage(invoice.lines, new Set());
+  const lineRecords = embeddedLines.hasMore
+    ? await listInvoiceItems((params) => deps.stripe.invoices.listLineItems(invoiceId, params))
+    : embeddedLines.data;
+  const cashJpy = await invoiceCashJpy(invoiceId, deps.stripe);
+  const lines = paidInvoiceAiLines(aiPriceIds, lineRecords, invoiceId, BigInt(totalJpy), cashJpy);
   if (lines.length === 0) return;
   const createdAt = new Date().toISOString();
   for (const line of lines) {
@@ -1357,14 +1298,14 @@ async function applyWebhookEvent(
           customerId: parsed.customerId,
         }, deps, env);
       }
-      if (!parsed.paid) return;
+      if (parsed.paidInvoiceId === null) return;
       const user = persisted?.user ??
         (parsed.subscriptionId === null && parsed.customerId
           ? await deps.store.findByStripeCustomerId(parsed.customerId)
           : null);
       if (!user) return;
       const aiPriceIds = persisted?.aiPriceIds ?? priceConfiguration(env).aiPriceIds;
-      await recordPaidInvoiceAiBudget(env, user.userId, parsed.invoice, aiPriceIds, deps);
+      await recordPaidInvoiceAiBudget(env, user.userId, parsed.paidInvoiceId, aiPriceIds, deps);
       return;
     }
   }
@@ -1713,6 +1654,7 @@ export function createBillingHandler(deps: BillingDependencies): BillingHandler 
 function stripeClientFor(env: Env): StripeLikeClient {
   if (!isNonEmptyString(env.STRIPE_SECRET_KEY)) throw new BillingConfigurationError('stripe secret key is not configured');
   return new Stripe(env.STRIPE_SECRET_KEY, {
+    apiVersion: '2026-11-18.endive',
     httpClient: Stripe.createFetchHttpClient(),
   });
 }
