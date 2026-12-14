@@ -120,16 +120,18 @@ export interface ManifestEntry {
   /** 平文のsha256(hex)。差分検出用（マニフェスト自体が暗号化されるので平文ハッシュを持ってよい） */
   sha256: string;
   uploadedAt: string; // ISO8601
-  /** ローカルから消えたファイルの猶予期間マーカー。猶予(N日)を過ぎたらR2から削除 */
+  /** ローカルから消えたファイルの削除猶予の起点。未検証の間は経過時間を0として扱う。 */
   missingSince?: string; // ISO8601
+  /** 記録時にサーバー時刻を取得できなかった印。取得できる次の同期で missingSince を付け直す。 */
+  missingSinceUnverified?: true;
   /**
-   * 過去版（世代保持が有効なときだけ）。新しい順。各版は**不変**のobjectKey（版ごとにランダム生成）で保存され、
-   * 上書きされない。`supersededAt` から `retentionDays` 日を過ぎた版は、マニフェスト確定後にR2から削除する。
+   * 過去版を新しい順に並べる。各版は不変の objectKey（版ごとにランダム生成）で保存する。
+   * 検証済みの `supersededAt` から保持期間（最低24時間）が過ぎた版は、削除待ちに移す。
    */
   versions?: ManifestVersion[];
 }
 
-/** 保持できる世代期間（日）。0 = 最新版のみ（同期型・既定）。7 = 変更/削除したファイルの旧版を7日間保持（オプション） */
+/** 世代保持の設定（日）。0 = 置き換えた版を24時間保持（既定）。7 = 置き換えた版を7日間保持（オプション）。 */
 export const RETENTION_DAYS_OPTIONS = [0, 7] as const;
 export type RetentionDays = (typeof RETENTION_DAYS_OPTIONS)[number];
 
@@ -140,23 +142,35 @@ export interface ManifestVersion {
   /** 平文のsha256(hex)。復元時の照合用 */
   sha256: string;
   uploadedAt: string; //   ISO8601
-  /** この版が最新でなくなった（更新された/削除が確定した）時刻。保持期限の起点 */
+  /** この版を置き換えた時刻。検証済みの場合に保持期限の起点として使う。 */
   supersededAt: string; // ISO8601
+  /** 記録時にサーバー時刻を取得できなかった印。取得できる次の同期で supersededAt を付け直す。 */
+  supersededAtUnverified?: true;
+}
+
+export interface PendingDelete {
+  key: string;
+  /** v1/v2 から移行したキーではパスと内容が不明。 */
+  path?: string;
+  sha256?: string;
+  enqueuedAt: string; // ISO8601
+  /** 時刻を信頼できなかった印。信頼できる次の同期で起点を付け直す。 */
+  enqueuedAtUnverified?: true;
 }
 
 export interface Manifest {
-  version: 1;
+  /** 暗号化マニフェストの形式。1〜4 を読み込み、書き込みは 4 を使う。 */
+  version: 1 | 2 | 3 | 4;
   generatedAt: string; // ISO8601
-  /** 世代保持の設定。端末間で共有するためマニフェストに持つ。省略 = 0（最新版のみ） */
+  /** 端末間で共有する世代保持の設定。省略時は 0（置き換えた版は24時間保持）。 */
   retentionDays?: RetentionDays;
   entries: Record<string, ManifestEntry>; // key = path
   /**
-   * マニフェストから外れたが、R2側の削除（commit の `deleted`）がまだ確認できていない objectKey。
-   * **世代の確定（マニフェストのCAS）と同じ書き込みで記録する**ので、クライアントがCAS直後に落ちても、
-   * 次回の同期（どの端末でも）がここから削除を再送できる。`entries`/`versions` から参照されているキーは送らない。
-   * 削除の commit が成功したら、次のマニフェスト更新でこのリストから外す。サーバー側の削除は冪等。
+   * 参照を外す CAS と同時に記録し、救済猶予の後で物理削除する。
+   * v1/v2 の文字列配列は読み込み時にこの形式へ正規化する。
+   * 削除成功を確認したキーは、次のマニフェスト公開で外す。
    */
-  pendingDeleted?: string[];
+  pendingDeleted?: PendingDelete[];
 }
 
 /** マニフェストはこのオブジェクトキーに暗号化(encryptJson)して保存する */
@@ -346,6 +360,8 @@ export interface DownloadUrlsResponse {
   urls: Array<{ objectKey: string; url: string; expiresAt: string }>;
   /** 現在のマニフェスト版数。未作成は 0。マニフェストを更新するときは「読んだ時点のこの値」を commit の baseVersion に使う */
   manifestVersion: number;
+  /** サーバーが応答を生成した時刻（ISO8601）。クライアントは保持期限の判定基準に使う。古いサーバーでは省略される */
+  serverTime?: string;
 }
 /** アップロード完了/削除の確定。サーバーはR2にHEADして実サイズで使用量を更新する（クライアント申告を信用しない） */
 export interface CommitRequest {

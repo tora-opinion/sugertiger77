@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -17,7 +17,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     async lstat(...args: Parameters<typeof actual.lstat>) {
       if (fsTestControls.lstatDirectories.has(String(args[0]))) {
-        return { isSymbolicLink: () => false } as Awaited<ReturnType<typeof actual.lstat>>;
+        return { isDirectory: () => true, isFile: () => false } as Awaited<ReturnType<typeof actual.lstat>>;
       }
       return actual.lstat(...args);
     },
@@ -310,6 +310,8 @@ function createFakeServer(): FakeServer {
       downloadRequests.push(request.objectKeys);
       return jsonResponse({
         manifestVersion,
+        manifestDeletionEpoch: 0,
+        serverTime: new Date().toISOString(),
         urls: request.objectKeys.flatMap((key) => objects.has(key)
           ? [{ objectKey: key, url: `${base}objects/${encodeURIComponent(key)}`, expiresAt: new Date(Date.now() + 60_000).toISOString() }]
           : []),
@@ -471,6 +473,52 @@ async function listFiles(directory: string): Promise<string[]> {
 }
 
 describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
+  it.each(['missing', 'unreadable', 'symlink'] as const)('protects a tombstone while its configured root is %s', async (rootState) => {
+    let unreadableRoot: string | undefined;
+    const scan: NonNullable<VaultServiceDeps['scan']> = async function* (roots, options) {
+      if (unreadableRoot) {
+        options.onError?.(unreadableRoot, new Error('simulated directory read error'));
+      } else {
+        yield* coreScan(roots, options);
+      }
+    };
+    const f = await fixture(scan);
+    await authenticate(f);
+    await configureScanRoot(f, { include: ['**/returning.jpg'] });
+    const source = await writeSource(f, 'returning.jpg', 'content from removable storage');
+    expect(await f.service.backup()).toMatchObject({ uploaded: 1, failed: [] });
+    const { entries, ...manifest } = await currentManifest(f);
+    const { objectKey, sha256 } = Object.values(entries)[0]!;
+    const tombstone = {
+      key: objectKey, path: Object.keys(entries)[0]!, sha256,
+      enqueuedAt: new Date(Date.now() - 8 * 86_400_000).toISOString(),
+    };
+    f.server.seedManifest(await vaultCrypto.encryptJson(await masterKey(f), {
+      ...manifest, entries: {}, pendingDeleted: [tombstone],
+    }));
+
+    const disconnected = join(f.root, 'disconnected');
+    if (rootState === 'unreadable') {
+      unreadableRoot = f.scanRoot;
+    } else {
+      await rename(f.scanRoot, disconnected);
+      if (rootState === 'symlink') await symlink(disconnected, f.scanRoot, process.platform === 'win32' ? 'junction' : 'dir');
+    }
+    expect(await f.service.backup()).toMatchObject({ uploaded: 0, failed: [] });
+    expect((await currentManifest(f)).pendingDeleted).toEqual([tombstone]);
+    expect(f.server.objects.has(objectKey)).toBe(true);
+
+    unreadableRoot = undefined;
+    if (rootState === 'symlink') await rm(f.scanRoot);
+    if (rootState !== 'unreadable') await rename(disconnected, f.scanRoot);
+    expect(await readFile(source, 'utf8')).toBe('content from removable storage');
+    expect(await f.service.backup()).toMatchObject({ uploaded: 1, failed: [] });
+    const recovered = await currentManifest(f);
+    expect(recovered.entries[tombstone.path]).toMatchObject({ sha256 });
+    expect(f.server.objects.has(recovered.entries[tombstone.path]!.objectKey)).toBe(true);
+    expect(f.server.objects.has(objectKey)).toBe(false);
+  });
+
   it('normalizes slash-form UNC roots on Windows before syncing missing manifest entries', async () => {
     const uncRoot = '//nas/share/Docs';
     const emptyScan: VaultServiceDeps['scan'] = () => (async function* () {})();

@@ -1,17 +1,19 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
-import { mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { MANIFEST_OBJECT_KEY, MANIFEST_QUOTA_ALLOWANCE_BYTES, MULTIPART_THRESHOLD_BYTES, PLAN_QUOTA_BYTES,
-  type Classification, type CommitRequest } from 'r2-vault-contracts';
+  type Classification, type CommitRequest, type Manifest } from 'r2-vault-contracts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { registerUser } from '../auth/helpers.js';
+import { handleAuth } from '../../src/auth/index.js';
 import { handleStorage } from '../../src/storage/index.js';
 import { bearer, executionContext, makeStorageEnv, readPutBytes } from './helpers.js';
 import { vaultCrypto } from '../../../core/src/crypto/index.js';
 import { createApiClient, createFileStateStore, createSyncEngine, type SyncEngineOptions } from '../../../core/src/sync/index.js';
+import { createVaultService } from '../../../client/src/service.js';
 
 const apiBase = 'https://api.example.test';
 
@@ -71,8 +73,10 @@ async function makeHarness() {
     },
   };
   env.DB = d1 as unknown as typeof env.DB;
-  const { userId, token } = await registerUser(env, 'sqlite-manifest@example.test');
-  const request = (req: Request) => handleStorage(req, env, executionContext());
+  const identity = { email: 'sqlite-manifest@example.test', password: randomBytes(24).toString('base64url') };
+  const { userId, token } = await registerUser(env, identity.email, identity.password);
+  const request = async (req: Request) => await handleStorage(req, env, executionContext())
+    ?? handleAuth(req, env, executionContext());
   const post = async (path: string, body: unknown) => (await request(new Request(`${apiBase}/v1/storage/${path}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...bearer(token) }, body: JSON.stringify(body),
   })))!;
@@ -91,7 +95,7 @@ async function makeHarness() {
   const syncUsage = () => sqlite.prepare('SELECT sync_count FROM sync_usage WHERE user_id = ?').all(userId);
   const usage = () => sqlite.prepare('SELECT bytes_used FROM users WHERE id = ?').get(userId)?.bytes_used;
   const objectUsage = () => sqlite.prepare('SELECT object_key, size FROM object_usage WHERE user_id = ? ORDER BY object_key').all(userId);
-  return { sqlite, d1, bucket, userId, token, request, post, commit, upload, manifest, syncUsage, usage, objectUsage };
+  return { sqlite, d1, bucket, userId, token, identity, request, post, commit, upload, manifest, syncUsage, usage, objectUsage };
 }
 
 async function makeSyncHarness() {
@@ -247,66 +251,66 @@ it.each(['adoption first', 'deletion first'] as const)('fences a stale sync proc
   const statePath = path.join(h.root, 'sync-state.json');
   const stateStore = () => createFileStateStore(statePath);
   const file = await h.file('race.txt', 'Recoverable encrypted backup');
-  const dataCommitted = gate<string>();
+  const beforeAdoption = gate<string>();
   const resumeA = gate<void>();
-  const deleteRequested = gate<number>();
-  const resumeB = gate<void>();
+  let uploadedKey: string | undefined;
   let adoptionStatus: number | undefined;
-  let deleteStatus: number | undefined;
+  let takeoverDeletes = 0;
   const a = h.engine(async (input, init) => {
     const req = new Request(input, init);
     const commit = await commitBody(req);
-    const response = await h.fetch(req);
     if (commit?.uploaded.length) {
-      dataCommitted.resolve(commit.uploaded[0]);
+      uploadedKey = commit.uploaded[0];
+    }
+    if (commit?.manifest) {
+      expect(uploadedKey).toBeDefined();
+      beforeAdoption.resolve(uploadedKey!);
       await resumeA.promise;
     }
+    const response = await h.fetch(req);
     if (commit?.manifest) adoptionStatus = response.status;
     return response;
   }, { stateStore: stateStore() });
   const b = h.engine(async (input, init) => {
     const req = new Request(input, init);
     const commit = await commitBody(req);
-    if (!commit?.deleted.length) return h.fetch(req);
-    deleteRequested.resolve(commit.deleteBaseVersion!);
-    await resumeB.promise;
-    const response = await h.fetch(req);
-    deleteStatus = response.status;
-    return response;
+    if (commit?.deleted.length) takeoverDeletes += 1;
+    return h.fetch(req);
   }, { stateStore: stateStore() });
 
   const runA = a.run([file]);
-  const objectKey = await dataCommitted.promise;
+  const objectKey = await Promise.race([beforeAdoption.promise, runA.then(() => { throw new Error('Adoption did not pause'); })]);
   const r2Key = `u/${h.userId}/${objectKey}`;
   try {
-    expect((await stateStore().load()).unpublishedUploads).toEqual([[objectKey, 'data-commit-pending']]);
+    // Every upload is journaled with its path and content before the data commit.
+    expect((await stateStore().load()).unpublishedUploads).toEqual([[objectKey, expect.objectContaining({
+      path: file.entry.path, sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+    })]]);
     expect(h.objectUsage()).toMatchObject([{ object_key: objectKey }]);
     await expect(b.cleanupPendingUploads()).rejects.toThrow('Sync state is locked');
     const stale = new Date(Date.now() - 601_000);
     await utimes(`${statePath}.lock`, stale, stale);
-    const runB = b.cleanupPendingUploads();
-    expect(await deleteRequested.promise).toBe(0);
+    // A process that takes over the lock keeps a committed upload whose path and content are journaled.
+    await b.cleanupPendingUploads();
+    expect(takeoverDeletes).toBe(0);
+    expect(h.bucket.objects.has(r2Key)).toBe(true);
+    // A request already past the local state save still relies on the server fence.
+    const staleDelete = () => h.post('commit', { uploaded: [], deleted: [objectKey], deleteBaseVersion: 0 });
     if (order === 'adoption first') {
       resumeA.resolve();
-      const result = await runA;
-      expect(result).toMatchObject({ uploaded: 1, failed: [] });
-      expect(result.manifest.entries[file.entry.path].objectKey).toBe(objectKey);
-      expect((await h.post('commit', { uploaded: [], deleted: [objectKey] })).status).toBe(409);
-      resumeB.resolve();
-      await runB;
-      expect([adoptionStatus, deleteStatus]).toEqual([200, 409]);
+      await expect(runA).rejects.toThrow('Sync state lock was lost');
+      expect((await staleDelete()).status).toBe(409);
+      expect(adoptionStatus).toBe(200);
       expect(h.manifest()).toMatchObject({ version: 1 });
       expect(h.syncUsage()).toEqual([{ sync_count: 1 }]);
       expect(h.objectUsage()).toMatchObject([{ object_key: objectKey }]);
       expect(h.bucket.objects.has(r2Key)).toBe(true);
       expect(await b.restore(path.join(h.root, 'restored'))).toEqual({ restored: 1 });
     } else {
-      resumeB.resolve();
-      await runB;
+      expect((await staleDelete()).status).toBe(200);
       resumeA.resolve();
-      const result = await runA;
-      expect(result).toMatchObject({ uploaded: 0, failed: [{ error: expect.stringContaining('objects were deleted') }] });
-      expect([adoptionStatus, deleteStatus]).toEqual([409, 200]);
+      await expect(runA).rejects.toThrow('Sync state lock was lost');
+      expect(adoptionStatus).toBe(409);
       expect(h.manifest()).toBeUndefined();
       expect(h.syncUsage()).toEqual([]);
       expect(h.objectUsage()).toEqual([]);
@@ -314,8 +318,7 @@ it.each(['adoption first', 'deletion first'] as const)('fences a stale sync proc
     }
   } finally {
     resumeA.resolve();
-    resumeB.resolve();
-    await runA;
+    await Promise.allSettled([runA]);
   }
 });
 
@@ -334,7 +337,9 @@ it.each(['resume the original stage', 'reclaim when the stage is missing'] as co
   const pending = persisted.pendingManifest!;
   expect(pending).toMatchObject({ baseVersion: 0, deletionEpoch: 0, stagingKey: expect.stringMatching(/^manifest-/) });
   const [data] = h.objectUsage();
-  expect(persisted.unpublishedUploads).toEqual([[data.object_key, 0]]);
+  expect(persisted.unpublishedUploads).toEqual([[data.object_key, expect.objectContaining({
+    path: file.entry.path, sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+  })]]);
   const size = Number(data.size);
   expect(size).toBeGreaterThan(170);
   h.sqlite.prepare('UPDATE users SET bytes_used = ? WHERE id = ?').run(PLAN_QUOTA_BYTES.free - 170, h.userId);
@@ -348,12 +353,13 @@ it.each(['resume the original stage', 'reclaim when the stage is missing'] as co
   const recovered = await restarted.run([file]);
   expect(recovered).toMatchObject({ uploaded: 1, failed: [] });
   const recoveredKey = recovered.manifest.entries[file.entry.path].objectKey;
+  // The committed upload is journaled with its content, so both recoveries publish the same object.
+  expect(recoveredKey).toBe(data.object_key);
+  expect(h.bucket.objects.has(`u/${h.userId}/${data.object_key}`)).toBe(true);
   if (recovery === 'resume the original stage') {
     expect(h.manifest()).toMatchObject({ version: 1, object_key: pending.stagingKey });
-    expect(recoveredKey).toBe(data.object_key);
   } else {
-    expect(recoveredKey).not.toBe(data.object_key);
-    expect(h.bucket.objects.has(`u/${h.userId}/${data.object_key}`)).toBe(false);
+    expect(h.manifest()).toMatchObject({ version: 1 });
   }
   expect(h.objectUsage()).toEqual([{ object_key: recoveredKey, size }]);
   expect(h.syncUsage()).toEqual([{ sync_count: 1 }]);
@@ -576,3 +582,112 @@ it('preserves manifest download, deletion-only commit and multipart abort after 
   expect(manifest()).toEqual({ version: 1, object_key: firstKey, object_size: 4 });
   expect(syncUsage()).toEqual([{ sync_count: 1 }]);
 });
+
+it.skipIf(process.platform !== 'win32' && process.platform !== 'darwin')(
+  'reclaims only eligible tombstones in the same month after a quota-blocked Free backup uses its sync',
+  async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-03-28T12:00:00Z'));
+      const h = await makeSyncHarness();
+      const scanRoot = path.join(h.root, 'scan');
+      const otherRoot = path.join(h.root, 'other');
+      await mkdir(scanRoot);
+      await mkdir(otherRoot);
+      const eligiblePath = path.join(scanRoot, 'eligible.jpg');
+      const changedPath = path.join(scanRoot, 'changed.jpg');
+      const outsidePath = path.join(otherRoot, 'outside.jpg');
+      const paths = [eligiblePath, changedPath, outsidePath];
+
+      const storageWrites: Array<{ endpoint: string; commit?: FencedCommit }> = [];
+      const transport: typeof globalThis.fetch = async (input, init) => {
+        const req = new Request(input, init);
+        const endpoint = new URL(req.url).pathname;
+        if (req.method === 'PUT' || (endpoint.startsWith('/v1/storage/') && endpoint !== '/v1/storage/download-urls')) {
+          storageWrites.push({ endpoint, commit: await commitBody(req) });
+        }
+        return h.fetch(req);
+      };
+      const secrets = new Map<string, Uint8Array>([['session-token', new TextEncoder().encode(h.token)]]);
+      const makeService = (name: string) => createVaultService({
+        dataDir: path.join(h.root, name),
+        defaultApiUrl: apiBase, homeDir: h.root, fetch: transport,
+        secrets: {
+          async get(key) { return secrets.get(key) ?? null; },
+          async set(key, value) { secrets.set(key, value); },
+          async delete(key) { secrets.delete(key); },
+        },
+      });
+      const service = makeService('client');
+      await service.updateConfig({ roots: [scanRoot, otherRoot], include: ['**/*.jpg'] });
+      const { recoveryPhrase } = await service.beginKeySetup();
+      await service.confirmRecoveryPhrase(recoveryPhrase);
+      const manifestKey = vaultCrypto.masterKeyFromPhrase(recoveryPhrase);
+      async function readPublished() {
+        const urls = await h.post('download-urls', { objectKeys: [MANIFEST_OBJECT_KEY] });
+        const { urls: [{ url }] } = await urls.json() as { urls: [{ url: string }] };
+        const blob = new Uint8Array(await (await h.fetch(url)).arrayBuffer());
+        return vaultCrypto.decryptJson<Manifest>(manifestKey, blob);
+      }
+      for (const filePath of paths) await writeFile(filePath, 'original fixture contents');
+      h.sqlite.prepare("UPDATE users SET plan = 'pro' WHERE id = ?").run(h.userId);
+      expect(await service.backup()).toMatchObject({ uploaded: 3, failed: [] });
+      const original = await readPublished();
+      vi.setSystemTime(new Date('2026-03-29T12:00:00Z'));
+      for (const filePath of paths) await writeFile(filePath, 'current fixture contents');
+      expect(await service.backup()).toMatchObject({ uploaded: 3, failed: [] });
+
+      vi.setSystemTime(new Date('2026-04-01T12:00:00Z'));
+      // SQLite's 'now' uses the real clock, so move the setup syncs to the previous test month.
+      h.sqlite.prepare("UPDATE sync_usage SET month_key = '2026-03' WHERE user_id = ?").run(h.userId);
+      h.sqlite.prepare("UPDATE users SET plan = 'free', bytes_used = ? WHERE id = ?").run(PLAN_QUOTA_BYTES.free, h.userId);
+      const newPath = path.join(scanRoot, 'new.jpg');
+      await writeFile(newPath, 'new fixture contents');
+      expect(await service.backup()).toMatchObject({ uploaded: 0, failed: [{ path: newPath }] });
+      const manifest = h.manifest();
+      const published = await readPublished();
+      expect(published.pendingDeleted?.map(({ path }) => path).sort()).toEqual([...paths].sort());
+      const before = await service.getAccount();
+      expect(before.limits).toMatchObject({ monthlySyncLimit: 1, syncsUsedThisMonth: 1 });
+      const keyOf = (filePath: string) => original.entries[filePath]!.objectKey;
+      const oldObjectSize = h.bucket.objects.get(`u/${h.userId}/${keyOf(eligiblePath)}`)!.size;
+
+      await service.updateConfig({ roots: [scanRoot] });
+      await writeFile(changedPath, 'local contents absent from the published manifest');
+      storageWrites.length = 0;
+      vi.setSystemTime(new Date('2026-04-07T12:00:00Z'));
+      await service.signIn(h.identity);
+      await expect(service.backup()).rejects.toMatchObject({ code: 'sync_limit_exceeded' });
+      expect(storageWrites).toEqual([]);
+      expect(h.usage()).toBe(before.usage.bytesUsed);
+
+      vi.setSystemTime(new Date('2026-04-08T12:00:01Z'));
+      await expect(service.backup()).rejects.toMatchObject({ code: 'sync_limit_exceeded' });
+      const cleanup = { endpoint: '/v1/storage/commit', commit: {
+        uploaded: [], deleted: [keyOf(eligiblePath)], deleteBaseVersion: 3,
+      } };
+      expect(storageWrites).toEqual([cleanup]);
+      expect(h.bucket.objects.has(`u/${h.userId}/${keyOf(eligiblePath)}`)).toBe(false);
+      for (const filePath of [changedPath, outsidePath]) {
+        expect(h.bucket.objects.has(`u/${h.userId}/${keyOf(filePath)}`)).toBe(true);
+      }
+      for (const { objectKey } of Object.values(published.entries)) {
+        expect(h.bucket.objects.has(`u/${h.userId}/${objectKey}`)).toBe(true);
+      }
+      const after = await service.getAccount();
+      expect(after.usage.bytesUsed).toBe(before.usage.bytesUsed - oldObjectSize);
+      expect(after.limits.syncsUsedThisMonth).toBe(1);
+      expect(h.manifest()).toEqual(manifest);
+
+      const fresh = makeService('fresh-client');
+      await fresh.updateConfig({ roots: [scanRoot], include: ['**/*.jpg'] });
+      await expect(fresh.backup()).rejects.toMatchObject({ code: 'sync_limit_exceeded' });
+      expect(storageWrites).toEqual([cleanup, cleanup]);
+      expect(h.usage()).toBe(after.usage.bytesUsed);
+      expect(h.manifest()).toEqual(manifest);
+      expect((await fresh.getAccount()).limits.syncsUsedThisMonth).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);

@@ -529,6 +529,7 @@ async function handleDownloadUrls(req: Request, env: Env): Promise<Response> {
     urls: resolved.filter((item): item is NonNullable<typeof item> => item !== null),
     manifestVersion: manifestState.version,
     manifestDeletionEpoch: manifestState.manifest_deletion_epoch,
+    serverTime: new Date().toISOString(),
   });
 }
 

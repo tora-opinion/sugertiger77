@@ -13,6 +13,25 @@ import {
 
 const API_BASE = 'https://api.example.test';
 
+/**
+ * The worker computes `serverTime` in the download-urls response from the real system clock
+ * (`new Date().toISOString()`), but E2E tests drive their own fake, jumpable clock via the sync
+ * engine's `now` option for deterministic retention/grace assertions. Rewrite just that one
+ * field in-flight so the client's clock-skew guard sees no skew and the sync engine's
+ * server-based `now()` lines up with the test's fake clock, without faking global time (which
+ * would also perturb unrelated auth/timestamp logic that legitimately depends on the real clock).
+ */
+export function withFakeServerTime(fetchImpl: typeof fetch, getNow: () => Date): typeof fetch {
+  return async (input, init) => {
+    const response = await fetchImpl(input, init);
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (!response.ok || !url.includes('/v1/storage/download-urls')) return response;
+    const body = await response.json();
+    if (isRecord(body) && typeof body.serverTime === 'string') body.serverTime = getNow().toISOString();
+    return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
+  };
+}
+
 type FakeLlmCache = {
   verdict: string;
   confidence: number;

@@ -789,18 +789,27 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     scope: { scannedRoots: string[]; unreadable: string[] };
   }> {
     const roots = config.roots === 'all' ? await listScanRoots(platform) : config.roots;
-    const scannedRoots: string[] = [];
+    const scannedRoots = new Set<string>();
+    const unreadable = new Set<string>();
+    const protectPath = (path: string): void => {
+      const normalized = normalizePathForPlatform(path, platform);
+      scannedRoots.delete(normalized);
+      unreadable.add(normalized);
+    };
     for (const root of roots) {
       if (signal?.aborted) throw cancelledError();
       try {
         const rootInfo = await lstat(root);
-        if (!rootInfo.isSymbolicLink()) scannedRoots.push(normalizePathForPlatform(root, platform));
+        if (rootInfo.isFile() || rootInfo.isDirectory()) {
+          scannedRoots.add(normalizePathForPlatform(root, platform));
+        } else {
+          protectPath(root);
+        }
       } catch {
-        // A missing or inaccessible root is deliberately outside the scan scope.
+        protectPath(root);
       }
     }
     if (signal?.aborted) throw cancelledError();
-    const unreadable: string[] = [];
     const llm = account.limits.llmEnabled ? createApiClient({
       baseUrl: config.apiUrl,
       token,
@@ -840,9 +849,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         verdicts[classification.verdict] += 1;
         if (classification.verdict === 'skip') {
           skipReasons.set(classification.reason, (skipReasons.get(classification.reason) ?? 0) + 1);
-        } else {
-          candidates.push({ entry, classification });
         }
+        candidates.push({ entry, classification });
         if (classification.verdict === 'review') {
           largestReview.push({ path: entry.path, size: entry.size });
           largestReview.sort((left, right) => right.size - left.size || left.path.localeCompare(right.path));
@@ -857,10 +865,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       const scanOptions = {
         platform,
         signal,
-        onError: (path: string) => unreadable.push(normalizePathForPlatform(path, platform)),
-        onSkip: (path: string, reason: 'symlink' | 'pruned') => {
-          if (reason === 'symlink') unreadable.push(normalizePathForPlatform(path, platform));
-        },
+        onError: protectPath,
+        onSkip: protectPath,
       };
       for await (const entry of scanFiles(roots, scanOptions)) {
         if (signal?.aborted) throw cancelledError();
@@ -875,7 +881,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     }
     if (signal?.aborted) throw cancelledError();
     await classifyBatch();
-    return { candidates, scanned, verdicts, skipReasons, largestReview, scope: { scannedRoots, unreadable } };
+    return { candidates, scanned, verdicts, skipReasons, largestReview, scope: { scannedRoots: [...scannedRoots], unreadable: [...unreadable] } };
   }
 
   function createEngine(
@@ -1190,8 +1196,10 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         const syncLimitGuard = { reached: hasReachedMonthlySyncLimit(credentials.account) };
         const engine = createEngine(credentials.token, credentials.key, credentials.userId, config, retentionDaysExplicit, opts?.signal, syncLimitGuard);
         if (syncLimitGuard.reached) {
-          // The existing journal can be recovered without scanning or consuming a sync.
-          await engine.cleanupPendingUploads().catch(() => undefined);
+          await engine.cleanupAfterSyncLimit(() => makeCandidates(config, opts?.signal, report, credentials), opts?.signal)
+            .catch((error: unknown) => {
+              if (opts?.signal?.aborted || isAbortError(error)) throw error;
+            });
           if (opts?.signal?.aborted) throw cancelledError();
           throw new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
         }
@@ -1202,7 +1210,11 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         try {
           coreResult = await engine.run(collected.candidates, (done, total, path) => {
             report({ phase: 'upload', done, total, path });
-          }, { scope: collected.scope });
+          }, {
+            scope: collected.scope,
+            deferMaintenancePublication: credentials.account.plan === 'free'
+              && credentials.account.limits.monthlySyncLimit !== null,
+          });
         } catch (error) {
           if (syncLimitGuard.reached) throw new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
           throw apiErrorToService(error);

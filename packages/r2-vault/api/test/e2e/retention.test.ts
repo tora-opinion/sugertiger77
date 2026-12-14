@@ -1,11 +1,11 @@
 import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MANIFEST_OBJECT_KEY, type Classification, type Manifest } from 'r2-vault-contracts';
 import { vaultCrypto } from '../../../core/src/crypto/index.js';
 import { createApiClient, createSyncEngine } from '../../../core/src/sync/index.js';
-import { activateSubscription, makeRouterHarness, registerAndLogin, signedUrlFetch } from './helpers.js';
+import { activateSubscription, makeRouterHarness, registerAndLogin, signedUrlFetch, withFakeServerTime } from './helpers.js';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -24,12 +24,11 @@ it('keeps a superseded version for seven days, restores it as of an earlier time
   const updateTime = new Date(initialTime.getTime() + DAY_MS);
   let currentTime = initialTime;
   const key = vaultCrypto.masterKeyFromPhrase(vaultCrypto.generateRecoveryPhrase());
-  const e2eDirectory = path.dirname(fileURLToPath(import.meta.url));
   const api = createApiClient({
     baseUrl: 'https://api.example.test',
     token,
-    homeDir: e2eDirectory,
-    fetch: harness.apiFetch,
+    homeDir: tmpdir(),
+    fetch: withFakeServerTime(harness.apiFetch, () => currentTime),
     sleep: async () => undefined,
   });
   const fetchSigned = signedUrlFetch(harness);
@@ -40,9 +39,10 @@ it('keeps a superseded version for seven days, restores it as of an earlier time
     fetch: fetchSigned,
     retentionDays: 7,
     now: () => currentTime,
+    monotonicNow: () => 0,
   });
 
-  const tempRoot = await mkdtemp(path.join(e2eDirectory, '.tmp-r2-vault-retention-'));
+  const tempRoot = await mkdtemp(path.join(tmpdir(), 'r2-vault-retention-e2e-'));
   const basename = 'retention-fixture.txt';
   const sourcePath = path.join(tempRoot, basename);
   const classification: Classification = {
@@ -124,9 +124,21 @@ it('keeps a superseded version for seven days, restores it as of an earlier time
     expect(manifestResponse.ok).toBe(true);
     const encryptedManifest = new Uint8Array(await manifestResponse.arrayBuffer());
     const manifest = await vaultCrypto.decryptJson<Manifest>(key, encryptedManifest);
+    expect(manifest.version).toBe(4);
     expect(manifest.entries[sourcePath].objectKey).toBe(v2.objectKey);
     expect(manifest.entries[sourcePath].versions ?? []).toEqual([]);
+    // The pruned version waits out the rescue window before physical deletion.
+    expect(manifest.pendingDeleted?.map(({ key, path: pendingPath }) => [key, pendingPath])).toEqual([[v1.objectKey, sourcePath]]);
+    expect(harness.bucket.objects.has(v1R2Key)).toBe(true);
+
+    currentTime = new Date(currentTime.getTime() + 7 * DAY_MS + 1);
+    const reclaimed = await engine.run(v2Candidates, undefined, { scope: { scannedRoots: [tempRoot], unreadable: [] } });
+    expect(reclaimed.failed).toEqual([]);
     expect(harness.bucket.objects.has(v1R2Key)).toBe(false);
+    // The acknowledged delete leaves the queue on the next sync, even with no file changes.
+    const folded = await engine.run(v2Candidates);
+    expect(folded.failed).toEqual([]);
+    expect(folded.manifest.pendingDeleted ?? []).toEqual([]);
     expect(harness.objectBytes.has(v1R2Key)).toBe(false);
     expect(harness.bucket.objects.has(v2R2Key)).toBe(true);
     expect(harness.objectBytes.has(v2R2Key)).toBe(true);

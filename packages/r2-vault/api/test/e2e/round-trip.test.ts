@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AI_ADDON_MONTHLY_BUDGET_MICROUSD,
@@ -25,6 +25,7 @@ import {
   registerAndLogin,
   responseRecord,
   signedUrlFetch,
+  withFakeServerTime,
   type RouterHarness,
 } from './helpers.js';
 
@@ -78,6 +79,7 @@ vi.mock('stripe', () => ({
 const platform: Platform = process.platform === 'darwin' ? 'darwin' : 'win32';
 const fixedTime = new Date('2026-01-02T03:04:05.000Z');
 const API_BASE = 'https://api.example.test';
+const classifierFixtureUser = 'r2-vault-fixture-user';
 
 beforeEach(() => {
   stripeState.calls.length = 0;
@@ -97,8 +99,7 @@ function pathLeaf(value: string): string {
 }
 
 async function makeTempRoot(): Promise<string> {
-  const e2eDirectory = path.dirname(fileURLToPath(import.meta.url));
-  return mkdtemp(path.join(e2eDirectory, '.tmp-r2-vault-e2e-'));
+  return mkdtemp(path.join(tmpdir(), 'r2-vault-e2e-'));
 }
 
 async function writeFixture(root: string, relativePath: string, contents: Uint8Array | string): Promise<FileEntry> {
@@ -113,6 +114,13 @@ async function scanEntries(root: string): Promise<FileEntry[]> {
   const entries: FileEntry[] = [];
   for await (const entry of scan([root], { platform })) entries.push(entry);
   return entries;
+}
+
+async function classifyScannedEntries(classifier: ReturnType<typeof createClassifier>, root: string, entries: FileEntry[]): Promise<Classification[]> {
+  // Give the classifier an ordinary project path while the sync reads real files under tmpdir().
+  const project = path.join(path.parse(root).root, 'Users', classifierFixtureUser, 'workspace');
+  const classified = await classifier.classify(entries.map((entry) => ({ ...entry, path: path.join(project, path.relative(root, entry.path)) })));
+  return classified.map((classification, index) => ({ ...classification, path: entries[index]!.path }));
 }
 
 function toCandidates(entries: FileEntry[], verdict: 'keep' | 'review' = 'keep'):
@@ -130,12 +138,17 @@ function toCandidates(entries: FileEntry[], verdict: 'keep' | 'review' = 'keep')
   }));
 }
 
-function makeApi(harness: RouterHarness, token: string, homeDir = 'C:\\Users\\Alice'): ReturnType<typeof createApiClient> {
+function makeApi(
+  harness: RouterHarness,
+  token: string,
+  homeDir = 'C:\\Users\\Alice',
+  now: () => Date = () => fixedTime,
+): ReturnType<typeof createApiClient> {
   return createApiClient({
     baseUrl: API_BASE,
     token,
     homeDir,
-    fetch: harness.apiFetch,
+    fetch: withFakeServerTime(harness.apiFetch, now),
     sleep: async () => undefined,
   });
 }
@@ -146,12 +159,14 @@ function makeEngine(
   key: Uint8Array,
   options: { now?: () => Date; graceDays?: number; multipart?: boolean } = {},
 ): ReturnType<typeof createSyncEngine> {
+  const now = options.now ?? (() => fixedTime);
   return createSyncEngine({
-    api: makeApi(harness, token),
+    api: makeApi(harness, token, undefined, now),
     crypto: vaultCrypto,
     key,
     fetch: signedUrlFetch(harness),
-    now: options.now ?? (() => fixedTime),
+    now,
+    monotonicNow: () => 0,
     graceDays: options.graceDays,
     ...(options.multipart ? {
       multipartThresholdBytes: 1,
@@ -238,7 +253,7 @@ describe('real router + core end-to-end round trips', () => {
       expect(entries.map((entry) => pathLeaf(entry.path))).not.toContain('index.js');
       expect(entries).toHaveLength(4);
       const classifier = createClassifier({ platform, homeDir: path.join(tempRoot, 'unrelated-home') });
-      const classifications = await classifier.classify(entries);
+      const classifications = await classifyScannedEntries(classifier, source, entries);
       const byPath = new Map(classifications.map((classification) => [pathLeaf(classification.path), classification]));
       expect(byPath.get('trip-photo.jpg')?.verdict).toBe('keep');
       expect(byPath.get('meeting-notes.txt')?.verdict).toBe('review');
@@ -344,6 +359,15 @@ describe('real router + core end-to-end round trips', () => {
       currentTime = new Date(currentTime.getTime() + 24 * 60 * 60 * 1000 + 1);
       const expired = await engine.run(toCandidates(afterDeleteEntries));
       expect(expired.manifest.entries[twoPath]).toBeUndefined();
+      // The expired entry becomes a tombstone; its object outlives the 7-day rescue window.
+      expect(expired.manifest.pendingDeleted?.map(({ key }) => key)).toContain(twoObjectKey);
+      expect(harness.objectBytes.has(twoR2Key)).toBe(true);
+
+      currentTime = new Date(currentTime.getTime() + 7 * 24 * 60 * 60 * 1000 + 1);
+      const reclaimed = await engine.run(toCandidates(afterDeleteEntries), undefined, {
+        scope: { scannedRoots: [source], unreadable: [] },
+      });
+      expect(reclaimed.failed).toEqual([]);
       expect(harness.objectBytes.has(twoR2Key)).toBe(false);
       expect(harness.bucket.objects.has(twoR2Key)).toBe(false);
     } finally {
@@ -386,7 +410,7 @@ describe('real router + core end-to-end round trips', () => {
 
       const actual = await writeFixture(source, 'Project/analysis-private-report.zxq', 'PRIVATE_CONTENT_FIXTURE');
       const actualEntries = await scanEntries(source);
-      const classifications = await classifier.classify(actualEntries);
+      const classifications = await classifyScannedEntries(classifier, source, actualEntries);
       expect(classifications[0]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
       expect(openAiRequests).toHaveLength(2);
       for (const call of openAiRequests) {
@@ -406,15 +430,12 @@ describe('real router + core end-to-end round trips', () => {
       const secondProjected = recordObject(JSON.parse(recordString(secondRecord, 'input')) as unknown, 'second projected LLM input');
       const secondItems = recordArray(secondProjected, 'items');
       const actualParentDir = recordString(recordObject(secondItems[0], 'actual LLM item'), 'parentDir');
-      // 一時ディレクトリはホーム(偽のAlice)の外。ホーム外はドライブ文字・ルートを落とした相対形で送られる。
+      // 分類用のパスはホーム(偽のAlice)の外。ドライブ文字・ルート・別ユーザー名を除いて送られる。
       expect(actualParentDir).not.toMatch(/^([A-Za-z]:|[\\/])/);
       expect(actualParentDir).not.toContain('\\');
       expect(actualParentDir.endsWith('Project')).toBe(true);
-      const userMatch = /(?:^|[\\/])(?:Users|home)[\\/]([^\\/]+)/i.exec(actual.path);
-      if (userMatch) {
-        expect(actualParentDir).not.toContain(userMatch[1]!);
-        expect(openAiRequests[1]!.body).not.toContain(userMatch[1]!);
-      }
+      expect(actualParentDir).not.toContain(classifierFixtureUser);
+      expect(openAiRequests[1]!.body).not.toContain(classifierFixtureUser);
 
       const engine = createSyncEngine({
         api,
