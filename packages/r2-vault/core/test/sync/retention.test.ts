@@ -270,7 +270,7 @@ describe('sync retention', () => {
     expect(await readFile(f.restoredPath(dest, next.entry.path), 'utf8')).toBe('replacement');
 
     const changed = await f.file('new.txt', 'new backup');
-    expect((await restarted.run([next, changed])).manifest.pendingDeleted).toBeUndefined();
+    expect((await f.engine({ stateStore }).run([next, changed])).manifest.pendingDeleted).toBeUndefined();
     expect(f.storage.version).toBe(4);
   });
 
@@ -298,6 +298,110 @@ describe('sync retention', () => {
       .toEqual([keys.slice(0, 500), keys.slice(500)]);
     expect((await f.engine().run([file])).manifest.pendingDeleted).toEqual(initial.manifest.pendingDeleted);
     expect(f.commits.filter(({ deleted }) => deleted.includes(keys[500]!))).toHaveLength(2);
+  });
+
+  it.each(['PUT', 'data commit', 'manifest commit'] as const)(
+    'preserves the pending backup when rescue fails at %s and deletes it after a successful retry', async (step) => {
+      const f = await fixture();
+      const local = await f.file('pending-rescue.txt', 'still on this device');
+      const baseline = (await f.engine().run([local])).manifest;
+      const oldKey = baseline.entries[local.entry.path]!.objectKey;
+      const remote = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
+      f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
+      f.storage.version += 1;
+
+      let failing = true;
+      const stateStore = createMemoryStateStore();
+      const sync = f.engine({
+        stateStore,
+        fetch: async (input, init) => {
+          if (failing && step === 'PUT' && init?.method === 'PUT') return new Response(null, { status: 503 });
+          return f.fetch(input, init);
+        },
+        api: { ...f.api, async commit(uploaded, deleted, manifest, deleteBaseVersion) {
+          if (failing && ((step === 'data commit' && uploaded.length > 0) || (step === 'manifest commit' && manifest))) {
+            throw new Error('Rescue commit unavailable');
+          }
+          return f.api.commit(uploaded, deleted, manifest, deleteBaseVersion);
+        } },
+      });
+      const failed = await sync.run([local]);
+      expect(failed.uploaded).toBe(0);
+      expect(failed.failed.some(({ path: failedPath }) => failedPath === (step === 'manifest commit' ? MANIFEST_OBJECT_KEY : local.entry.path))).toBe(true);
+      expect(await vaultCrypto.decryptJson(f.key, f.objects.get(MANIFEST_OBJECT_KEY)!)).toEqual(remote);
+      expect(f.objects.has(oldKey)).toBe(true);
+      expect(f.commits.flatMap(({ deleted }) => deleted)).not.toContain(oldKey);
+
+      failing = false;
+      const recovered = await f.engine({ stateStore }).run([local]);
+      expect(recovered.failed).toEqual([]);
+      expect(recovered.uploaded).toBe(1);
+      expect(recovered.manifest.entries[local.entry.path]?.objectKey).not.toBe(oldKey);
+      expect(f.events.slice(-2)).toEqual(['manifest-applied', 'deleted']);
+      expect(f.commits.at(-1)?.deleted).toEqual([oldKey]);
+      expect(f.objects.has(oldKey)).toBe(false);
+
+      const dest = path.join(f.root, 'restore-pending-rescue');
+      expect(await sync.restore(dest)).toEqual({ restored: 1 });
+      expect(await readFile(f.restoredPath(dest, local.entry.path), 'utf8')).toBe('still on this device');
+    },
+  );
+
+  it('keeps a pending backup even when journal cleanup and an unrelated publication succeed', async () => {
+    const f = await fixture();
+    const local = await f.file('partial-rescue.txt', 'still on this device');
+    const baseline = (await f.engine().run([local])).manifest;
+    const oldKey = baseline.entries[local.entry.path]!.objectKey;
+    const peer = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, peer)));
+    f.storage.version += 1;
+    const stateStore = createMemoryStateStore({
+      version: 1, knownPaths: [local.entry.path], updatedAt: f.clock.date.toISOString(), unpublishedUploads: [[oldKey, null]],
+    });
+    const other = await f.file('partial-rescue-other.txt', 'can be saved');
+    const sync = f.engine({ stateStore });
+
+    const result = await sync.run([{ ...local, entry: { ...local.entry, isSymlink: true } }, other]);
+    expect(result.uploaded).toBe(1);
+    expect(result.failed).toEqual([{ path: local.entry.path, error: 'Source is a symlink' }]);
+    expect(result.manifest.entries[other.entry.path]).toBeDefined();
+    expect(result.manifest.pendingDeleted).toEqual([oldKey]);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).not.toContain(oldKey);
+    expect(f.objects.has(oldKey)).toBe(true);
+    expect((await stateStore.load()).unpublishedUploads).toBeUndefined();
+  });
+
+  it('keeps pending backups until the server can fence the delete against the published version', async () => {
+    const f = await fixture();
+    const file = await f.file('unfenced-rescue.txt', 'local backup');
+    const baseline = (await f.engine().run([file])).manifest;
+    const oldKey = baseline.entries[file.entry.path]!.objectKey;
+    const remote = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
+    f.storage.version += 1;
+    const unfenced = f.engine({ api: { ...f.api,
+      async downloadUrls(keys) {
+        const urls = await f.api.downloadUrls(keys);
+        delete urls.manifestDeletionEpoch;
+        return urls;
+      },
+      async commit(uploaded, deleted, manifest, deleteBaseVersion) {
+        // The legacy server accepts publications without a deletion epoch.
+        return f.api.commit(uploaded, deleted, manifest && { ...manifest, deletionEpoch: 0 }, deleteBaseVersion);
+      },
+    } });
+
+    const result = await unfenced.run([file]);
+    expect(result.uploaded).toBe(1);
+    expect(result.failed).toEqual([]);
+    expect(result.manifest.pendingDeleted).toEqual([oldKey]);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    expect(f.objects.has(oldKey)).toBe(true);
+
+    const recovered = await f.engine().run([file]);
+    expect(recovered.failed).toEqual([]);
+    expect(f.commits.at(-1)?.deleted).toEqual([oldKey]);
+    expect(f.objects.has(oldKey)).toBe(false);
   });
 
   it('flushes an existing pending key as soon as the applied manifest drops its last reference', async () => {
@@ -395,6 +499,51 @@ describe('sync retention', () => {
     expect(recovered.manifest.entries[file.entry.path]).toBeDefined();
     expect(attemptedDeletes.slice(pendingDeleted.length)).toEqual(pendingDeleted);
     expect(f.storage.version).toBe(1);
+  });
+
+  it.each([5000, 5001])('protects a rescue target during early recovery of %i pending deletes', async (size) => {
+    const f = await fixture();
+    const file = await f.file('backlogged-rescue.txt', 'old backup still local');
+    const baseline = (await f.engine().run([file])).manifest;
+    const oldKey = baseline.entries[file.entry.path]!.objectKey;
+    const unrelated = Array.from({ length: size - 1 }, (_, index) => `backlog-${index}`);
+    const remote = { ...baseline, entries: {}, pendingDeleted: [oldKey, ...unrelated] };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
+    f.storage.version += 1;
+
+    f.storage.failManifest = true;
+    const sync = f.engine();
+    const failed = await sync.run([file]);
+    expect(failed.uploaded).toBe(0);
+    expect(failed.failed).toEqual([{ path: MANIFEST_OBJECT_KEY, error: 'Manifest save failed: Manifest commit unavailable' }]);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual(unrelated);
+    expect(f.objects.has(oldKey)).toBe(true);
+
+    f.storage.failManifest = false;
+    const recovered = await sync.run([file]);
+    expect(recovered.failed).toEqual([]);
+    expect(recovered.uploaded).toBe(1);
+    expect(recovered.manifest.pendingDeleted).toEqual([oldKey]);
+    expect(f.events.slice(-2)).toEqual(['manifest-applied', 'deleted']);
+    expect(f.commits.at(-1)?.deleted).toEqual([oldKey]);
+    expect(f.objects.has(oldKey)).toBe(false);
+  });
+
+  it('keeps the oversized backlog intact when opaque keys could belong to a rescue target', async () => {
+    const f = await fixture();
+    const file = await f.file('opaque-backlog.txt', 'could be in the backlog');
+    const pendingDeleted = Array.from({ length: 5001 }, (_, index) =>
+      Buffer.from(index.toString().padStart(32, '0')).toString('base64url'));
+    const remote: Manifest = { version: 2, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
+    f.storage.version = 1;
+
+    const blocked = await f.engine().run([file]);
+    expect(blocked.warnings).toEqual(['pending-delete-limit']);
+    expect(blocked.manifest.pendingDeleted).toEqual(pendingDeleted);
+    expect(blocked.uploaded).toBe(0);
+    expect(f.putKeys).toEqual([]);
+    expect(f.commits).toEqual([]);
   });
 
   it('stops CAS retries when the competing manifest adds more than 5000 pending deletes', async () => {
@@ -948,6 +1097,7 @@ describe('sync retention', () => {
 
   it.each([
     { remoteContents: 'newer contents B', trigger: true, existingHistory: false, loseReply: false },
+    { remoteContents: 'newer contents B', trigger: false, existingHistory: false, loseReply: false },
     { remoteContents: 'contents A', trigger: false, existingHistory: false, loseReply: false },
     { remoteContents: 'newer contents B', trigger: false, existingHistory: true, loseReply: false },
     { remoteContents: 'newer contents B', trigger: false, existingHistory: false, loseReply: true },
@@ -1033,7 +1183,7 @@ describe('sync retention', () => {
       expect(commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     } else {
       expect(merged.failed).toEqual([]);
-      expect(merged.uploaded).toBe(retained ? 2 : 0);
+      expect(merged.uploaded).toBe(Number(trigger) + Number(retained));
       expect((await state.load()).knownPaths.includes(filePath)).toBe(remoteContents === 'contents A');
     }
 
@@ -1066,6 +1216,47 @@ describe('sync retention', () => {
       expect(f.objects.has(rescueKey)).toBe(false);
       expect(f.objects.has(remoteEntry.objectKey)).toBe(true);
     }
+  });
+
+  it('keeps a peer publication and journals a rescue with no original upload time', async () => {
+    const f = await fixture();
+    const stateStore = createMemoryStateStore();
+    const newer = await f.file('no-rescue-origin.txt', 'newer peer version');
+    const filePath = newer.entry.path;
+    const peer = (await f.engine().run([newer])).manifest;
+    const remoteEntry = peer.entries[filePath]!;
+    const missing = { ...peer, entries: {} };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, missing)));
+    const local = await f.file('no-rescue-origin.txt', 'older local version');
+    const trigger = await f.file('no-rescue-origin-trigger.txt', 'independent upload');
+    const commitStart = f.commits.length;
+    f.storage.conflicts = 1;
+    f.storage.onConflict = async () => {
+      f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, peer)));
+      f.storage.version += 1;
+    };
+
+    const result = await f.engine({ stateStore }).run([local, trigger]);
+    const commits = f.commits.slice(commitStart);
+    const uploads = commits.flatMap(({ uploaded }) => uploaded);
+    const triggerKey = result.manifest.entries[trigger.entry.path]?.objectKey;
+    const rescueKey = uploads.find((key) => key !== triggerKey);
+    expect(uploads).toHaveLength(2);
+    expect(uploads).toContain(triggerKey);
+    expect(rescueKey).toBeDefined();
+    expect(result.uploaded).toBe(1);
+    expect(result.failed).toEqual([{ path: filePath, error: 'Rescue history deferred: original upload time is unavailable' }]);
+    expect(result.manifest.entries[filePath]).toEqual(remoteEntry);
+    const published = await vaultCrypto.decryptJson<Manifest>(f.key, f.objects.get(MANIFEST_OBJECT_KEY)!);
+    expect(published.entries[filePath]).toEqual(remoteEntry);
+    expect(commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    expect(f.objects.has(rescueKey!)).toBe(true);
+    expect((await stateStore.load()).unpublishedUploads).toEqual([[rescueKey, 1]]);
+
+    await f.engine({ stateStore }).cleanupPendingUploads();
+    expect(f.objects.has(rescueKey!)).toBe(false);
+    expect(f.objects.has(remoteEntry.objectKey)).toBe(true);
+    expect((await stateStore.load()).unpublishedUploads).toBeUndefined();
   });
 
   it.each([false, true])('retries a dropped LLM skip and reports it if the source disappears (%s)', async (sourceDisappears) => {

@@ -621,6 +621,7 @@ type SyncClock = { now: () => Date; expiryEnabled: boolean };
 type ManifestUpdate = { manifest: Manifest; changed: boolean; deferred: boolean; backlogBlocked?: true };
 export type RunResult = {
   manifest: Manifest;
+  /** Objects confirmed in the published manifest, including retained history and replayed publications. */
   uploaded: number;
   failed: SyncFailure[];
   retainedVersionBytes: number;
@@ -946,11 +947,11 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
   async function flushDeleted(keys: string[], snapshot: LoadedManifest, failures: SyncFailure[]): Promise<Set<string>> {
     const acknowledged = new Set<string>();
-    if (keys.length === 0) return acknowledged;
+    if (keys.length === 0 || snapshot.deletionEpoch === undefined) return acknowledged;
     const references = referencedKeys(snapshot.manifest);
     for (const batch of chunk(keys.filter((key) => !references.has(key)), API_URL_CHUNK_SIZE)) {
       try {
-        await opts.api.commit([], batch, undefined, snapshot.deletionEpoch === undefined ? undefined : snapshot.version);
+        await opts.api.commit([], batch, undefined, snapshot.version);
         for (const key of batch) acknowledged.add(key);
       } catch (error) {
         const message = `Delete commit failed: ${errorText(error)}`;
@@ -1000,12 +1001,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     failures: SyncFailure[],
   ): Promise<void> {
     const references = referencedKeys(snapshot.manifest);
+    const pending = new Set(snapshot.manifest.pendingDeleted);
     const unreferenced: string[] = [];
     const unconfirmed: string[] = [];
     for (const key of keys) {
       const state = unpublished.get(key);
       if (state === undefined) continue;
-      if (references.has(key)) unpublished.delete(key);
+      // Pending deletes belong to manifest maintenance, which protects rescues.
+      if (references.has(key) || pending.has(key)) unpublished.delete(key);
       // A server without the fence cannot safely reclaim an unreferenced upload.
       else if (snapshot.deletionEpoch === undefined) continue;
       else if (state === 'data-commit-pending') unconfirmed.push(key);
@@ -1158,7 +1161,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
   async function retryManifestMerge(
     loaded: LoadedManifest,
-    applyChanges: (manifest: Manifest) => ManifestUpdate,
+    applyChanges: (snapshot: LoadedManifest) => ManifestUpdate,
     update: ManifestUpdate,
     beforeCommit: (operation: ManifestCommitRequest, manifest: Manifest) => Promise<void>,
     onConflict?: (latest: LoadedManifest) => Promise<void>,
@@ -1171,7 +1174,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         // still be intact. Refreshing the epoch here would bless a stale upload.
         if (latest.deletionEpoch !== loaded.deletionEpoch) throw new Error('Objects were deleted since publication began');
         await onConflict?.(latest);
-        update = applyChanges(latest.manifest);
+        update = applyChanges(latest);
       }
       if (!update.changed) return { update: { ...update, manifest: latest.manifest } };
       const stagingKey = await stageManifest(update.manifest);
@@ -1538,10 +1541,31 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     if (!clock.expiryEnabled) warnings.push('deletion-paused-untrusted-clock');
     const unpublishedCount = unpublished.size;
     if (unpublishedCount > 0) await cleanupUnpublished(unpublished, unpublished.keys(), loaded, failures);
-    const pendingDeleted = loaded.manifest.pendingDeleted ?? [];
-    const acknowledged = clock.expiryEnabled ? await flushDeleted(pendingDeleted, loaded, failures) : new Set<string>();
-    if (loaded.deletionEpoch !== undefined && (unpublishedCount > 0 || pendingDeleted.length > 0)) {
+    if (loaded.deletionEpoch !== undefined && unpublishedCount > 0) {
       loaded = await readManifest();
+    }
+    let receipt = state.acknowledgedDeletes;
+    function pendingAfterFlush(snapshot: LoadedManifest): string[] {
+      const acknowledged = new Set(receipt?.manifestVersion === snapshot.version ? receipt.keys : []);
+      return (snapshot.manifest.pendingDeleted ?? []).filter((key) => !acknowledged.has(key));
+    }
+    async function flushPending(snapshot: LoadedManifest, keys: string[]): Promise<void> {
+      const acknowledged = await flushDeleted(keys, snapshot, failures);
+      if (acknowledged.size === 0) return;
+      const previous = receipt?.manifestVersion === snapshot.version ? receipt.keys : [];
+      receipt = { manifestVersion: snapshot.version, keys: [...previous, ...acknowledged] };
+    }
+    const pending = pendingAfterFlush(loaded);
+    if (pending.length >= MAX_PENDING_DELETED && clock.expiryEnabled && loaded.clock.expiryEnabled && loaded.deletionEpoch !== undefined) {
+      const hasTargets = targetCandidates(candidates, loaded.manifest).size > 0;
+      // Both legacy path-derived keys and immutable version keys use 32 bytes
+      // encoded as base64url. The queue has no path for those keys, so any of
+      // them could belong to a target and must wait until publication.
+      const recoverable = hasTargets ? pending.filter((key) => !/^[A-Za-z0-9_-]{43}$/.test(key)) : pending;
+      if (recoverable.length > 0) {
+        await flushPending(loaded, recoverable);
+        loaded = await readManifest();
+      }
     }
     const baseManifest = loaded.manifest;
     let resumedUploads = 0;
@@ -1554,10 +1578,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       state.knownPaths = [...knownPaths];
     }
     const backlogError = `Pending delete backlog still exceeds ${MAX_PENDING_DELETED} keys after recovery; retry sync to continue`;
-    const pendingAfterFlush = (base: Manifest): string[] => (base.pendingDeleted ?? []).filter((key) => !acknowledged.has(key));
-    if (pendingAfterFlush(baseManifest).length > MAX_PENDING_DELETED) {
-      if (unpublished.size !== unpublishedCount || state.pendingManifest) {
-        await saveUnpublished({ ...state, pendingManifest }, unpublished);
+    if (pendingAfterFlush(loaded).length > MAX_PENDING_DELETED) {
+      if (unpublished.size !== unpublishedCount || state.pendingManifest || receipt !== state.acknowledgedDeletes) {
+        await saveUnpublished({ ...state, pendingManifest, acknowledgedDeletes: receipt }, unpublished);
       }
       warnings.push('pending-delete-limit');
       failures.push({ path: MANIFEST_OBJECT_KEY, error: backlogError });
@@ -1577,13 +1600,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     };
     const targets = targetCandidates(candidates, baseManifest);
     const replacements = new Map<string, Omit<NewVersionInput, 'uploadedAt'>>();
-    const rescuePaths = new Set<string>();
+    const rescuePaths = new Map<string, string | undefined>();
     const unavailablePaths = new Set<string>();
 
     // Reapply local observations on each CAS attempt. Prune the latest history,
     // and only expire a missing entry if its observed current object still matches.
-    function applyChanges(base: Manifest): ManifestUpdate {
-      const pending = new Set(pendingAfterFlush(base));
+    function applyChanges(snapshot: LoadedManifest): ManifestUpdate {
+      const base = snapshot.manifest;
+      const pending = new Set(pendingAfterFlush(snapshot));
       if (pending.size > MAX_PENDING_DELETED) {
         return { manifest: base, changed: false, deferred: true, backlogBlocked: true };
       }
@@ -1600,12 +1624,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         const replacement = replacements.get(item.path);
         if (replacement) {
           if (entry && rescuePaths.has(item.path)) {
+            const uploadedAt = rescuePaths.get(item.path);
+            if (uploadedAt === undefined) continue;
             const history = entry.versions ?? [];
             if (entry.sha256 !== replacement.sha256 && !history.some((version) => version.sha256 === replacement.sha256)) {
               // Preserve the rescued version's original start so it can be restored as of that time.
               entry.versions = [{
                 ...replacement,
-                uploadedAt: baseManifest.entries[item.path]?.uploadedAt ?? publishedAtIso,
+                uploadedAt,
                 supersededAt: publishedAtIso,
                 ...(!clock.expiryEnabled ? { supersededAtUnverified: true } : {}),
               }, ...history];
@@ -1716,9 +1742,12 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       if (nextPending.length > 0) manifest.pendingDeleted = nextPending;
       else delete manifest.pendingDeleted;
       // Fold acknowledged pending deletions into the next substantive update.
-      const changed = changedPaths.size > 0 || (loaded.version > 0 && retention !== (base.retentionDays ?? 0));
+      const changed = changedPaths.size > 0 || (snapshot.version > 0 && retention !== (base.retentionDays ?? 0))
+        || (base.pendingDeleted?.length ?? 0) > MAX_PENDING_DELETED;
+      if (!changed && base.version === MANIFEST_FORMAT_VERSION) {
+        return { manifest: base, deferred, changed: false };
+      }
       if (!changed) {
-        if (base.version === MANIFEST_FORMAT_VERSION) return { manifest: base, deferred, changed: false };
         return { manifest: { ...base, version: MANIFEST_FORMAT_VERSION }, deferred, changed: true };
       }
       manifest.version = MANIFEST_FORMAT_VERSION;
@@ -1910,7 +1939,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     let manifest = baseManifest;
     let uploaded = resumedUploads;
     try {
-      const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest), async (operation, staged) => {
+      const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(loaded), async (operation, staged) => {
         const journal = new Map(unpublished);
         for (const [filePath, { objectKey }] of replacements) {
           if (entryReferencesKey(staged.entries[filePath], objectKey)) journal.set(objectKey, operation.baseVersion);
@@ -1928,9 +1957,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         const droppedTargets = new Map<string, FileEntry>();
         for (const item of internal.items) {
           const local = targets.get(item.path);
-          if (local && item.action === 'unchanged' && latest.manifest.entries[item.path] === undefined) {
+          const original = baseManifest.entries[item.path];
+          const remote = latest.manifest.entries[item.path];
+          if (local && item.action === 'unchanged' && remote === undefined) {
             droppedTargets.set(item.path, local);
-            rescuePaths.add(item.path);
+            rescuePaths.set(item.path, original?.uploadedAt);
+          } else if (!original && remote && replacements.has(item.path)) {
+            // The initial scan may already have seen the removal. Keep a peer's
+            // intervening publication and avoid inventing a history start time.
+            rescuePaths.set(item.path, undefined);
           }
         }
         if (droppedTargets.size === 0) return;
@@ -1943,6 +1978,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         };
         await uploadPlannedItems(internal, replanned.items, droppedTargets);
       });
+      const publicationAttempted = pendingManifest !== undefined;
       pendingManifest = undefined;
       manifest = outcome.update.manifest;
       if (outcome.update.deferred) warnings.push('pending-delete-limit');
@@ -1951,10 +1987,17 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       for (const filePath of targets.keys()) {
         if (manifest.entries[filePath] === undefined && !failedPaths.has(filePath)) {
           failures.push({ path: filePath, error: 'Target file is missing from the published manifest' });
+          failedPaths.add(filePath);
+        } else if (rescuePaths.has(filePath) && rescuePaths.get(filePath) === undefined
+          && replacements.get(filePath)?.sha256 !== manifest.entries[filePath]?.sha256) {
+          failures.push({ path: filePath, error: 'Rescue history deferred: original upload time is unavailable' });
+          failedPaths.add(filePath);
         }
       }
-      if (outcome.appliedVersion !== undefined && clock.expiryEnabled) {
-        await flushDeleted(manifest.pendingDeleted ?? [], { ...loaded, manifest, version: outcome.appliedVersion }, failures);
+      if ((!publicationAttempted || outcome.appliedVersion !== undefined) && clock.expiryEnabled && loaded.clock.expiryEnabled
+        && ![...targets.keys()].some((filePath) => failedPaths.has(filePath))) {
+        const flushSnapshot = { ...loaded, manifest, version: outcome.appliedVersion ?? loaded.version };
+        await flushPending(flushSnapshot, pendingAfterFlush(flushSnapshot));
       }
       for (const item of internal.items) {
         const entry = manifest.entries[item.path];
@@ -1973,7 +2016,12 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     } catch (error) {
       failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
     }
-    const cleanupKeys = [...uploadedThisRun].filter((key) => unpublished.has(key)
+    const deferredRescues = new Set<string>();
+    for (const [filePath, uploadedAt] of rescuePaths) {
+      const replacement = replacements.get(filePath);
+      if (uploadedAt === undefined && replacement) deferredRescues.add(replacement.objectKey);
+    }
+    const cleanupKeys = [...uploadedThisRun].filter((key) => unpublished.has(key) && !deferredRescues.has(key)
       && !(pendingManifest && typeof unpublished.get(key) === 'number'));
     if (cleanupKeys.length > 0) {
       try {
@@ -1984,7 +2032,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
     }
     try {
-      await saveUnpublished({ version: 1, knownPaths: [...knownPaths], updatedAt: timestamp.toISOString(), pendingManifest }, unpublished);
+      await saveUnpublished({ version: 1, knownPaths: [...knownPaths], updatedAt: timestamp.toISOString(), pendingManifest,
+        acknowledgedDeletes: receipt }, unpublished);
     } catch {
       failures.push({ path: '<sync-state>', error: 'Sync state save failed' });
     }

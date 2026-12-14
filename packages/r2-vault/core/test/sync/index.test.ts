@@ -2728,7 +2728,7 @@ describe('createSyncEngine', () => {
     expect(storage.commits.every(({ uploaded, deleted }) => uploaded.length <= 500 && deleted.length <= 500)).toBe(true);
   });
 
-  it('retries a confirmed delete independently of a fresh upload for the same path', async () => {
+  it('retries a pending delete after publishing a fresh upload for the same path', async () => {
     const dir = await makeTempDir();
     const filePath = path.join(dir, 'commit-state.txt');
     await writeFile(filePath, 'state transitions');
@@ -2751,7 +2751,7 @@ describe('createSyncEngine', () => {
     expect(storage.objects.has(newKey)).toBe(true);
     expect(storage.objects.has(oldKey)).toBe(false);
     expect(storage.commits.slice(beforeRetry).map(({ uploaded, deleted, manifest }) => [uploaded, deleted, Boolean(manifest)])).toEqual([
-      [[], [oldKey], false], [[newKey], [], false], [[], [], true],
+      [[newKey], [], false], [[], [], true], [[], [oldKey], false],
     ]);
   });
 
