@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { resolve } from 'node:path';
 import { AI_ADDON_PRICE_JPY } from 'r2-vault-contracts';
-import { VaultServiceError, type AccountInfo, type BackupResult, type PlanReport, type RunStatus, type VaultConfig, type VaultService } from 'r2-vault-client';
+import { DiskPlanNotAllowedError, VaultServiceError, type AccountInfo, type BackupResult, type PlanReport, type RunStatus, type VaultConfig, type VaultService } from 'r2-vault-client';
 import { getDefaultDataDir, resolveDataDir } from '../src/args.js';
 import { runCli } from '../src/cli.js';
 import type { Output, Prompter } from '../src/io.js';
@@ -8,6 +9,7 @@ import type { Output, Prompter } from '../src/io.js';
 const phrase = 'alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray';
 
 const defaultConfig: VaultConfig = {
+  destination: { kind: 'cloud' },
   apiUrl: 'https://api.example.test',
   retentionDays: 0,
   roots: 'all',
@@ -41,7 +43,7 @@ const backupResult: BackupResult = {
   usage: { bytesUsed: 1024, quotaBytes: 100 * 1024 ** 3 },
 };
 
-const status: RunStatus = { running: null, lastBackup: backupResult };
+const status: RunStatus = { running: null, lastBackup: backupResult, destination: { kind: 'cloud' } };
 
 function makeService(overrides: Partial<VaultService> = {}) {
   let config = structuredClone(defaultConfig);
@@ -74,6 +76,8 @@ function makeService(overrides: Partial<VaultService> = {}) {
     backup: vi.fn(async () => structuredClone(backupResult)),
     restore: vi.fn(async () => ({ restored: 1, errors: [], skipped: [] })),
     getStatus: vi.fn(async () => structuredClone(status)),
+    listDiskVaults: vi.fn(async () => []),
+    listVersions: vi.fn(async () => []),
   };
   const service = { ...methods, ...overrides } as VaultService;
   return { service, methods };
@@ -424,7 +428,7 @@ describe('r2vault commands', () => {
     const service = { ...baseService, updateConfig } as VaultService;
     const harness = makeHarness(service);
 
-    await expect(runCli([...argv], { ...harness, apiUrlOverride })).resolves.toBe(0);
+    await expect(runCli([...argv], { ...harness, apiUrlOverride, allowApiUrlOverride: true })).resolves.toBe(0);
 
     expect(await service.getConfig()).toMatchObject({ apiUrl: 'https://new.example.test' });
     expect(getSession).toHaveBeenCalledOnce();
@@ -435,6 +439,18 @@ describe('r2vault commands', () => {
     expect(updateConfig).toHaveBeenCalledWith({ apiUrl: 'https://new.example.test' });
     expect(harness.stderr).toBe('API URL を切り替えました。\n');
     expect(() => JSON.parse(harness.stdout)).not.toThrow();
+  });
+
+  it('rejects URL flags and config writes and ignores the environment override outside development', async () => {
+    const { service, methods } = makeService();
+    const harness = makeHarness(service);
+    const deps = { ...harness, apiUrlOverride: 'https://new.example.test' };
+    await expect(runCli(['--api-url', 'https://new.example.test', 'status'], deps)).resolves.toBe(2);
+    await expect(runCli(['config', 'set', 'api-url', 'https://new.example.test'], deps)).resolves.toBe(2);
+    await expect(runCli(['config', 'get', 'api-url'], deps)).resolves.toBe(0);
+    expect(harness.stdout).toContain(defaultConfig.apiUrl);
+    expect(methods.signOut).not.toHaveBeenCalled();
+    expect(methods.updateConfig).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -459,7 +475,7 @@ describe('r2vault commands', () => {
     const { service, methods } = makeService();
     const harness = makeHarness(service);
 
-    await expect(runCli(['--api-url', 'https://new.example.test', ...commandArgs], harness)).resolves.toBe(2);
+    await expect(runCli(['--api-url', 'https://new.example.test', ...commandArgs], { ...harness, allowApiUrlOverride: true })).resolves.toBe(2);
 
     expect(methods.getConfig).not.toHaveBeenCalled();
     expect(methods.signOut).not.toHaveBeenCalled();
@@ -645,6 +661,67 @@ describe('r2vault commands', () => {
     await expect(runCli(['plan'], harness)).resolves.toBe(expected);
     expect(harness.stderr).toContain(message);
     expect(harness.stderr).not.toContain('must not be shown');
+  });
+});
+
+describe('CLI disk destination', () => {
+  const diskPath = resolve('external backup');
+
+  it('sets disk and cloud, shows the disk warning, and reads status without an account request', async () => {
+    const disk = { kind: 'disk', path: diskPath, connected: true, freeBytes: 10 * 1024 ** 3, sameVolume: true } as const;
+    const getStatus = vi.fn(async (): Promise<RunStatus> => ({ running: null, destination: disk }));
+    const { service, methods } = makeService({ getStatus });
+    const harness = makeHarness(service);
+    await expect(runCli(['config', 'set', 'destination', 'disk', diskPath], harness)).resolves.toBe(0);
+    expect(methods.updateConfig).toHaveBeenCalledWith({ destination: { kind: 'disk', path: diskPath } });
+    expect(harness.stdout).toContain('同じディスク');
+    const json = makeHarness(service);
+    await expect(runCli(['status', '--json'], json)).resolves.toBe(0);
+    expect(JSON.parse(json.stdout)).toMatchObject({ destination: disk });
+    expect(methods.getSession).not.toHaveBeenCalled();
+    getStatus.mockResolvedValue({ running: null, destination: { kind: 'cloud' } });
+    await expect(runCli(['config', 'set', 'destination', 'cloud'], harness)).resolves.toBe(0);
+    expect(methods.updateConfig).toHaveBeenLastCalledWith({ destination: { kind: 'cloud' } });
+    await expect(runCli(['config', 'set', 'destination', 'disk', 'relative'], harness)).resolves.toBe(2);
+  });
+
+  it('reads an explicitly selected disk for restore and versions', async () => {
+    const { service, methods } = makeService();
+    const harness = makeHarness(service);
+    await expect(runCli(['versions', '--disk-path', diskPath, '--json'], harness)).resolves.toBe(0);
+    expect(methods.listVersions).toHaveBeenCalledWith(diskPath);
+    const destDir = resolve('restored files');
+    await expect(runCli(['restore', destDir, '--disk-path', diskPath], harness)).resolves.toBe(0);
+    expect(methods.restore).toHaveBeenCalledWith({ destDir, diskPath }, expect.any(Object));
+  });
+
+  it('lists registered disks and passes a vault selection through without a session', async () => {
+    const vaultId = '01020304-1020-3040-5060-010203040506';
+    const disk = { path: diskPath, vaultId, account: 'vault@example.invalid', connected: true, hasKey: true };
+    const { service, methods } = makeService({ listDiskVaults: vi.fn(async () => [disk]) });
+    const list = makeHarness(service);
+    await expect(runCli(['disk-vaults', '--json'], list)).resolves.toBe(0);
+    expect(JSON.parse(list.stdout)).toEqual([disk]);
+    const harness = makeHarness(service);
+    const options = ['--disk-path', diskPath, '--vault-id', vaultId];
+    await expect(runCli(['versions', ...options], harness)).resolves.toBe(0);
+    expect(methods.listVersions).toHaveBeenCalledWith(diskPath, vaultId);
+    const destDir = resolve('restored files');
+    await expect(runCli(['restore', destDir, ...options], harness)).resolves.toBe(0);
+    expect(methods.restore).toHaveBeenCalledWith({ destDir, diskPath, vaultId }, expect.any(Object));
+    await expect(runCli(['versions', '--vault-id', vaultId], harness)).resolves.toBe(2);
+    expect(methods.getSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [new VaultServiceError('destination_full', ''), 4, '1 GiB'],
+    [new VaultServiceError('destination_unavailable', ''), 6, '選んだディスク'],
+    [new DiskPlanNotAllowedError(), 4, 'Plus・Pro・Ultra'],
+  ] as const)('reports %j with the disk exit code %i', async (error, exitCode, message) => {
+    const harness = makeHarness(makeService({ backup: vi.fn().mockRejectedValue(error) }).service);
+    await expect(runCli(['backup', '--json'], harness)).resolves.toBe(exitCode);
+    expect(JSON.parse(harness.stderr)).toMatchObject({ error: { code: error.code } });
+    expect(harness.stderr).toContain(message);
   });
 });
 

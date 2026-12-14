@@ -3,10 +3,11 @@ import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { multipartPartCount, multipartPartSize, type Manifest } from 'r2-vault-contracts';
-import { scan as coreScan, vaultCrypto } from 'r2-vault-core';
+import { multipartPartCount, multipartPartSize, type Manifest, type MeResponse } from 'r2-vault-contracts';
+import { DiskDestinationError, scan as coreScan, vaultCrypto } from 'r2-vault-core';
+import { diskErrorToService } from '../src/disk-settings.js';
 import type { SecretStore } from '../src/key-store.js';
-import { createVaultService, type VaultServiceDeps } from '../src/service.js';
+import { allowsDevelopmentApiUrl, createVaultService, type VaultServiceDeps } from '../src/service.js';
 import { VaultServiceError, type VaultConfig } from '../src/types.js';
 
 const renameFailure = vi.hoisted(() => ({ target: '' }));
@@ -92,6 +93,11 @@ interface FakeServerSettings {
   auth5xxRemaining: number;
   authThrowsRemaining: number;
   meError?: { status: number; code: string; message: string; limitScope?: unknown };
+  mePlan?: MeResponse['plan'];
+  meStatus?: MeResponse['subscriptionStatus'];
+  meLimits?: MeResponse['limits'];
+  meDate?: string;
+  offline?: boolean;
   uploadOps?: unknown;
   manifestUploadOps?: unknown;
   uploadLimitScope?: unknown;
@@ -101,6 +107,7 @@ interface FakeServerSettings {
   accountDeleteMessage: string;
   storagePutStatus?: number;
   llmConfidence: number;
+  llmVerdict?: 'keep' | 'skip';
   blockNextMe: boolean;
   deleteAppliedBeforeFailure: boolean;
   deleteDropsResponse: boolean;
@@ -253,6 +260,7 @@ function createFakeServer(): FakeServer {
     }
     if (url.pathname === '/v1/me' && method === 'GET') {
       meCalls += 1;
+      if (settings.offline) throw new TypeError('Simulated offline transport');
       if (settings.blockNextMe) {
         settings.blockNextMe = false;
         notifyBlockStarted?.();
@@ -275,20 +283,23 @@ function createFakeServer(): FakeServer {
       if (settings.meError) return jsonResponse({
         ...apiError(settings.meError.code, settings.meError.message), limitScope: settings.meError.limitScope,
       }, settings.meError.status);
-      return jsonResponse({
+      const response = jsonResponse({
         userId,
         email: emailsByUserId.get(userId) ?? FAKE_EMAIL,
-        plan: 'pro',
-        subscriptionStatus: 'active',
+        plan: settings.mePlan === undefined ? 'pro' : settings.mePlan,
+        subscriptionStatus: settings.meStatus ?? 'active',
         usage: { bytesUsed: [...objects.values()].reduce((sum, item) => sum + item.byteLength, 0), quotaBytes: 1024 * 1024 * 1024 },
+        limits: settings.meLimits,
         uploadOps: settings.uploadOps,
         manifestUploadOps: settings.manifestUploadOps,
       });
+      if (settings.meDate) response.headers.set('date', settings.meDate);
+      return response;
     }
     if (url.pathname === '/v1/llm/classify') {
       llmRequests.push(parsed);
       const request = parsed as { items: unknown[] };
-      return jsonResponse({ results: request.items.map((_item, index) => ({ index, verdict: 'keep', confidence: settings.llmConfidence })) });
+      return jsonResponse({ results: request.items.map((_item, index) => ({ index, verdict: settings.llmVerdict ?? 'keep', confidence: settings.llmConfidence })) });
     }
     if (url.pathname === '/v1/billing/checkout' || url.pathname === '/v1/billing/portal') {
       return jsonResponse({ url: `https://billing.test/${url.pathname.endsWith('/portal') ? 'portal' : 'checkout'}` });
@@ -488,6 +499,337 @@ async function listFiles(directory: string): Promise<string[]> {
   return result;
 }
 
+describe.skipIf(!supportedPlatform)('disk backup destination', () => {
+  it.each([
+    ['free', 'active'], ['plus', 'past_due'], ['pro', 'canceled'], ['ultra', 'none'],
+  ] as const)('rejects selection for %s with %s without creating a vault', async (plan, status) => {
+    const f = await fixture();
+    await authenticate(f);
+    f.server.settings.mePlan = plan;
+    f.server.settings.meStatus = status;
+    await expect(f.service.updateConfig({ destination: { kind: 'disk', path: f.scanRoot } }))
+      .rejects.toMatchObject({ code: 'plan_not_allowed' });
+    expect(await readdir(f.scanRoot)).toEqual([]);
+    expect((await f.service.getConfig()).destination).toEqual({ kind: 'cloud' });
+  });
+
+  it.each([['plus', 'active'], ['pro', 'trialing'], ['ultra', 'active']] as const)(
+    'writes only to disk for %s with %s and ignores cloud storage and upload quotas', async (plan, status) => {
+      const f = await fixture();
+      await writeSource(f, 'fixture.jpg', 'disk backup fixture');
+      await configureScanRoot(f);
+      await authenticate(f);
+      f.server.settings.mePlan = plan;
+      f.server.settings.meStatus = status;
+      f.server.settings.meDate = new Date().toUTCString();
+      f.server.settings.rejectNewDataUploads = true;
+      f.server.settings.rejectManifestUploads = true;
+      await f.service.updateConfig({ destination: { kind: 'disk', path: f.scanRoot } });
+      const result = await f.service.backup();
+      expect(result).toMatchObject({ uploaded: 1, failed: [] });
+      expect(result.warnings).not.toContain('deletion-paused-untrusted-clock');
+      expect(f.server.uploadRequests).toEqual([]);
+      expect(f.server.multipartPaths).toEqual([]);
+      expect(f.server.objects.size).toBe(0);
+      expect(await f.service.getStatus()).toMatchObject({
+        destination: { kind: 'disk', path: f.scanRoot, connected: true, sameVolume: true, freeBytes: expect.any(Number) },
+        lastBackup: { uploaded: 1 },
+      });
+    },
+  );
+
+  it('keeps using the cloud for AI classification when the disk user has the option', async () => {
+    // The real OS temporary directory can short-circuit classification. Feed
+    // one undecided metadata-only candidate and let the fake LLM skip it.
+    const virtual = process.platform === 'win32' ? 'D:\\unknown\\unknown.mystery' : '/Volumes/Archive/unknown.mystery';
+    const f = await fixture(async function* (roots, options) {
+      yield* coreScan(roots, options);
+      yield { path: virtual, size: 24, mtimeMs: 0, isSymlink: false };
+    });
+    await writeSource(f, 'fixture.jpg', 'fixture data');
+    await configureScanRoot(f);
+    await authenticate(f);
+    f.server.settings.meLimits = { aiAddon: true, llmEnabled: true, monthlySyncLimit: null, syncsUsedThisMonth: 0 };
+    f.server.settings.llmVerdict = 'skip';
+    await f.service.updateConfig({ destination: { kind: 'disk', path: f.scanRoot } });
+    expect((await f.service.backup()).uploaded).toBe(1);
+    expect(f.server.llmRequests).toHaveLength(1);
+    expect(JSON.stringify(f.server.llmRequests)).not.toContain('unknown.mystery');
+    expect(f.server.uploadRequests).toEqual([]);
+  });
+
+  it('uses a persisted seven-day offline grace and can list and restore without a session or network', async () => {
+    const f = await fixture();
+    const source = await writeSource(f, 'fixture.jpg', 'offline backup fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      await f.service.updateConfig({ destination: { kind: 'disk', path: f.scanRoot } });
+      await f.service.backup();
+      f.server.settings.offline = true;
+      clock.mockReturnValue(start + 7 * 86_400_000);
+      const restarted = createVaultService({
+        dataDir: f.dataDir, secrets: f.secrets, fetch: f.server.fetch, homeDir: f.root,
+        allowApiUrlOverride: true,
+        platform: process.platform as 'win32' | 'darwin',
+      });
+      await writeFile(source, 'updated while offline');
+      const result = await restarted.backup();
+      expect(result.uploaded).toBe(1);
+      expect(result.warnings).toContain('deletion-paused-untrusted-clock');
+      clock.mockReturnValue(start + 7 * 86_400_000 + 1);
+      await expect(restarted.backup()).rejects.toMatchObject({ code: 'plan_not_allowed' });
+      const calls = f.server.meCalls;
+      await restarted.signOut();
+      expect(await restarted.getSession()).toBeNull();
+      expect(await restarted.listDiskVaults()).toMatchObject([{ path: f.scanRoot, account: FAKE_EMAIL, connected: true, hasKey: true }]);
+      expect(await restarted.listVersions()).toMatchObject([{ path: source, versions: [{ current: true }, { current: false }] }]);
+      const restored = join(f.root, 'restored');
+      expect(await restarted.restore({ destDir: restored })).toMatchObject({ restored: 1, errors: [] });
+      expect(await readFile((await listFiles(restored))[0]!, 'utf8')).toBe('updated while offline');
+      expect(f.server.meCalls).toBe(calls);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([429, 503])('uses protected grace after /v1/me HTTP %i without refreshing the clock', async (status) => {
+    const f = await fixture();
+    await configureScanRoot(f);
+    await authenticate(f);
+    await writeSource(f, 'fixture.jpg', 'disk backup fixture');
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const destination = { kind: 'disk', path: f.scanRoot } as const;
+      await f.service.updateConfig({ destination });
+      f.server.settings.meError = { status, code: 'unauthorized', message: 'fake response' };
+      clock.mockReturnValue(start + 6 * 86_400_000);
+      await expect(f.service.updateConfig({ destination })).resolves.toMatchObject({ destination });
+      await expect(f.service.backup()).resolves.toMatchObject({ uploaded: 1, warnings: ['deletion-paused-untrusted-clock'] });
+      clock.mockReturnValue(start + 7 * 86_400_000 + 1);
+      await expect(f.service.backup()).rejects.toMatchObject({ code: 'plan_not_allowed' });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each([[401, false], [403, true]] as const)('denies disk writes immediately on HTTP %i and retains grace only for 403', async (status, canResume) => {
+    const f = await fixture();
+    await configureScanRoot(f);
+    await authenticate(f);
+    await f.service.updateConfig({ destination: { kind: 'disk', path: f.scanRoot } });
+    const calls = f.server.meCalls;
+    f.server.settings.meError = { status, code: 'unauthorized', message: 'fake response' };
+    await expect(f.service.backup()).rejects.toMatchObject({ code: 'plan_not_allowed' });
+    expect(f.server.meCalls - calls).toBe(1);
+    f.server.settings.offline = true;
+    if (canResume) await expect(f.service.backup()).resolves.toMatchObject({ failed: [] });
+    else await expect(f.service.backup()).rejects.toMatchObject({ code: 'plan_not_allowed' });
+  });
+
+  it('ignores editable legacy grants and refuses protected grace after a clock rollback', async () => {
+    const f = await fixture();
+    await configureScanRoot(f);
+    await authenticate(f);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      await f.service.updateConfig({ destination: { kind: 'disk', path: f.scanRoot } });
+      const grants = [...f.secrets.values.keys()].filter((name) => name.startsWith('disk-grant-'));
+      expect(grants).toHaveLength(1);
+      const directory = join(f.dataDir, 'disk-destinations');
+      expect((await readdir(directory)).some((name) => name.startsWith('grant-'))).toBe(false);
+      f.server.settings.offline = true;
+      clock.mockReturnValue(start - 1);
+      await expect(f.service.backup()).rejects.toMatchObject({ code: 'plan_not_allowed' });
+      clock.mockReturnValue(start);
+      await f.secrets.delete(grants[0]!);
+      const accountId = createHash('sha256').update(JSON.stringify(['https://api.test', FAKE_USER_ID])).digest('hex');
+      const login = createHash('sha256').update(FAKE_TOKEN).digest('hex');
+      await writeFile(join(directory, `grant-${accountId}.json`), JSON.stringify({ login, checkedAt: start, allowed: true }));
+      await expect(f.service.backup()).rejects.toMatchObject({ code: 'plan_not_allowed' });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('lists and restores both accounts from the same parent after sign-out', async () => {
+    const f = await fixture();
+    const source = await writeSource(f, 'fixture.jpg', 'first account fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    const destination = { kind: 'disk', path: f.scanRoot } as const;
+    await f.service.updateConfig({ destination });
+    expect((await f.service.backup()).uploaded).toBe(1);
+    await f.service.signOut();
+    const secondEmail = 'second@example.invalid';
+    await f.service.signUp({ email: secondEmail, password: FAKE_PASSWORD });
+    const { recoveryPhrase } = await f.service.beginKeySetup();
+    await f.service.confirmRecoveryPhrase(recoveryPhrase);
+    await f.service.updateConfig({ destination });
+    await writeFile(source, 'second account fixture');
+    expect((await f.service.backup()).uploaded).toBe(1);
+    await f.service.updateConfig({ destination: { kind: 'cloud' } });
+    await f.service.signOut();
+    f.server.settings.offline = true;
+    const calls = f.server.meCalls;
+    const vaults = await f.service.listDiskVaults();
+    expect(vaults).toHaveLength(2);
+    expect(vaults.map(({ account }) => account).sort()).toEqual([FAKE_EMAIL, secondEmail].sort());
+    expect(new Set(vaults.map(({ vaultId }) => vaultId)).size).toBe(2);
+    for (const file of await listFiles(join(f.dataDir, 'disk-destinations'))) {
+      const contents = await readFile(file, 'utf8');
+      expect(contents).not.toContain(FAKE_EMAIL);
+      expect(contents).not.toContain(secondEmail);
+    }
+    await expect(f.service.listVersions(f.scanRoot)).rejects.toMatchObject({ code: 'invalid_input' });
+    for (const vault of vaults) {
+      expect(vault).toMatchObject({ path: f.scanRoot, connected: true, hasKey: true });
+      expect(await f.service.listVersions(vault.path, vault.vaultId)).toMatchObject([{ path: source }]);
+      const destDir = join(f.root, vault.vaultId);
+      expect(await f.service.restore({ destDir, diskPath: vault.path, vaultId: vault.vaultId })).toMatchObject({ restored: 1 });
+      expect(await readFile((await listFiles(destDir))[0]!, 'utf8')).toBe(vault.account === FAKE_EMAIL ? 'first account fixture' : 'second account fixture');
+    }
+    await rename(f.scanRoot, join(f.root, 'disconnected'));
+    expect((await f.service.listDiskVaults()).map(({ connected }) => connected)).toEqual([false, false]);
+    expect(f.server.meCalls).toBe(calls);
+  });
+
+  it.each(['current', 'legacy'] as const)('cleans up a %s disk registration on account deletion and keeps both vaults on disk', async (format) => {
+    const f = await fixture();
+    const source = await writeSource(f, 'fixture.jpg', 'first account fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    const destination = { kind: 'disk', path: f.scanRoot } as const;
+    await f.service.updateConfig({ destination });
+    expect((await f.service.backup()).uploaded).toBe(1);
+    const [first] = await f.service.listDiskVaults();
+    const settings = join(f.dataDir, 'disk-destinations');
+    const firstBinding = (await readdir(settings)).find((name) => name.startsWith('binding-'))!;
+    const firstStatus = join(settings, `status-${first!.vaultId}.json`);
+    const quarantinedStatus = `${firstStatus}.corrupt-fixture`;
+    await writeFile(quarantinedStatus, await readFile(firstStatus));
+
+    await f.service.signOut();
+    const secondEmail = 'second@example.invalid';
+    await f.service.signUp({ email: secondEmail, password: FAKE_PASSWORD });
+    const { recoveryPhrase } = await f.service.beginKeySetup();
+    await f.service.confirmRecoveryPhrase(recoveryPhrase);
+    await f.service.updateConfig({ destination });
+    await writeFile(source, 'second account fixture');
+    expect((await f.service.backup()).uploaded).toBe(1);
+    const other = (await f.service.listDiskVaults()).find(({ account }) => account === secondEmail)!;
+    await f.service.updateConfig({ destination: { kind: 'cloud' } });
+    await f.service.signOut();
+    await f.service.signIn({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
+
+    let bindingPath = join(settings, firstBinding);
+    if (format === 'legacy') {
+      const legacyPath = join(settings, firstBinding.replace(/-[a-f0-9]{64}\.json$/u, '.json'));
+      const accountId = createHash('sha256').update(JSON.stringify(['https://api.test', FAKE_USER_ID])).digest('hex');
+      await writeFile(legacyPath, JSON.stringify({ userId: FAKE_USER_ID, accountId, vaultId: first!.vaultId }));
+      await rm(bindingPath);
+      bindingPath = legacyPath;
+    }
+    const stateRoot = join(f.dataDir, 'state', 'disk');
+    const firstState = join(stateRoot, first!.vaultId);
+    expect(await listFiles(firstState)).not.toHaveLength(0);
+    const vaultFiles = await listFiles(join(f.scanRoot, 'r2-vault-backup'));
+    const vaultContents = await Promise.all(vaultFiles.map((path) => readFile(path)));
+
+    await f.service.deleteAccount(FAKE_PASSWORD);
+
+    for (const path of [bindingPath, firstState, firstStatus, quarantinedStatus]) {
+      await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    expect(await f.service.listDiskVaults()).toEqual([other]);
+    expect(await listFiles(join(stateRoot, other.vaultId))).not.toHaveLength(0);
+    await expect(stat(join(settings, `status-${other.vaultId}.json`))).resolves.toBeDefined();
+    expect(await listFiles(join(f.scanRoot, 'r2-vault-backup'))).toEqual(vaultFiles);
+    expect(await Promise.all(vaultFiles.map((path) => readFile(path)))).toEqual(vaultContents);
+  });
+
+  it('uses GiB for the free space reserve error', () => {
+    expect(diskErrorToService(new DiskDestinationError('destination_full')).message).toContain('1 GiB');
+  });
+
+  it('revokes offline writes on a live downgrade, while the disk versions and restore continue to work', async () => {
+    const f = await fixture();
+    await writeSource(f, 'fixture.jpg', 'retained after downgrade');
+    await configureScanRoot(f);
+    await authenticate(f);
+    await f.service.updateConfig({ destination: { kind: 'disk', path: f.scanRoot } });
+    await f.service.backup();
+    f.server.settings.mePlan = 'free';
+    await expect(f.service.backup()).rejects.toMatchObject({ code: 'plan_not_allowed' });
+    f.server.settings.offline = true;
+    await expect(f.service.backup()).rejects.toMatchObject({ code: 'plan_not_allowed' });
+    await f.service.updateConfig({ destination: { kind: 'cloud' } });
+    expect(await f.service.listVersions(f.scanRoot)).toHaveLength(1);
+    const moved = join(f.root, 'disk-moved');
+    await rename(f.scanRoot, moved);
+    expect(await f.service.listVersions(moved)).toHaveLength(1);
+    const destDir = join(f.root, 'restored');
+    expect(await f.service.restore({ destDir, diskPath: moved })).toMatchObject({ restored: 1 });
+  });
+
+  it('separates cloud and disk snapshots, states and status, and skips the vault even with explicit include rules', async () => {
+    const f = await fixture();
+    const source = await writeSource(f, 'fixture.jpg', 'cloud copy');
+    await configureScanRoot(f, { include: ['**/*'] });
+    await authenticate(f);
+    const cloudBackup = await f.service.backup();
+    const cloudManifest = Buffer.from(f.server.objects.get('manifest.enc')!);
+    const cloudState = await listFiles(join(f.dataDir, 'state'));
+    expect(cloudState).toHaveLength(1);
+    const stateBefore = await readFile(cloudState[0]!, 'utf8');
+    const destination = { kind: 'disk', path: f.scanRoot } as const;
+    await f.service.updateConfig({ destination });
+    expect((await f.service.getStatus()).lastBackup).toBeUndefined();
+    await writeFile(source, 'separate disk copy');
+    expect((await f.service.backup()).uploaded).toBe(1);
+    expect((await f.service.backup()).uploaded).toBe(0);
+    expect(await readFile(cloudState[0]!, 'utf8')).toBe(stateBefore);
+    expect(await listFiles(join(f.dataDir, 'state', 'disk'))).toHaveLength(1);
+    expect(f.server.objects.get('manifest.enc')).toEqual(cloudManifest);
+    await f.service.updateConfig({ destination: { kind: 'cloud' } });
+    expect((await f.service.getStatus()).lastBackup).toEqual(cloudBackup);
+    expect((await f.service.plan()).items.map(({ path }) => path)).toEqual([source]);
+    expect((await f.service.backup()).uploaded).toBe(1);
+    await f.service.updateConfig({ destination });
+    expect((await f.service.backup()).uploaded).toBe(0);
+  });
+
+  it('keeps existing state and ciphertext when the selected disk directory is replaced', async () => {
+    const f = await fixture();
+    await writeSource(f, 'fixture.jpg', 'only existing copy');
+    const selected = join(f.root, 'selected');
+    await mkdir(selected);
+    await configureScanRoot(f);
+    await authenticate(f);
+    const destination = { kind: 'disk', path: selected } as const;
+    await f.service.updateConfig({ destination });
+    const previous = await f.service.backup();
+    const stateFiles = await listFiles(join(f.dataDir, 'state', 'disk'));
+    expect(stateFiles).toHaveLength(1);
+    const stateBefore = await readFile(stateFiles[0]!, 'utf8');
+    const unplugged = join(f.root, 'unplugged');
+    await rename(selected, unplugged);
+    await mkdir(selected);
+    await expect(f.service.backup()).rejects.toMatchObject({ code: 'destination_unavailable' });
+    await expect(f.service.updateConfig({ destination })).rejects.toMatchObject({ code: 'destination_unavailable' });
+    expect(await readdir(selected)).toEqual([]);
+    expect(await readFile(stateFiles[0]!, 'utf8')).toBe(stateBefore);
+    expect(await f.service.getStatus()).toMatchObject({ destination: { connected: false, freeBytes: null }, lastBackup: previous });
+    await mkdir(join(selected, 'r2-vault-backup'));
+    await expect(f.service.restore({ destDir: join(f.root, 'bad-restore') })).rejects.toMatchObject({ code: 'destination_unavailable' });
+    expect(await listFiles(unplugged)).not.toHaveLength(0);
+  });
+});
+
 describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
   it.each(['missing', 'unreadable', 'symlink'] as const)('protects a tombstone while its configured root is %s', async (rootState) => {
     let unreadableRoot: string | undefined;
@@ -533,6 +875,54 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     expect(recovered.entries[tombstone.path]).toMatchObject({ sha256 });
     expect(f.server.objects.has(recovered.entries[tombstone.path]!.objectKey)).toBe(true);
     expect(f.server.objects.has(objectKey)).toBe(false);
+  });
+
+  it('pins the product API despite an edited config or a development URL', async () => {
+    const f = await fixture();
+    await f.service.updateConfig({ apiUrl: 'https://edited.example.invalid', destination: { kind: 'cloud' } });
+    const seen: string[] = [];
+    const proxy: typeof fetch = (input, init) => {
+      seen.push(new URL(String(input)).origin);
+      return f.server.fetch(input, init);
+    };
+    const product = createVaultService({
+      dataDir: f.dataDir, secrets: f.secrets, fetch: proxy,
+      defaultApiUrl: 'https://environment.example.invalid',
+      allowApiUrlOverride: allowsDevelopmentApiUrl('1', true),
+      platform: process.platform as 'win32' | 'darwin',
+    });
+    const productionUrl = 'https://r2-vault-api.sugertiger77.workers.dev';
+    expect(allowsDevelopmentApiUrl(undefined)).toBe(false);
+    expect(allowsDevelopmentApiUrl('true')).toBe(false);
+    expect(allowsDevelopmentApiUrl('1')).toBe(true);
+    expect(await product.getConfig()).toMatchObject({ apiUrl: productionUrl });
+    await expect(product.updateConfig({ apiUrl: 'https://edited.example.invalid' })).rejects.toMatchObject({ code: 'invalid_input' });
+    await product.signUp({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
+    await product.getAccount();
+    expect(seen).toEqual([productionUrl, productionUrl]);
+  });
+
+  it.each([undefined, 429, 503])('starts from the last confirmed session when /v1/me fails with %s', async (status) => {
+    const f = await fixture();
+    await authenticate(f);
+    if (status === undefined) f.server.settings.offline = true;
+    else f.server.settings.meError = { status, code: 'unauthorized', message: 'fake response' };
+    const restarted = createVaultService({
+      dataDir: f.dataDir, secrets: f.secrets, fetch: f.server.fetch, allowApiUrlOverride: true,
+      platform: process.platform as 'win32' | 'darwin',
+    });
+    await expect(Promise.all([restarted.getSession(), restarted.hasKey(), restarted.getConfig(), restarted.getStatus()]))
+      .resolves.toMatchObject([
+        { userId: FAKE_USER_ID, email: FAKE_EMAIL }, true, { destination: { kind: 'cloud' } },
+        { running: null, destination: { kind: 'cloud' } },
+      ]);
+    expect(f.secrets.values.has('session-token')).toBe(true);
+    f.server.settings.offline = false;
+    f.server.settings.meError = { status: 401, code: 'unauthorized', message: 'fake response' };
+    await expect(restarted.getSession()).resolves.toBeNull();
+    await expect(restarted.hasKey()).resolves.toBe(false);
+    expect(f.secrets.values.has('session-token')).toBe(false);
+    expect(f.secrets.values.has(`master-key-${FAKE_USER_ID}`)).toBe(true);
   });
 
   it('normalizes slash-form UNC roots on Windows before syncing missing manifest entries', async () => {
@@ -617,6 +1007,7 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     const initial = await f.service.getConfig();
     expect(initial).toEqual({
       apiUrl: 'https://api.test', retentionDays: 0, roots: 'all', exclude: [], include: [], schedule: { mode: 'off' },
+      destination: { kind: 'cloud' },
     });
     const initialConfigFile = JSON.parse(await readFile(join(f.dataDir, 'config.json'), 'utf8')) as Record<string, unknown>;
     expect(Object.prototype.hasOwnProperty.call(initialConfigFile, 'retentionDays')).toBe(false);
@@ -735,6 +1126,7 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     });
     expect(await restarted.getConfig()).toEqual({
       apiUrl: 'https://api.test', retentionDays: 0, roots: 'all', exclude: [], include: [], schedule: { mode: 'off' },
+      destination: { kind: 'cloud' },
     });
     expect((await readdir(f.dataDir)).some((name) => name.startsWith('config.json.corrupt-'))).toBe(true);
   });
@@ -791,7 +1183,7 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
 
     await f.service.signOut();
     expect(await f.service.getSession()).toBe(null);
-    await expect(f.service.hasKey()).rejects.toMatchObject({ code: 'not_signed_in' });
+    expect(await f.service.hasKey()).toBe(false);
     await f.service.signIn({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
     expect(await f.service.hasKey()).toBe(true);
     const restored = await fixture();
@@ -804,7 +1196,7 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
 
   it('keeps master keys account-scoped across logout and account changes', async () => {
     const f = await fixture();
-    await expect(f.service.hasKey()).rejects.toMatchObject({ code: 'not_signed_in' });
+    expect(await f.service.hasKey()).toBe(false);
     await f.service.signUp({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
     const { recoveryPhrase } = await f.service.beginKeySetup();
     await f.service.confirmRecoveryPhrase(recoveryPhrase);
@@ -1137,6 +1529,7 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     await f.server.accountDeleteStarted;
     await expect(f.service.plan()).rejects.toMatchObject({ code: 'busy' });
     await expect(f.service.backup()).rejects.toMatchObject({ code: 'busy' });
+    await expect(f.service.updateConfig({ destination: { kind: 'cloud' } })).rejects.toMatchObject({ code: 'busy' });
     await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({ code: 'busy' });
     f.server.releaseAccountDelete();
     await expect(deletion).resolves.toBeUndefined();

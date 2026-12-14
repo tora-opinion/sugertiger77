@@ -1,7 +1,7 @@
 import { isAbsolute } from 'node:path';
 import { AI_ADDON_PRICE_JPY, PAID_PLAN_IDS, PLAN_PRICE_JPY } from 'r2-vault-contracts';
 import type { PaidPlanId, PlanId } from 'r2-vault-contracts';
-import { VaultServiceError, type AccountInfo, type BackupResult, type PlanReport, type RestoreRequest, type RestoreResult, type RunStatus, type VaultConfig, type VaultService } from 'r2-vault-client';
+import { DiskPlanNotAllowedError, isDiskVaultId, VaultServiceError, type AccountInfo, type BackupDestination, type BackupResult, type PlanReport, type RestoreRequest, type RestoreResult, type RunStatus, type VaultConfig, type VaultService } from 'r2-vault-client';
 import { CliArgumentError, normalizeApiUrl, type ParsedCliArgs, parseCliArguments } from './args.js';
 import { PromptInterruptedError, type Output, type Prompter } from './io.js';
 
@@ -11,6 +11,7 @@ export interface CliDependencies {
   service?: VaultService;
   /** 明示された R2VAULT_API_URL。--api-url が指定された場合はそちらを優先する */
   apiUrlOverride?: string;
+  allowApiUrlOverride?: boolean;
   prompter: Prompter;
   output: Output;
   abortSignal?: AbortSignal;
@@ -31,7 +32,9 @@ const HELP = `r2vault ${CLI_VERSION} — PC のファイルを暗号化してバ
   plan                                バックアップ対象を確認（dry-run）
   backup                              バックアップを実行
   restore <destDir>                   ファイルを復元
-  status                              最後のバックアップ結果と契約を表示
+  versions                            保存されている世代を一覧表示
+  disk-vaults                         この端末に登録済みのディスク保管庫を表示
+  status                              保存先と最後のバックアップ結果を表示
   config get [key]                    設定を表示
   config set <key> <value>            設定を変更
   billing checkout <plus|pro|ultra> [--ai]  Checkout URL を取得（--ai で AI 分類も申し込み）
@@ -40,7 +43,7 @@ const HELP = `r2vault ${CLI_VERSION} — PC のファイルを暗号化してバ
   account delete                      アカウントとデータを削除
 
 共通オプション:
-  --api-url <url>    API URL（R2VAULT_API_URL でも指定可）
+  --api-url <url>    開発用 API URL（R2VAULT_DEV=1 の場合。R2VAULT_API_URL でも指定可）
   --data-dir <path>  データ保存先（R2VAULT_HOME でも指定可）
   --json             JSON 形式で出力
   --yes              確認プロンプトを省略（一部の確認は必須）
@@ -49,6 +52,9 @@ const HELP = `r2vault ${CLI_VERSION} — PC のファイルを暗号化してバ
   -v, --version      バージョン
 
 restore オプション: --as-of <ISO8601|7d> --prefix <path>
+restore / versions オプション: --disk-path <path>（以前に設定したディスクを読む）
+  --vault-id <id>   同じパスの保管庫を区別（--disk-path と併用）
+config set destination cloud | config set destination disk <path>
 ${AI_ADDON_GUIDANCE}
 billing checkout / portal のオプション: --open（HTTPS URL のみブラウザーで開く）
 config set include|exclude add|delete <glob>  glob を追加・削除（get で一覧）
@@ -76,7 +82,11 @@ export async function runCli(argv: string[], dependencies: CliDependencies): Pro
 async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<number> {
   const { command, positionals, options } = parsed;
   validateCommandArguments(parsed, deps.now?.() ?? new Date());
-  const requestedApiUrl = options.apiUrl ?? deps.apiUrlOverride;
+  if (!deps.allowApiUrlOverride && (options.apiUrl !== undefined
+    || (command === 'config' && positionals[0] === 'set' && positionals[1] === 'api-url'))) {
+    throw new CliArgumentError('API URL の変更は R2VAULT_DEV=1 の場合に利用できます。');
+  }
+  const requestedApiUrl = deps.allowApiUrlOverride ? options.apiUrl ?? deps.apiUrlOverride : undefined;
   const apiUrlOverride = requestedApiUrl === undefined ? undefined : normalizeApiUrl(requestedApiUrl);
   const service = deps.service;
   if (!service) throw new Error('サービスを初期化できませんでした。');
@@ -123,6 +133,8 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
       requireCount(positionals, 1);
       if (!positionals[0]) throw new CliArgumentError('復元先ディレクトリを指定してください。');
       const request: RestoreRequest = { destDir: positionals[0]! };
+      if (options.diskPath !== undefined) request.diskPath = options.diskPath;
+      if (options.vaultId !== undefined) request.vaultId = options.vaultId;
       if (options.asOf !== undefined) request.asOf = parseAsOf(options.asOf, deps.now?.() ?? new Date());
       if (options.prefix !== undefined) {
         if (!options.prefix) throw new CliArgumentError('--prefix にパスを指定してください。');
@@ -132,12 +144,29 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
       writeData(deps.output, options.json, result, formatRestore(result));
       return result.cancelled ? 130 : result.errors.length > 0 ? 1 : 0;
     }
+    case 'versions': {
+      const files = options.vaultId === undefined ? await service.listVersions(options.diskPath)
+        : await service.listVersions(options.diskPath, options.vaultId);
+      const lines = files.flatMap(({ path, versions }) => [
+        path,
+        ...versions.map((entry) => `  ${entry.uploadedAt}  ${formatBytes(entry.size)}${entry.current ? '（最新版）' : ''}`),
+      ]);
+      writeData(deps.output, options.json, files, lines.length ? lines.join('\n') : '保存されている世代はありません。');
+      return 0;
+    }
+    case 'disk-vaults': {
+      const vaults = await service.listDiskVaults();
+      const label = vaults.map(({ path, account, vaultId, connected, hasKey }) =>
+        `${path}  ${account}  ${vaultId}  ${connected ? '接続済み' : '未接続'}${hasKey ? '' : '（端末に暗号鍵なし）'}`).join('\n');
+      writeData(deps.output, options.json, vaults, label || '登録済みのディスク保管庫はありません。');
+      return 0;
+    }
     case 'status': {
       requireCount(positionals, 0);
       const status = await service.getStatus();
       let account: AccountInfo | undefined;
       try {
-        if (await service.getSession()) account = await service.getAccount();
+        if (status.destination.kind === 'cloud' && await service.getSession()) account = await service.getAccount();
       } catch {
         // Account data is optional for the locally stored backup status.
       }
@@ -159,8 +188,12 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
 
 function validateCommandArguments(parsed: ParsedCliArgs, now: Date): void {
   const { command, positionals, options } = parsed;
-  if (!command || !['signup', 'login', 'logout', 'whoami', 'plan', 'backup', 'restore', 'status', 'config', 'billing', 'account'].includes(command)) {
+  if (!command || !['signup', 'login', 'logout', 'whoami', 'plan', 'backup', 'restore', 'versions', 'disk-vaults', 'status', 'config', 'billing', 'account'].includes(command)) {
     throw new CliArgumentError();
+  }
+  if (options.diskPath !== undefined && !isAbsolute(options.diskPath)) throw new CliArgumentError('--disk-path には絶対パスを指定してください。');
+  if (options.vaultId !== undefined && (options.diskPath === undefined || !isDiskVaultId(options.vaultId))) {
+    throw new CliArgumentError('--vault-id には --disk-path と保管庫 ID を指定してください。');
   }
 
   switch (command) {
@@ -171,6 +204,8 @@ function validateCommandArguments(parsed: ParsedCliArgs, now: Date): void {
     case 'plan':
     case 'backup':
     case 'status':
+    case 'versions':
+    case 'disk-vaults':
       requireCount(positionals, 0);
       return;
     case 'restore':
@@ -202,6 +237,10 @@ function validateConfigArguments(args: string[], options: ParsedCliArgs['options
   if (action !== 'set' || args.length < 2) throw new CliArgumentError();
 
   const key = args[1]!;
+  if (key === 'destination') {
+    parseDestination(args, options.remove);
+    return;
+  }
   if (key === 'retention') {
     if (args.length !== 3 || options.remove || (args[2] !== '0' && args[2] !== '7')) {
       throw new CliArgumentError('retention は 0 または 7 を指定してください。');
@@ -234,13 +273,20 @@ function validateConfigArguments(args: string[], options: ParsedCliArgs['options
     }
     return;
   }
-  throw new CliArgumentError('設定キーは retention、roots、exclude、include、api-url です。');
+  validateConfigKey(key);
+  throw new CliArgumentError();
 }
 
 function validateConfigKey(key: string): void {
-  if (!['retention', 'roots', 'exclude', 'include', 'api-url'].includes(key)) {
-    throw new CliArgumentError('設定キーは retention、roots、exclude、include、api-url です。');
+  if (!['retention', 'roots', 'exclude', 'include', 'api-url', 'destination'].includes(key)) {
+    throw new CliArgumentError('設定キーは retention、roots、exclude、include、api-url、destination です。');
   }
+}
+
+function parseDestination(args: string[], remove: boolean): BackupDestination {
+  if (!remove && args[2] === 'cloud' && args.length === 3) return { kind: 'cloud' };
+  if (!remove && args[2] === 'disk' && args.length === 4 && isAbsolute(args[3]!)) return { kind: 'disk', path: args[3]! };
+  throw new CliArgumentError('config set destination cloud または config set destination disk <絶対パス> を指定してください。');
 }
 
 function parseBillingArguments(args: string[]): ['checkout', PaidPlanId] | ['portal'] | ['ai', 'on' | 'off'] {
@@ -349,6 +395,12 @@ async function configure(
   if (action !== 'set' || args.length < 2) throw new CliArgumentError();
 
   const key = args[1]!;
+  if (key === 'destination') {
+    const updated = await service.updateConfig({ destination: parseDestination(args, options.remove) });
+    const status = await service.getStatus();
+    writeData(output, options.json, { key, value: updated.destination, status: status.destination }, formatDestinationStatus(status.destination));
+    return 0;
+  }
   const config = await service.getConfig();
   if (key === 'retention') {
     if (args.length !== 3 || options.remove || (args[2] !== '0' && args[2] !== '7')) throw new CliArgumentError('retention は 0 または 7 を指定してください。');
@@ -396,7 +448,8 @@ async function configure(
     writeData(output, options.json, { key, value: updated[key] }, `${key} を更新しました（${updated[key].length} 件）。`);
     return 0;
   }
-  throw new CliArgumentError('設定キーは retention、roots、exclude、include、api-url です。');
+  validateConfigKey(key);
+  throw new CliArgumentError();
 }
 
 async function billing(
@@ -461,7 +514,8 @@ function getConfigValue(config: VaultConfig, key: string): unknown {
     case 'exclude': return config.exclude;
     case 'include': return config.include;
     case 'api-url': return config.apiUrl;
-    default: throw new CliArgumentError('設定キーは retention、roots、exclude、include、api-url です。');
+    case 'destination': return config.destination;
+    default: validateConfigKey(key); throw new CliArgumentError();
   }
 }
 
@@ -471,6 +525,7 @@ function formatConfigValue(key: string, value: unknown): string {
   }
   if (key === 'roots') return `roots: ${formatRoots(value as 'all' | string[])}`;
   if (key === 'schedule') return `schedule: ${JSON.stringify(value)}`;
+  if (key === 'destination') return `destination: ${JSON.stringify(value)}`;
   return `${key}: ${String(value)}`;
 }
 
@@ -482,6 +537,7 @@ function formatConfig(config: VaultConfig): string {
     `exclude: ${config.exclude.length ? config.exclude.join(', ') : '(登録なし)'}`,
     `include: ${config.include.length ? config.include.join(', ') : '(登録なし)'}`,
     `schedule: ${JSON.stringify(config.schedule)}`,
+    formatConfigValue('destination', config.destination),
   ].join('\n');
 }
 
@@ -588,11 +644,19 @@ function formatRestore(result: RestoreResult): string {
 }
 
 function formatStatus(status: RunStatus, account?: AccountInfo): string {
-  const lines = [`実行状態: ${status.running ?? '待機中'}`];
+  const lines = [`実行状態: ${status.running ?? '待機中'}`, formatDestinationStatus(status.destination)];
   if (account) lines.push(...formatPlanSummary(account));
   if (status.nextRunAt) lines.push(`次回実行: ${status.nextRunAt}`);
   if (status.lastBackup) lines.push(`最後のバックアップ: ${status.lastBackup.finishedAt}（${status.lastBackup.uploaded} 件、失敗 ${status.lastBackup.failed.length} 件）`);
   else lines.push('最後のバックアップ: なし');
+  return lines.join('\n');
+}
+
+function formatDestinationStatus(destination: RunStatus['destination']): string {
+  if (destination.kind === 'cloud') return '保存先: クラウド';
+  const lines = [`保存先: ディスク ${destination.path}（${destination.connected ? '接続済み' : '利用不可'}）`];
+  if (destination.freeBytes !== null) lines.push(`空き容量: ${formatBytes(destination.freeBytes)}`);
+  if (destination.sameVolume) lines.push('同じディスクだと、ディスクが壊れたときに一緒に失われます。外付けのディスクをおすすめします。');
   return lines.join('\n');
 }
 
@@ -685,12 +749,18 @@ const UPLOAD_LIMIT_NEXT = '来月1日 00:00 UTC（日本時間 09:00）からバ
 const MANIFEST_LIMIT_NEXT = 'マニフェスト枠の更新後に、もう一度バックアップしてください。';
 
 function serviceErrorText(error: VaultServiceError): { message: string; next?: string; exitCode: number } {
+  if (error instanceof DiskPlanNotAllowedError) {
+    return { message: error.message, next: '接続して契約を確認してください。', exitCode: 4 };
+  }
   switch (error.code) {
     case 'not_signed_in': return { message: 'ログインしていません。', next: 'r2vault login を実行してください。', exitCode: 3 };
     case 'no_key': return { message: 'この端末に暗号鍵がありません。', next: 'r2vault login を実行してリカバリーフレーズを入力してください。', exitCode: 3 };
     case 'bad_credentials': return { message: 'メールアドレスまたはパスワードを確認してください。', exitCode: 1 };
     case 'subscription_inactive': return { message: 'サブスクリプションが有効ではありません。', next: 'r2vault billing checkout <plan> を実行してください。', exitCode: 4 };
     case 'quota_exceeded': return { message: '保存容量を超えています。', next: '不要なファイルを除外するか、プランを変更してください。', exitCode: 4 };
+    case 'destination_full': return { message: '保存先ディスクの空き容量が不足しています（1 GiB の空きを残します）。', exitCode: 4 };
+    case 'destination_state_corrupt': return { message: '保管庫の状態を確認できません。保管庫を保全し、復旧手順を確認してください。', exitCode: 4 };
+    case 'destination_unavailable': return { message: '保存先ディスクにアクセスできません。', next: '選んだディスクとフォルダーを確認してください。', exitCode: 6 };
     case 'sync_limit_exceeded': return { message: 'Free は月1回まで。プランを上げるか来月まで待ってください。 r2vault billing checkout plus', exitCode: 4 };
     case 'upload_limit_exceeded': return error.limitScope === 'manifest'
       ? { message: '今月のマニフェスト書き込み回数の上限に達しました。', next: MANIFEST_LIMIT_NEXT, exitCode: 4 }

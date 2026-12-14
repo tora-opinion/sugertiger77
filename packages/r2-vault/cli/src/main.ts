@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createFileSecretStore, createVaultService } from 'r2-vault-client';
+import { allowsDevelopmentApiUrl, createFileSecretStore, createVaultService } from 'r2-vault-client';
 import { normalizeApiUrl, parseCliArguments, resolveDataDir } from './args.js';
 import { runCli } from './cli.js';
 import { createNodeOutput, createNodePrompter } from './io.js';
@@ -33,7 +33,8 @@ async function main(): Promise<number> {
   if (parsed.options.help || parsed.options.version) return runCli(argv, { output, prompter });
 
   const dataDir = resolveDataDir(parsed.options, process.env, process.platform, homedir());
-  const configuredApiUrl = parsed.options.apiUrl ?? process.env.R2VAULT_API_URL;
+  const allowApiUrlOverride = allowsDevelopmentApiUrl(process.env.R2VAULT_DEV);
+  const configuredApiUrl = allowApiUrlOverride ? parsed.options.apiUrl ?? process.env.R2VAULT_API_URL : undefined;
   let apiUrl: string | undefined;
   try {
     apiUrl = configuredApiUrl ? normalizeApiUrl(configuredApiUrl) : undefined;
@@ -45,6 +46,7 @@ async function main(): Promise<number> {
   const service = createVaultService({
     dataDir,
     secrets: createFileSecretStore(join(dataDir, 'secrets')),
+    allowApiUrlOverride,
     ...(apiUrl ? { defaultApiUrl: apiUrl } : {}),
     ...(platform ? { platform } : {}),
     homeDir: homedir(),
@@ -55,6 +57,7 @@ async function main(): Promise<number> {
   try {
     return await runCli(argv, {
       service,
+      allowApiUrlOverride,
       apiUrlOverride: apiUrl,
       output,
       prompter,

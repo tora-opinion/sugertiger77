@@ -12,6 +12,8 @@ const options = {
   ai: { type: 'boolean' },
   'as-of': { type: 'string' },
   prefix: { type: 'string' },
+  'disk-path': { type: 'string' },
+  'vault-id': { type: 'string' },
   remove: { type: 'boolean' },
 } satisfies ParseArgsConfig['options'];
 
@@ -27,6 +29,8 @@ export interface CliOptions {
   ai: boolean;
   asOf?: string;
   prefix?: string;
+  diskPath?: string;
+  vaultId?: string;
   remove: boolean;
 }
 
@@ -68,6 +72,10 @@ export function parseCliArguments(argv: string[]): ParsedCliArgs {
     commandOptions.add('as-of');
     commandOptions.add('prefix');
   }
+  if (command === 'restore' || command === 'versions') {
+    commandOptions.add('disk-path');
+    commandOptions.add('vault-id');
+  }
   if (command === 'billing') {
     if (rest[0] === 'checkout' || rest[0] === 'portal') commandOptions.add('open');
     if (rest[0] === 'checkout') commandOptions.add('ai');
@@ -97,6 +105,8 @@ export function parseCliArguments(argv: string[]): ParsedCliArgs {
       ai: values.ai === true,
       asOf: stringOption(values['as-of'], '--as-of'),
       prefix: stringOption(values.prefix, '--prefix'),
+      diskPath: stringOption(values['disk-path'], '--disk-path'),
+      vaultId: stringOption(values['vault-id'], '--vault-id'),
       remove: values.remove === true,
     },
   };

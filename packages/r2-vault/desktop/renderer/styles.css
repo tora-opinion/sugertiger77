@@ -246,6 +246,10 @@ input[type="time"], select { padding: 8px 12px; border: 1px solid var(--line); b
 .check input { margin-top: 4px; accent-color: var(--accent); }
 .check .t { font-weight: 500; }
 .check .d { color: var(--muted); font-size: 12px; }
+.check.disabled { cursor: not-allowed; opacity: .55; }
+.dest-disk { display: grid; gap: 8px; }
+.dest-disk .r { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; }
+.dest-disk .path, .hero-store .path { overflow-wrap: anywhere; }
 .next-run { padding: 14px 18px; display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
 .next-run .big { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
 
@@ -283,6 +287,7 @@ input[type="time"], select { padding: 8px 12px; border: 1px solid var(--line); b
 .shell.bare .nav { display: none; }
 .auth-wrap { min-height: 100%; display: grid; place-items: center; padding: 24px; }
 .auth-card { width: min(440px, 100%); padding: 32px 32px 28px; }
+.auth-card.wide { width: min(600px, 100%); }
 .auth-card .brand { padding: 0 0 18px; }
 .auth-card h1 { font-size: 22px; font-weight: 500; margin-bottom: 4px; }
 .auth-card .lead { color: var(--muted); margin-bottom: 20px; }

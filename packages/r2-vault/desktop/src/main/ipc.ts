@@ -1,6 +1,6 @@
 import { isAbsolute, relative, resolve, sep, win32, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isCheckoutOptions, VaultServiceError } from 'r2-vault-client';
+import { isCheckoutOptions, isDiskVaultId, VaultServiceError } from 'r2-vault-client';
 import { PAID_PLAN_IDS, type PaidPlanId, type UploadLimitScope } from 'r2-vault-contracts';
 import type {
   BackupResult,
@@ -18,6 +18,7 @@ const IPC_CHANNEL_PREFIX = 'r2-vault:invoke:';
 
 const ERROR_CODES = new Set<VaultErrorCode>([
   'not_signed_in', 'no_key', 'bad_credentials', 'subscription_inactive', 'quota_exceeded',
+  'destination_full', 'destination_unavailable', 'destination_state_corrupt',
   'sync_limit_exceeded', 'upload_limit_exceeded', 'plan_not_allowed', 'billing_unavailable', 'payment_method_required', 'ai_addon_period_ending',
   'network', 'cancelled', 'busy', 'invalid_input', 'internal',
 ]);
@@ -133,7 +134,7 @@ function validateStringList(value: unknown, maxItems: number): string[] {
 
 function validateConfigPatch(value: unknown): Partial<VaultConfig> {
   const patch = requireRecord(value);
-  const allowedKeys = new Set(['apiUrl', 'retentionDays', 'roots', 'exclude', 'include', 'schedule']);
+  const allowedKeys = new Set(['apiUrl', 'retentionDays', 'roots', 'exclude', 'include', 'schedule', 'destination']);
   failIf(Object.keys(patch).some((key) => !allowedKeys.has(key)));
   if (patch.apiUrl !== undefined) {
     const apiUrl = requireString(patch.apiUrl, 2_048, 1);
@@ -152,12 +153,20 @@ function validateConfigPatch(value: unknown): Partial<VaultConfig> {
   if (patch.exclude !== undefined) validateStringList(patch.exclude, 1_000);
   if (patch.include !== undefined) validateStringList(patch.include, 1_000);
   if (patch.schedule !== undefined) validateSchedule(patch.schedule);
+  if (patch.destination !== undefined) {
+    const destination = requireRecord(patch.destination);
+    if (destination.kind === 'cloud') failIf(Object.keys(destination).length !== 1);
+    else {
+      failIf(destination.kind !== 'disk' || Object.keys(destination).length !== 2);
+      requireAbsolutePath(destination.path);
+    }
+  }
   return patch as Partial<VaultConfig>;
 }
 
 function validateRestoreRequest(value: unknown): RestoreRequest {
   const request = requireRecord(value);
-  const allowedKeys = new Set(['destDir', 'asOf', 'pathPrefix']);
+  const allowedKeys = new Set(['destDir', 'asOf', 'pathPrefix', 'diskPath', 'vaultId']);
   failIf(Object.keys(request).some((key) => !allowedKeys.has(key)));
   const destDir = requireAbsolutePath(request.destDir);
   let asOf: string | undefined;
@@ -170,7 +179,16 @@ function validateRestoreRequest(value: unknown): RestoreRequest {
     pathPrefix = requireAbsolutePath(request.pathPrefix);
     failIf(pathPrefix.split(/[\\/]/).some((part) => part === '..' || part === '.'));
   }
-  return { destDir, ...(asOf !== undefined ? { asOf } : {}), ...(pathPrefix !== undefined ? { pathPrefix } : {}) };
+  return {
+    destDir, ...(asOf !== undefined ? { asOf } : {}), ...(pathPrefix !== undefined ? { pathPrefix } : {}),
+    ...(request.diskPath !== undefined ? { diskPath: requireAbsolutePath(request.diskPath) } : {}),
+    ...(request.vaultId !== undefined ? { vaultId: requireVaultId(request.diskPath, request.vaultId) } : {}),
+  };
+}
+
+function requireVaultId(path: unknown, value: unknown): string {
+  if (path === undefined || !isDiskVaultId(value)) throw invalidInput();
+  return value;
 }
 
 function validateSender(event: unknown, deps: RegisterIpcDeps): boolean {
@@ -402,6 +420,14 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
     requireArgs(args, 1);
     const request = validateRestoreRequest(args[0]);
     return runHeavy('restore', (signal) => service.restore(request, { signal, onProgress: (event) => progress('restore', event) }));
+  });
+  register('listDiskVaults', (args) => { requireArgs(args, 0); return service.listDiskVaults(); });
+  register('listVersions', (args) => {
+    if (args.length === 0) return service.listVersions();
+    const path = requireAbsolutePath(args[0]);
+    if (args.length === 1) return service.listVersions(path);
+    requireArgs(args, 2);
+    return service.listVersions(path, requireVaultId(path, args[1]));
   });
   register('getStatus', async (args) => {
     requireArgs(args, 0);

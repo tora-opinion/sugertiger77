@@ -6,6 +6,7 @@ const CHANNEL_PREFIX = 'r2-vault:invoke:';
 const IPC_EVENT_CHANNEL = 'r2-vault:event';
 const ERROR_CODES = new Set([
   'not_signed_in', 'no_key', 'bad_credentials', 'subscription_inactive', 'quota_exceeded',
+  'destination_full', 'destination_unavailable', 'destination_state_corrupt',
   'sync_limit_exceeded', 'upload_limit_exceeded', 'plan_not_allowed', 'billing_unavailable', 'payment_method_required', 'ai_addon_period_ending',
   'network', 'cancelled', 'busy', 'invalid_input', 'internal',
 ]);
@@ -113,6 +114,8 @@ const bridge: DesktopBridge = {
   plan: () => invoke('plan'),
   backup: () => invoke('backup'),
   restore: (request) => invoke('restore', request),
+  listDiskVaults: () => invoke('listDiskVaults'),
+  listVersions: (...args) => invoke('listVersions', ...args),
   getStatus: () => invoke('getStatus'),
   cancel: () => invoke('cancel'),
   pickDirectory: () => invoke('pickDirectory'),

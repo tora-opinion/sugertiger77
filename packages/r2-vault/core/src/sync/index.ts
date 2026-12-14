@@ -102,6 +102,7 @@ export class VaultApiError extends Error {
 
 /** サーバーAPI(D/E)のクライアント。 */
 export interface VaultApiClient extends LlmClient {
+  readonly replayPendingDiskManifest?: true;
   uploadUrls(objects: Array<{ objectKey: string; size: number }>): Promise<Map<string, string>>;
   downloadUrls(objectKeys: string[]): Promise<DownloadUrlMap>;
   commit(uploaded: string[], deleted: string[], manifest?: ManifestCommitRequest, deleteBaseVersion?: number): Promise<CommitResponse>;
@@ -767,6 +768,19 @@ function validateManifest(value: unknown, clock: SyncClock): Manifest {
   };
 }
 
+function referencedKeys(manifest: Manifest): Set<string> {
+  const references = new Set<string>();
+  for (const entry of Object.values(manifest.entries)) {
+    references.add(entry.objectKey);
+    for (const version of entry.versions ?? []) references.add(version.objectKey);
+  }
+  return references;
+}
+
+export function readManifestDataKeys(value: unknown): Set<string> {
+  return referencedKeys(validateManifest(value, { now: () => new Date(), expiryEnabled: false }));
+}
+
 function cloneManifest(manifest: Manifest): Manifest {
   const entries = Object.create(null) as Manifest['entries'];
   for (const [filePath, entry] of Object.entries(manifest.entries)) {
@@ -1063,15 +1077,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const decrypted = await opts.crypto.decryptJson<unknown>(opts.key, encrypted);
     const manifest = validateManifest(decrypted, clock);
     return { manifest, version: manifestVersion, deletionEpoch, clock };
-  }
-
-  function referencedKeys(manifest: Manifest): Set<string> {
-    const references = new Set<string>();
-    for (const entry of Object.values(manifest.entries)) {
-      references.add(entry.objectKey);
-      for (const version of entry.versions ?? []) references.add(version.objectKey);
-    }
-    return references;
   }
 
   async function cleanupUnpublished(
@@ -1741,6 +1746,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       let applied = false;
       if (loaded.version > baseVersion) {
         // The CAS can no longer win. Replay only checks the adoption receipt.
+        applied = await replayManifest(pendingManifest);
+      } else if (opts.api.replayPendingDiskManifest && deletionEpoch === loaded.deletionEpoch) {
+        // Disk has no monthly sync charge. Finish the journaled publication even if the source is gone.
         applied = await replayManifest(pendingManifest);
       } else if (baseVersion === 0 && planFingerprint !== undefined && deletionEpoch === loaded.deletionEpoch) {
         // At version zero a replay can spend the first monthly sync. Reuse only
