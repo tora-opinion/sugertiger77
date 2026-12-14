@@ -249,10 +249,8 @@ it.each(['adoption first', 'deletion first'] as const)('fences a stale sync proc
   const file = await h.file('race.txt', 'Recoverable encrypted backup');
   const dataCommitted = gate<string>();
   const resumeA = gate<void>();
-  const deleteRequested = gate<number>();
-  const resumeB = gate<void>();
   let adoptionStatus: number | undefined;
-  let deleteStatus: number | undefined;
+  let takeoverDeletes = 0;
   const a = h.engine(async (input, init) => {
     const req = new Request(input, init);
     const commit = await commitBody(req);
@@ -267,46 +265,46 @@ it.each(['adoption first', 'deletion first'] as const)('fences a stale sync proc
   const b = h.engine(async (input, init) => {
     const req = new Request(input, init);
     const commit = await commitBody(req);
-    if (!commit?.deleted.length) return h.fetch(req);
-    deleteRequested.resolve(commit.deleteBaseVersion!);
-    await resumeB.promise;
-    const response = await h.fetch(req);
-    deleteStatus = response.status;
-    return response;
+    if (commit?.deleted.length) takeoverDeletes += 1;
+    return h.fetch(req);
   }, { stateStore: stateStore() });
 
   const runA = a.run([file]);
   const objectKey = await dataCommitted.promise;
   const r2Key = `u/${h.userId}/${objectKey}`;
   try {
-    expect((await stateStore().load()).unpublishedUploads).toEqual([[objectKey, 'data-commit-pending']]);
+    // Every upload is journaled with its path and content before the data commit.
+    expect((await stateStore().load()).unpublishedUploads).toEqual([[objectKey, expect.objectContaining({
+      path: file.entry.path, sha256: expect.stringMatching(/^[a-f0-9]{64}$/), dataCommitPending: true,
+    })]]);
     expect(h.objectUsage()).toMatchObject([{ object_key: objectKey }]);
     await expect(b.cleanupPendingUploads()).rejects.toThrow('Sync state is locked');
     const stale = new Date(Date.now() - 601_000);
     await utimes(`${statePath}.lock`, stale, stale);
-    const runB = b.cleanupPendingUploads();
-    expect(await deleteRequested.promise).toBe(0);
+    // A process that takes over the lock keeps a committed upload whose path and content are journaled.
+    await b.cleanupPendingUploads();
+    expect(takeoverDeletes).toBe(0);
+    expect(h.bucket.objects.has(r2Key)).toBe(true);
+    // The server still fences a stale deletion against the adoption, whichever reaches it first.
+    const staleDelete = () => h.post('commit', { uploaded: [], deleted: [objectKey], deleteBaseVersion: 0 });
     if (order === 'adoption first') {
       resumeA.resolve();
       const result = await runA;
       expect(result).toMatchObject({ uploaded: 1, failed: [] });
       expect(result.manifest.entries[file.entry.path].objectKey).toBe(objectKey);
-      expect((await h.post('commit', { uploaded: [], deleted: [objectKey] })).status).toBe(409);
-      resumeB.resolve();
-      await runB;
-      expect([adoptionStatus, deleteStatus]).toEqual([200, 409]);
+      expect((await staleDelete()).status).toBe(409);
+      expect(adoptionStatus).toBe(200);
       expect(h.manifest()).toMatchObject({ version: 1 });
       expect(h.syncUsage()).toEqual([{ sync_count: 1 }]);
       expect(h.objectUsage()).toMatchObject([{ object_key: objectKey }]);
       expect(h.bucket.objects.has(r2Key)).toBe(true);
       expect(await b.restore(path.join(h.root, 'restored'))).toEqual({ restored: 1 });
     } else {
-      resumeB.resolve();
-      await runB;
+      expect((await staleDelete()).status).toBe(200);
       resumeA.resolve();
       const result = await runA;
       expect(result).toMatchObject({ uploaded: 0, failed: [{ error: expect.stringContaining('objects were deleted') }] });
-      expect([adoptionStatus, deleteStatus]).toEqual([409, 200]);
+      expect(adoptionStatus).toBe(409);
       expect(h.manifest()).toBeUndefined();
       expect(h.syncUsage()).toEqual([]);
       expect(h.objectUsage()).toEqual([]);
@@ -314,7 +312,6 @@ it.each(['adoption first', 'deletion first'] as const)('fences a stale sync proc
     }
   } finally {
     resumeA.resolve();
-    resumeB.resolve();
     await runA;
   }
 });
@@ -334,7 +331,9 @@ it.each(['resume the original stage', 'reclaim when the stage is missing'] as co
   const pending = persisted.pendingManifest!;
   expect(pending).toMatchObject({ baseVersion: 0, deletionEpoch: 0, stagingKey: expect.stringMatching(/^manifest-/) });
   const [data] = h.objectUsage();
-  expect(persisted.unpublishedUploads).toEqual([[data.object_key, 0]]);
+  expect(persisted.unpublishedUploads).toEqual([[data.object_key, expect.objectContaining({
+    path: file.entry.path, sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+  })]]);
   const size = Number(data.size);
   expect(size).toBeGreaterThan(170);
   h.sqlite.prepare('UPDATE users SET bytes_used = ? WHERE id = ?').run(PLAN_QUOTA_BYTES.free - 170, h.userId);
@@ -348,12 +347,13 @@ it.each(['resume the original stage', 'reclaim when the stage is missing'] as co
   const recovered = await restarted.run([file]);
   expect(recovered).toMatchObject({ uploaded: 1, failed: [] });
   const recoveredKey = recovered.manifest.entries[file.entry.path].objectKey;
+  // The committed upload is journaled with its content, so both recoveries publish the same object.
+  expect(recoveredKey).toBe(data.object_key);
+  expect(h.bucket.objects.has(`u/${h.userId}/${data.object_key}`)).toBe(true);
   if (recovery === 'resume the original stage') {
     expect(h.manifest()).toMatchObject({ version: 1, object_key: pending.stagingKey });
-    expect(recoveredKey).toBe(data.object_key);
   } else {
-    expect(recoveredKey).not.toBe(data.object_key);
-    expect(h.bucket.objects.has(`u/${h.userId}/${data.object_key}`)).toBe(false);
+    expect(h.manifest()).toMatchObject({ version: 1 });
   }
   expect(h.objectUsage()).toEqual([{ object_key: recoveredKey, size }]);
   expect(h.syncUsage()).toEqual([{ sync_count: 1 }]);
