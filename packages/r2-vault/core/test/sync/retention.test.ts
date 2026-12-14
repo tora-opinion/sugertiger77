@@ -261,6 +261,46 @@ describe('sync retention', () => {
     expect(await sync.run(candidates, undefined, options)).toMatchObject({ uploaded: 2, failed: [] });
   });
 
+  it('stops reading and leaves expired tombstones intact when sync-limit cleanup is cancelled', async () => {
+    const f = await fixture();
+    const first = await f.file('first.txt', 'A'.repeat(256 * 1024));
+    const second = await f.file('second.txt', 'still on disk');
+    const candidates = [first, second];
+    const stateStore = createFileStateStore(path.join(f.root, 'sync.json'));
+    const sync = f.engine({ stateStore });
+    const { manifest } = await sync.run(candidates);
+    const pendingDeleted = candidates.map(({ entry }, index) => {
+      const current = manifest.entries[entry.path];
+      const key = opaqueKey(index);
+      f.objects.set(key, f.objects.get(current.objectKey)!);
+      return { ...removedVersion(current), key };
+    });
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, { ...manifest, pendingDeleted })));
+    f.clock.date = new Date(start + 7 * dayMs);
+    const commitsBefore = f.commits.length;
+    const scan = async () => ({ candidates, scope: f.completeScan.scope });
+    const controller = new AbortController();
+    const { createReadStream: readStream } = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const reads = vi.mocked(createReadStream);
+    reads.mockClear().mockImplementationOnce((...args) => {
+      const stream = readStream(...args);
+      stream.once('data', () => controller.abort());
+      return stream;
+    });
+
+    await expect(sync.cleanupAfterSyncLimit(scan, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(reads).toHaveBeenCalledTimes(1);
+    const stream = reads.mock.results[0].value as ReturnType<typeof createReadStream>;
+    expect(stream.bytesRead).toBeGreaterThan(0);
+    expect(stream.bytesRead).toBeLessThan(first.entry.size);
+    expect(stream.closed).toBe(true);
+    expect(f.commits).toHaveLength(commitsBefore);
+    for (const { key } of pendingDeleted) expect(f.objects.has(key)).toBe(true);
+
+    await sync.cleanupAfterSyncLimit(scan);
+    expect(f.commits.slice(commitsBefore).flatMap(({ deleted }) => deleted)).toEqual(pendingDeleted.map(({ key }) => key));
+  });
+
   it('leaves the initial manifest absent when every read fails', async () => {
     const f = await fixture();
     const file = await f.file('disappeared.txt', 'local contents');
@@ -1992,6 +2032,7 @@ describe('sync retention', () => {
       expect(recovered.failed).toEqual([]);
       expect(recovered.uploaded).toBe(loseReply ? 1 : 0);
       expect(f.objects.has(original.objectKey)).toBe(!existingHistory);
+      if (loseReply && retained) expect((await state.load()).knownPaths).not.toContain(filePath);
     }
     expect((await state.load()).unpublishedUploads).toBeUndefined();
     expect((await state.load()).pendingManifest).toBeUndefined();
@@ -2249,13 +2290,19 @@ describe('sync retention', () => {
     const baseline = (await f.engine().run([original])).manifest;
     const filePath = original.entry.path;
     f.clock.date = new Date(start + 3000);
-    const peerFile = await f.file('conflict-reload.txt', 'peer current contents');
+    const fixedMtime = new Date(start);
+    const peerFile = await f.file('conflict-reload.txt', 'BBBB');
+    await utimes(filePath, fixedMtime, fixedMtime);
+    peerFile.entry.mtimeMs = (await stat(filePath)).mtimeMs;
     const peer = (await f.engine().run([peerFile])).manifest;
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, baseline)));
     f.storage.version = 1;
     f.clock.date = new Date(start + 2000);
-    const contents = 'unique interrupted upload';
+    const contents = 'AAAA';
     const local = await f.file('conflict-reload.txt', contents);
+    await utimes(filePath, fixedMtime, fixedMtime);
+    local.entry.mtimeMs = (await stat(filePath)).mtimeMs;
+    expect(peer.entries[filePath]).toMatchObject({ size: local.entry.size, mtimeMs: local.entry.mtimeMs });
     const statePath = path.join(f.root, 'conflict-reload-state.json');
     const stateStore = createFileStateStore(statePath);
     const commitStart = f.commits.length;
@@ -2321,6 +2368,12 @@ describe('sync retention', () => {
     const dest = path.join(f.root, 'conflict-reload-restore');
     expect(await restarted.restore(dest, { asOf: journal.createdAt })).toEqual({ restored: 1 });
     expect(await readFile(f.restoredPath(dest, filePath), 'utf8')).toBe(contents);
+
+    vi.mocked(open).mockReset();
+    f.clock.date = new Date(start + 5000);
+    const next = await restarted.run([local]);
+    expect(next).toMatchObject({ uploaded: 1, failed: [] });
+    expect(next.manifest.entries[filePath].sha256).toBe(journal.sha256);
   });
 
   it('recovers the new owner’s committed upload after both owners stop before publication', async () => {

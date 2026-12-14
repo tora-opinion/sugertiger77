@@ -832,18 +832,21 @@ async function closeReadOnlyHandle(handle: FileHandle | undefined): Promise<void
   }
 }
 
-async function analyzeFile(entry: FileEntry, crypto: CryptoApi): Promise<HashedFile> {
+async function analyzeFile(entry: FileEntry, crypto: CryptoApi, signal?: AbortSignal): Promise<HashedFile> {
+  signal?.throwIfAborted();
   const { handle, snapshot } = await openSourceFile(entry);
   try {
+    signal?.throwIfAborted();
     const hash = createHash('sha256');
     let plaintextSize = 0;
-    for await (const bytes of createReadStream(entry.path, { fd: handle.fd, start: 0, autoClose: false })) {
+    for await (const bytes of createReadStream(entry.path, { fd: handle, start: 0, autoClose: false, signal })) {
       const chunkBytes = bytes as Uint8Array;
       hash.update(chunkBytes);
       plaintextSize += chunkBytes.byteLength;
     }
     const sha256 = hash.digest('hex');
     await assertSourceFileUnchanged(entry, handle, snapshot);
+    signal?.throwIfAborted();
     if (!sha256 || plaintextSize !== snapshot.size) throw new Error('File changed while hashing');
     const cipherSize = crypto.ciphertextSize(plaintextSize);
     if (!Number.isSafeInteger(cipherSize) || cipherSize < 0) throw new Error('Ciphertext size is invalid');
@@ -958,7 +961,7 @@ export interface SyncEngine {
   /** Retry removal of unpublished uploads without scanning or writing a manifest. */
   cleanupPendingUploads(): Promise<void>;
   /** Reclaim published tombstones after the sync limit, scanning only if the grace period has elapsed. */
-  cleanupAfterSyncLimit(scan: PendingDeleteScan): Promise<void>;
+  cleanupAfterSyncLimit(scan: PendingDeleteScan, signal?: AbortSignal): Promise<void>;
   /** 復元。destDir 配下に元のパス構造（ドライブ文字は先頭ディレクトリ化）で書き出す */
   restore(destDir: string, filter?: RestoreFilter | RestoreOptions, asOf?: string | Date): Promise<RestoreResult>;
 }
@@ -1126,25 +1129,33 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     return cleanupWithoutPublication();
   }
 
-  async function cleanupWithoutPublication(scan?: PendingDeleteScan): Promise<void> {
+  async function cleanupWithoutPublication(scan?: PendingDeleteScan, signal?: AbortSignal): Promise<void> {
     await enqueueRun(async () => {
+      signal?.throwIfAborted();
       const state = await stateStore.load();
       const unpublished = new Map(state.unpublishedUploads);
       if (!unpublished.size && !scan) return;
       const snapshot = await readManifest();
       const timestamp = snapshot.clock.now();
+      const acknowledged = new Set(state.acknowledgedDeletes?.keys);
+      // Finish the scan and validation before any cleanup can commit a deletion.
+      let eligible: string[] = [];
+      if (scan && snapshot.deletionEpoch !== undefined) {
+        const expired = expiredPendingDeletes(snapshot, timestamp, acknowledged);
+        if (expired.length > 0) {
+          signal?.throwIfAborted();
+          const { candidates, scope } = await scan();
+          ({ eligible } = await eligiblePendingDeletes(snapshot, expired, observedFiles(candidates), normalizedScope(scope), { signal }));
+        }
+      }
+      signal?.throwIfAborted();
       const resolvedUploads = new Set<string>();
       if (unpublished.size) {
         protectLegacyRescues(unpublished);
         await cleanupUnpublished(unpublished, unpublished.keys(), snapshot, new Set(), resolvedUploads);
         await saveUnpublished(state, unpublished, resolvedUploads);
       }
-      if (!scan || snapshot.deletionEpoch === undefined) return;
-      const acknowledged = new Set(state.acknowledgedDeletes?.keys);
-      const expired = expiredPendingDeletes(snapshot, timestamp, acknowledged);
-      if (expired.length === 0) return;
-      const { candidates, scope } = await scan();
-      const { eligible } = await eligiblePendingDeletes(snapshot, expired, observedFiles(candidates), normalizedScope(scope));
+      signal?.throwIfAborted();
       const deleted = await flushDeleted(eligible, snapshot, new Set());
       if (deleted.size > 0) {
         for (const key of deleted) acknowledged.add(key);
@@ -1277,9 +1288,12 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     expired: PendingDelete[],
     observed: ReadonlyMap<string, FileEntry>,
     scope: SyncScope | undefined,
-    failedPaths: ReadonlySet<string> = new Set(),
-    hashes: Map<string, HashedFile> = new Map(),
-    onUnpublishedContent?: (filePath: string) => void,
+    { failedPaths = new Set<string>(), hashes = new Map<string, HashedFile>(), onUnpublishedContent, signal }: {
+      failedPaths?: ReadonlySet<string>;
+      hashes?: Map<string, HashedFile>;
+      onUnpublishedContent?: (filePath: string) => void;
+      signal?: AbortSignal;
+    },
   ): Promise<{ eligible: string[]; protectedCount: number }> {
     const eligible: string[] = [];
     let protectedCount = 0;
@@ -1301,10 +1315,11 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       let hash = hashes.get(filePath);
       try {
         if (hash) await verifyHashedSource(local, hash);
-        else hash = await analyzeFile(local, opts.crypto);
+        else hash = await analyzeFile(local, opts.crypto, signal);
         hashes.set(filePath, hash);
         if (entryHasContent(entry, hash.sha256)) return true;
       } catch {
+        signal?.throwIfAborted();
         // An unreadable source cannot authorize a delete.
       }
       onUnpublishedContent?.(filePath);
@@ -1313,6 +1328,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
     async function allObservedContentPublished(locals: readonly FileEntry[], tombstonePath: string): Promise<boolean> {
       for (const local of locals) {
+        signal?.throwIfAborted();
         if (!protectedByPublication.has(local.path)) {
           protectedByPublication.set(local.path, await hasPublishedContent(local, tombstonePath));
         }
@@ -1322,6 +1338,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
 
     for (const { key, path: filePath } of expired) {
+      signal?.throwIfAborted();
       if (filePath === undefined || scope === undefined || snapshot.deletionEpoch === undefined) {
         protectedCount += 1;
         continue;
@@ -1805,8 +1822,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     if (!trustedClock(loaded)) warnings.push('deletion-paused-untrusted-clock');
     if (resumedTrackedKeys.size) {
       for (const entry of Object.values(baseManifest.entries)) {
-        if (resumedTrackedKeys.has(entry.objectKey) || entry.versions?.some(({ objectKey }) => resumedTrackedKeys.has(objectKey))) {
+        if (resumedTrackedKeys.has(entry.objectKey)) {
           recordKnownPath(entry.path);
+        } else if (entry.versions?.some(({ objectKey }) => resumedTrackedKeys.has(objectKey))) {
+          knownPaths.delete(entry.path);
         }
       }
       state.knownPaths = [...knownPaths];
@@ -2304,7 +2323,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       for (const [key, { path, protectionOnly }] of recoverableRescues) {
         if (!publishedKeys.has(key)) continue;
         resolveUpload(unpublished, resolvedUploads, key);
-        if (!protectionOnly) recordKnownPath(path);
+        if (!protectionOnly) {
+          const current = manifest.entries[path];
+          // A history-only recovery needs a local hash that matches the current version.
+          if (current && (recoverableRescues.has(current.objectKey) || internal.hashes.get(path)?.sha256 === current.sha256)) {
+            recordKnownPath(path);
+          } else {
+            knownPaths.delete(path);
+          }
+        }
         uploaded += 1;
       }
       if (outcome.update.deferred) warnings.push('pending-delete-limit');
@@ -2339,8 +2366,12 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       pruneAcknowledgements(manifest);
       const expired = trustedClock(published) ? expiredPendingDeletes(published, timestamp, acknowledgedDeletes) : [];
       const { eligible, protectedCount } = await eligiblePendingDeletes(
-        published, expired, observed, scope, failedPaths, internal.hashes, (filePath) => {
-          if (targets.has(filePath)) knownPaths.delete(filePath);
+        published, expired, observed, scope, {
+          failedPaths,
+          hashes: internal.hashes,
+          onUnpublishedContent: (filePath) => {
+            if (targets.has(filePath)) knownPaths.delete(filePath);
+          },
         },
       );
       if (protectedCount > 0) warnings.push(`pending-delete-protected:${protectedCount}`);
