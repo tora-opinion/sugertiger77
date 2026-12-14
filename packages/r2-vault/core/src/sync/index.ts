@@ -637,7 +637,7 @@ function isManifestDate(value: unknown): value is string {
   return iso8601TimestampMs(value) !== null;
 }
 
-type VersionMetadata = Omit<ManifestVersion, 'supersededAt'>;
+type VersionMetadata = Omit<ManifestVersion, 'supersededAt' | 'supersededAtUnverified'>;
 
 function validateVersionMetadata(value: Record<string, unknown>, objectKeys: Set<string>): VersionMetadata {
   const { objectKey, size, mtimeMs, sha256, uploadedAt } = value;
@@ -667,19 +667,27 @@ function validateManifest(value: unknown): Manifest {
   for (const [manifestPath, rawEntry] of Object.entries(value.entries)) {
     if (!manifestPath || manifestPath.includes('\0') || !isRecord(rawEntry) || rawEntry.path !== manifestPath
       || (rawEntry.missingSince !== undefined && !isManifestDate(rawEntry.missingSince))
+      || (rawEntry.missingSinceUnverified !== undefined
+        && (rawEntry.missingSinceUnverified !== true || rawEntry.missingSince === undefined))
       || (rawEntry.versions !== undefined && !Array.isArray(rawEntry.versions))) {
       throw new Error('Remote manifest contains an invalid entry');
     }
     const versions = rawEntry.versions?.map((rawVersion: unknown): ManifestVersion => {
-      if (!isRecord(rawVersion) || !isManifestDate(rawVersion.supersededAt)) {
+      if (!isRecord(rawVersion) || !isManifestDate(rawVersion.supersededAt)
+        || (rawVersion.supersededAtUnverified !== undefined && rawVersion.supersededAtUnverified !== true)) {
         throw new Error('Remote manifest contains an invalid historical version');
       }
-      return { ...validateVersionMetadata(rawVersion, objectKeys), supersededAt: rawVersion.supersededAt };
+      return {
+        ...validateVersionMetadata(rawVersion, objectKeys),
+        supersededAt: rawVersion.supersededAt,
+        ...(rawVersion.supersededAtUnverified === true ? { supersededAtUnverified: true } : {}),
+      };
     });
     entries[manifestPath] = {
       path: manifestPath,
       ...validateVersionMetadata(rawEntry, objectKeys),
       ...(rawEntry.missingSince !== undefined ? { missingSince: rawEntry.missingSince } : {}),
+      ...(rawEntry.missingSinceUnverified === true ? { missingSinceUnverified: true } : {}),
       ...(versions !== undefined ? { versions } : {}),
     };
   }
@@ -1069,12 +1077,12 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     entry: ManifestEntry,
     retention: RetentionDays,
     timestamp: Date,
-    expiryEnabled = true,
+    expiryEnabled: boolean,
   ): 'mark-missing' | 'delete-expired' {
+    if (!expiryEnabled || entry.missingSince === undefined || entry.missingSinceUnverified) return 'mark-missing';
     const grace = Math.max(graceDays ?? (retention || 30), retention);
-    const elapsed = entry.missingSince === undefined ? Number.NaN
-      : timestamp.getTime() - requireIso8601TimestampMs(entry.missingSince, 'missingSince');
-    return expiryEnabled && elapsed >= grace * 86_400_000 ? 'delete-expired' : 'mark-missing';
+    const elapsed = timestamp.getTime() - requireIso8601TimestampMs(entry.missingSince, 'missingSince');
+    return elapsed >= grace * 86_400_000 ? 'delete-expired' : 'mark-missing';
   }
 
   function normalizedScope(scope: SyncScope | undefined): SyncScope | undefined {
@@ -1373,21 +1381,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
   }
 
-  async function calculatePlan(
-    candidates: Candidate[],
+  async function planTargets(
+    targets: ReadonlyMap<string, FileEntry>,
     manifest: Manifest,
     knownPaths: Set<string>,
-    timestamp: Date,
-    scope?: SyncScope,
     verifyKeys?: ReadonlySet<string>,
-    expiryEnabled = true,
   ): Promise<InternalPlan> {
-    const targets = targetCandidates(candidates, manifest);
-    const preservedSkips = preservedSkippedCandidates(candidates, targets);
     const items: SyncPlanItem[] = [];
     const hashes = new Map<string, HashedFile>();
     const hashErrors = new Map<string, string>();
-    const retention = effectiveRetention(manifest);
 
     for (const [filePath, entry] of targets) {
       if (entry.isSymlink) {
@@ -1418,13 +1420,29 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
     }
 
+    return { items, hashes, hashErrors };
+  }
+
+  async function calculatePlan(
+    candidates: Candidate[],
+    manifest: Manifest,
+    knownPaths: Set<string>,
+    timestamp: Date,
+    scope?: SyncScope,
+    verifyKeys?: ReadonlySet<string>,
+    expiryEnabled = true,
+  ): Promise<InternalPlan> {
+    const targets = targetCandidates(candidates, manifest);
+    const plan = await planTargets(targets, manifest, knownPaths, verifyKeys);
+    const preservedSkips = preservedSkippedCandidates(candidates, targets);
+    const retention = effectiveRetention(manifest);
     for (const [filePath, existing] of Object.entries(manifest.entries)) {
       if (isScopeProtected(filePath, scope)) continue;
       if (targets.has(filePath) || preservedSkips.has(filePath)
         || (!knownPaths.has(filePath) && existing.missingSince === undefined)) continue;
-      items.push({ path: filePath, action: missingAction(existing, retention, timestamp, expiryEnabled), size: existing.size });
+      plan.items.push({ path: filePath, action: missingAction(existing, retention, timestamp, expiryEnabled), size: existing.size });
     }
-    return { items, hashes, hashErrors };
+    return plan;
   }
 
   async function plan(candidates: Candidate[], options?: SyncOperationOptions): Promise<SyncPlanItem[]> {
@@ -1553,7 +1571,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       done += 1;
       try { onProgress?.(done, total, filePath); } catch { /* callbacks must not stop synchronization */ }
     };
-    let targets = targetCandidates(candidates, baseManifest);
+    const targets = targetCandidates(candidates, baseManifest);
     const replacements = new Map<string, Omit<NewVersionInput, 'uploadedAt'>>();
     const unavailablePaths = new Set<string>();
 
@@ -1569,16 +1587,16 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       const retention = effectiveRetention(base);
       const changedPaths = new Set<string>();
       const publishedAt = clock.now();
+      const publishedAtIso = publishedAt.toISOString();
       const expiredPaths = new Set<string>();
-      const baseTargets = targetCandidates(candidates, base);
       manifest.retentionDays = retention;
       for (const item of internal.items) {
         const entry = manifest.entries[item.path];
         const replacement = replacements.get(item.path);
         if (replacement) {
-          const version = { ...replacement, uploadedAt: publishedAt.toISOString() };
+          const version = { ...replacement, uploadedAt: publishedAtIso };
           manifest.entries[item.path] = entry
-            ? supersedeCurrent(entry, version, publishedAt)
+            ? supersedeCurrent(entry, version, publishedAt, clock.serverTimeMissing)
             : { path: item.path, ...version };
           changedPaths.add(item.path);
           continue;
@@ -1587,16 +1605,18 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         if (item.action === 'unchanged') {
           // A marker first seen after a CAS conflict may postdate this scan.
           if (entry.missingSince !== undefined && baseManifest.entries[item.path]?.missingSince === undefined) continue;
-          const local = internal.hashes.get(item.path) ?? baseTargets.get(item.path);
+          const local = internal.hashes.get(item.path) ?? targets.get(item.path);
           if (!local || (local.size === entry.size && local.mtimeMs === entry.mtimeMs && entry.missingSince === undefined)) continue;
           entry.size = local.size;
           entry.mtimeMs = local.mtimeMs;
           delete entry.missingSince;
+          delete entry.missingSinceUnverified;
         } else if (missingAction(entry, retention, timestamp, clock.expiryEnabled) === 'delete-expired') {
           expiredPaths.add(item.path);
           continue;
         } else if (entry.missingSince === undefined) {
           entry.missingSince = timestamp.toISOString();
+          if (clock.serverTimeMissing) entry.missingSinceUnverified = true;
         } else {
           continue;
         }
@@ -1604,22 +1624,37 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
       const removals: Array<{ filePath: string; key: string; time: number; current: boolean }> = [];
       for (const [filePath, entry] of Object.entries(manifest.entries)) {
+        // Re-anchor only unverified timestamps, even for paths this device did not scan.
+        // Missing expiry above already ignored them; history expiry sees zero elapsed time.
+        if (!clock.serverTimeMissing) {
+          if (entry.missingSinceUnverified) {
+            entry.missingSince = publishedAtIso;
+            delete entry.missingSinceUnverified;
+            changedPaths.add(filePath);
+          }
+          for (const version of entry.versions ?? []) {
+            if (!version.supersededAtUnverified) continue;
+            version.supersededAt = publishedAtIso;
+            delete version.supersededAtUnverified;
+            changedPaths.add(filePath);
+          }
+        }
         if (isScopeProtected(filePath, scope)) continue;
         if (unavailablePaths.has(filePath)) continue;
-        let currentRemovalTime = entry.missingSince === undefined ? Infinity
-          : requireIso8601TimestampMs(entry.missingSince, 'missingSince');
+        let latestHistoryRemovalTime = -Infinity;
         const { removed } = clock.expiryEnabled
           ? pruneExpiredVersions(entry, retention, publishedAt)
           : { removed: [] as ManifestVersion[] };
         for (const version of removed) {
           const time = requireIso8601TimestampMs(version.supersededAt, 'supersededAt');
           removals.push({ filePath, key: version.objectKey, time, current: false });
-          currentRemovalTime = Math.max(currentRemovalTime, time);
+          latestHistoryRemovalTime = Math.max(latestHistoryRemovalTime, time);
         }
         // The manifest cannot represent a tombstone with history. Keep the
         // missing current object and entry until all history can be pruned.
-        if (expiredPaths.has(filePath) && removed.length === (entry.versions?.length ?? 0)) {
-          removals.push({ filePath, key: entry.objectKey, time: currentRemovalTime, current: true });
+        if (expiredPaths.has(filePath) && entry.missingSince !== undefined && removed.length === (entry.versions?.length ?? 0)) {
+          const time = Math.max(requireIso8601TimestampMs(entry.missingSince, 'missingSince'), latestHistoryRemovalTime);
+          removals.push({ filePath, key: entry.objectKey, time, current: true });
         }
         if (entry.versions?.length === 0) {
           delete entry.versions;
@@ -1864,31 +1899,35 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         pendingManifest = pending;
         unpublished = journal;
       }, clock.now, async (latest) => {
-        targets = targetCandidates(candidates, latest.manifest);
-        // Only re-plan items whose target dropped out of the other side's manifest entirely
-        // (medium issue #4). A file that is still present there - even newly marked missing -
-        // keeps its originally planned action; the "may postdate this scan" handling in
-        // applyChanges is what reconciles that case, and must not be short-circuited here.
-        const droppedPaths = new Set(
-          internal.items
-            .filter((item) => item.action === 'unchanged' && latest.manifest.entries[item.path] === undefined)
-            .map((item) => item.path),
-        );
-        if (droppedPaths.size === 0) return;
-        const replanned = await calculatePlan(candidates, latest.manifest, knownPaths, timestamp, scope, verifyKeys, clock.expiryEnabled);
+        // Keep this run's target selection, including LLM skips for backed-up files.
+        // An entry still present in the remote manifest keeps its planned action.
+        const droppedTargets = new Map<string, FileEntry>();
+        for (const item of internal.items) {
+          const local = targets.get(item.path);
+          if (local && item.action === 'unchanged' && latest.manifest.entries[item.path] === undefined) {
+            droppedTargets.set(item.path, local);
+          }
+        }
+        if (droppedTargets.size === 0) return;
+        const replanned = await planTargets(droppedTargets, latest.manifest, knownPaths);
         const replannedByPath = new Map(replanned.items.map((item) => [item.path, item] as const));
         internal = {
-          items: internal.items.map((item) => (droppedPaths.has(item.path) ? replannedByPath.get(item.path) ?? item : item)),
+          items: internal.items.map((item) => replannedByPath.get(item.path) ?? item),
           hashes: new Map([...internal.hashes, ...replanned.hashes]),
           hashErrors: new Map([...internal.hashErrors, ...replanned.hashErrors]),
         };
-        const additionalUploads = internal.items.filter((item) => droppedPaths.has(item.path) && item.action === 'upload' && !replacements.has(item.path));
-        await uploadPlannedItems(internal, additionalUploads, targets);
+        await uploadPlannedItems(internal, replanned.items, droppedTargets);
       });
       pendingManifest = undefined;
       manifest = outcome.update.manifest;
       if (outcome.update.deferred) warnings.push('pending-delete-limit');
       if (outcome.update.backlogBlocked) throw new Error(backlogError);
+      const failedPaths = new Set(failures.map(({ path }) => path));
+      for (const filePath of targets.keys()) {
+        if (manifest.entries[filePath] === undefined && !failedPaths.has(filePath)) {
+          failures.push({ path: filePath, error: 'Target file is missing from the published manifest' });
+        }
+      }
       if (outcome.appliedVersion !== undefined && clock.expiryEnabled) {
         await flushDeleted(manifest.pendingDeleted ?? [], { manifest, version: outcome.appliedVersion, deletionEpoch: loaded.deletionEpoch }, failures);
       }

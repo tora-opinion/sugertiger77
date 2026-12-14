@@ -122,6 +122,8 @@ export interface ManifestEntry {
   uploadedAt: string; // ISO8601
   /** ローカルから消えたファイルの猶予期間マーカー。猶予(N日)を過ぎたらR2から削除 */
   missingSince?: string; // ISO8601
+  /** サーバー時刻を取得できなかったため、missingSince は削除猶予の起点に使わない */
+  missingSinceUnverified?: true;
   /**
    * 過去版（世代保持が有効なときだけ）。新しい順。各版は**不変**のobjectKey（版ごとにランダム生成）で保存され、
    * 上書きされない。`supersededAt` から `retentionDays` 日を過ぎた版は、マニフェスト確定後にR2から削除する。
@@ -142,6 +144,8 @@ export interface ManifestVersion {
   uploadedAt: string; //   ISO8601
   /** この版が最新でなくなった（更新された/削除が確定した）時刻。保持期限の起点 */
   supersededAt: string; // ISO8601
+  /** サーバー時刻を取得できなかったため、supersededAt は保持期限の起点に使わない */
+  supersededAtUnverified?: true;
 }
 
 export interface Manifest {

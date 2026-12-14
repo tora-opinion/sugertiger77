@@ -312,6 +312,15 @@ describe('pruneExpiredVersions', () => {
     expect(result.removed).toEqual([]);
   });
 
+  it.each([0, 7] as const)('does not use an unverified supersededAt for %i-day retention', (days) => {
+    const unverified: ManifestVersion = { ...previous, supersededAtUnverified: true };
+    const now = new Date('2026-03-01T00:00:00.000Z');
+    const result = pruneExpiredVersions({ ...current, versions: [unverified, oldest] }, days, now);
+
+    expect(result.entry.versions).toEqual([unverified]);
+    expect(result.removed).toEqual([oldest]);
+  });
+
   it('omits versions when all expire at seven days or when history is already empty', () => {
     const now = new Date('2026-01-10T12:00:00.001Z');
     const result = pruneExpiredVersions(entry, 7, now);

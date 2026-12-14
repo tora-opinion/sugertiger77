@@ -157,26 +157,30 @@ export function listVersions(entry: ManifestEntry): VersionListing[] {
 }
 
 /**
- * 更新: 現行版を `versions` の先頭（新しい順）へ移し（supersededAt = missingSince または now）、`replacement` を現行にした新しいエントリを返す。
- * `missingSince` は外す。入力を変更しない。replacement.objectKey が既存の現行/過去版のkeyと同じなら例外（不変性の違反）。
+ * 現行版を `versions` の先頭へ移し、`replacement` を現行にした新しいエントリを返す。
+ * 新しい現行版から missingSince を外し、既存の版と同じ objectKey への置き換えは拒否する。
+ * 未検証の missingSince はサーバー時刻が得られれば now に置き換え、得られなければ履歴にも未検証の印を引き継ぐ。
  */
-export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionInput, now: Date): ManifestEntry {
+export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionInput, now: Date, serverTimeMissing = false): ManifestEntry {
   requireManifestEntry(entry);
   requireVersionMetadata(replacement, 'replacement');
   const supersededAt = new Date(requireDateMs(now, 'now')).toISOString();
-  const { versions: history = [], missingSince: _missingSince, ...currentEntry } = entry;
+  const { versions: history = [], missingSince, missingSinceUnverified, ...currentEntry } = entry;
   const { objectKey, size, mtimeMs, sha256, uploadedAt } = replacement;
   if (objectKey === entry.objectKey || history.some((version) => version.objectKey === objectKey)) {
     throw new Error('Version object key already in use');
   }
 
+  const useMissingSince = missingSince !== undefined && (!missingSinceUnverified || serverTimeMissing);
+  const unverified = useMissingSince ? missingSinceUnverified : serverTimeMissing;
   const previous: ManifestVersion = {
     objectKey: entry.objectKey,
     size: entry.size,
     mtimeMs: entry.mtimeMs,
     sha256: entry.sha256,
     uploadedAt: entry.uploadedAt,
-    supersededAt: entry.missingSince ?? supersededAt,
+    supersededAt: useMissingSince ? missingSince : supersededAt,
+    ...(unverified ? { supersededAtUnverified: true } : {}),
   };
   return {
     ...currentEntry,
@@ -254,7 +258,8 @@ export function pruneExpiredVersions(
   const removed: ManifestVersion[] = [];
   const retentionMs = (retentionDays === 0 ? ZERO_RETENTION_GRACE_MS : retentionDays * DAY_MS);
   for (const version of versions) {
-    const expired = nowMs - requireIso8601TimestampMs(version.supersededAt, 'supersededAt') > retentionMs;
+    const expired = !version.supersededAtUnverified
+      && nowMs - requireIso8601TimestampMs(version.supersededAt, 'supersededAt') > retentionMs;
     (expired ? removed : kept).push({ ...version });
   }
   return { entry: kept.length > 0 ? { ...current, versions: kept } : current, removed };

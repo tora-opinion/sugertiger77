@@ -24,7 +24,7 @@ async function fixture() {
   const putKeys: string[] = [];
   const commits: CommitRequest[] = [];
   const events: string[] = [];
-  const storage = { version: 0, deletionEpoch: 0, failManifest: false, conflicts: 0, serverTimeMs: undefined as number | undefined, onConflict: async () => {} };
+  const storage = { version: 0, deletionEpoch: 0, failManifest: false, conflicts: 0, serverTimeMs: undefined as number | null | undefined, onConflict: async () => {} };
   const adoptions = new Map<number, string>();
   const clock = { date: new Date(start) };
   const unsupported = async (): Promise<never> => { throw new Error('Unexpected multipart or classify request'); };
@@ -38,7 +38,7 @@ async function fixture() {
       return Object.assign(urls, {
         manifestVersion: storage.version,
         manifestDeletionEpoch: storage.deletionEpoch,
-        serverTimeMs: storage.serverTimeMs ?? clock.date.getTime(),
+        ...(storage.serverTimeMs === null ? {} : { serverTimeMs: storage.serverTimeMs ?? clock.date.getTime() }),
       });
     },
     async commit(uploaded, deleted, manifest, deleteBaseVersion) {
@@ -915,6 +915,46 @@ describe('sync retention', () => {
     expect(merged.uploaded).toBe(2);
   });
 
+  it.each([false, true])('retries a dropped LLM skip and reports it if the source disappears (%s)', async (sourceDisappears) => {
+    const f = await fixture();
+    const sync = f.engine();
+    const local = await f.file('rebase-llm-skip.txt', 'still local');
+    const filePath = local.entry.path;
+    const baseline = (await sync.run([local])).manifest;
+    const oldKey = baseline.entries[filePath]!.objectKey;
+    const llmSkip = {
+      ...local,
+      classification: { ...local.classification, verdict: 'skip' as const, reason: 'llm' as const },
+    };
+    const trigger = await f.file('rebase-llm-trigger.txt', 'forces a manifest write');
+    const commitStart = f.commits.length;
+    f.storage.conflicts = 2;
+    f.storage.onConflict = async () => {
+      if (f.storage.conflicts !== 1) return;
+      const withoutLocal: Manifest = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
+      f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, withoutLocal)));
+      f.storage.version += 1;
+      if (sourceDisappears) await rm(filePath);
+    };
+
+    const merged = await sync.run([llmSkip, trigger]);
+    expect(merged.manifest.entries[trigger.entry.path]).toBeDefined();
+    const dataCommits = f.commits.slice(commitStart).flatMap(({ uploaded }) => uploaded);
+    if (sourceDisappears) {
+      expect(merged.failed).toEqual([{ path: filePath, error: expect.any(String) }]);
+      expect(merged.manifest.entries[filePath]).toBeUndefined();
+      expect(merged.uploaded).toBe(1);
+      expect(dataCommits).toHaveLength(1);
+    } else {
+      expect(merged.failed).toEqual([]);
+      const entry = merged.manifest.entries[filePath]!;
+      expect(entry.objectKey).not.toBe(oldKey);
+      expect(merged.uploaded).toBe(2);
+      expect(dataCommits).toHaveLength(2);
+      expect(dataCommits).toContain(entry.objectKey);
+    }
+  });
+
   it('uses server time near the grace boundary instead of a fast client clock', async () => {
     const f = await fixture();
     const filePath = '/server-time-grace.txt';
@@ -965,6 +1005,136 @@ describe('sync retention', () => {
     expect(result.manifest.entries[filePath]).toBeDefined();
     expect(result.manifest.entries[local.entry.path]).toBeDefined();
     expect(f.objects.has('no-server-time-key')).toBe(true);
+  });
+
+  it('starts missing-file grace at the first server time even when a different device performs the next sync', async () => {
+    const f = await fixture();
+    const sync = f.engine();
+    const local = await f.file('unverified-missing.txt', 'backed up contents');
+    const filePath = local.entry.path;
+    const before = await sync.run([local]);
+    const objectKey = before.manifest.entries[filePath]!.objectKey;
+    await rm(filePath);
+
+    f.clock.date = new Date(start + dayMs - 60 * dayMs);
+    f.storage.serverTimeMs = null;
+    const marked = await sync.run([]);
+    expect(marked.manifest.entries[filePath]).toMatchObject({
+      missingSince: f.clock.date.toISOString(), missingSinceUnverified: true,
+    });
+
+    const verifiedAt = start + 2 * dayMs;
+    f.clock.date = new Date(verifiedAt);
+    f.storage.serverTimeMs = verifiedAt;
+    const otherDevice = f.engine();
+    expect(await otherDevice.plan([])).toEqual([{ path: filePath, action: 'mark-missing', size: local.entry.size }]);
+    const verified = await otherDevice.run([]);
+    expect(verified.failed).toEqual([]);
+    expect(verified.manifest.entries[filePath]!.missingSince).toBe(f.clock.date.toISOString());
+    expect(verified.manifest.entries[filePath]).not.toHaveProperty('missingSinceUnverified');
+    expect(f.objects.has(objectKey)).toBe(true);
+
+    f.storage.serverTimeMs = undefined;
+    f.clock.date = new Date(verifiedAt + 30 * dayMs - 1);
+    expect((await otherDevice.run([])).manifest.entries[filePath]).toBeDefined();
+    expect(f.objects.has(objectKey)).toBe(true);
+    f.clock.date = new Date(verifiedAt + 30 * dayMs + 1);
+    const expired = await otherDevice.run([]);
+    expect(expired.failed).toEqual([]);
+    expect(expired.manifest.entries[filePath]).toBeUndefined();
+    expect(f.objects.has(objectKey)).toBe(false);
+  });
+
+  it.each([0, 7] as const)('starts %i-day history retention at the first server time on a different device', async (retentionDays) => {
+    const f = await fixture();
+    const sync = f.engine({ retentionDays });
+    const original = await f.file('unverified-history.txt', 'original contents');
+    const filePath = original.entry.path;
+    const before = await sync.run([original]);
+    const objectKey = before.manifest.entries[filePath]!.objectKey;
+    const replacement = await f.file('unverified-history.txt', 'replacement contents');
+
+    f.clock.date = new Date(start + dayMs - 60 * dayMs);
+    f.storage.serverTimeMs = null;
+    const updated = await sync.run([replacement]);
+    expect(updated.manifest.entries[filePath]!.versions).toMatchObject([
+      { objectKey, supersededAt: f.clock.date.toISOString(), supersededAtUnverified: true },
+    ]);
+
+    const verifiedAt = start + 2 * dayMs;
+    f.clock.date = new Date(verifiedAt);
+    f.storage.serverTimeMs = undefined;
+    const otherDevice = f.engine();
+    const verified = await otherDevice.run([replacement]);
+    expect(verified.failed).toEqual([]);
+    expect(verified.uploaded).toBe(0);
+    const history = verified.manifest.entries[filePath]!.versions;
+    expect(history).toMatchObject([{ objectKey, supersededAt: f.clock.date.toISOString() }]);
+    expect(history?.[0]).not.toHaveProperty('supersededAtUnverified');
+    expect(f.objects.has(objectKey)).toBe(true);
+
+    f.clock.date = new Date(verifiedAt + (retentionDays || 1) * dayMs);
+    expect((await otherDevice.run([replacement])).manifest.entries[filePath]!.versions).toHaveLength(1);
+    expect(f.objects.has(objectKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 1);
+    const expired = await otherDevice.run([replacement]);
+    expect(expired.failed).toEqual([]);
+    expect(expired.manifest.entries[filePath]).not.toHaveProperty('versions');
+    expect(f.objects.has(objectKey)).toBe(false);
+  });
+
+  it.each([false, true])('carries unverified missing age into history when a file reappears (server time available: %s)', async (serverTimeAvailable) => {
+    const f = await fixture();
+    const sync = f.engine();
+    const original = await f.file('unverified-reappearance.txt', 'original contents');
+    const filePath = original.entry.path;
+    const objectKey = (await sync.run([original])).manifest.entries[filePath]!.objectKey;
+    f.clock.date = new Date(start - 59 * dayMs);
+    f.storage.serverTimeMs = null;
+    await rm(filePath);
+    await sync.run([]);
+
+    if (serverTimeAvailable) {
+      f.clock.date = new Date(start + 2 * dayMs);
+      f.storage.serverTimeMs = undefined;
+    }
+    const restored = await f.file('unverified-reappearance.txt', 'replacement contents');
+    const result = await sync.run([restored]);
+    const current = result.manifest.entries[filePath]!;
+    expect(result.failed).toEqual([]);
+    expect(current).not.toHaveProperty('missingSince');
+    expect(current).not.toHaveProperty('missingSinceUnverified');
+    expect(current.versions).toMatchObject([{ objectKey, supersededAt: f.clock.date.toISOString() }]);
+    if (serverTimeAvailable) expect(current.versions?.[0]).not.toHaveProperty('supersededAtUnverified');
+    else expect(current.versions?.[0]).toHaveProperty('supersededAtUnverified', true);
+    expect(f.objects.has(objectKey)).toBe(true);
+  });
+
+  it('uses corrected server time for new expiry markers even while skew pauses eligible deletions', async () => {
+    const f = await fixture();
+    const sync = f.engine({ retentionDays: 7 });
+    const missing = await f.file('skewed-new-missing.txt', 'missing contents');
+    const absent = await f.file('skewed-old-missing.txt', 'older missing contents');
+    const changing = await f.file('skewed-new-history.txt', 'original contents');
+    const before = await sync.run([missing, absent, changing]);
+    const absentKey = before.manifest.entries[absent.entry.path]!.objectKey;
+    await rm(absent.entry.path);
+    await sync.run([missing, changing]);
+
+    await rm(missing.entry.path);
+    const changed = await f.file('skewed-new-history.txt', 'replacement contents');
+    f.storage.serverTimeMs = start + 8 * dayMs;
+    f.clock.date = new Date(start - 52 * dayMs);
+    const result = await sync.run([changed]);
+    const serverTime = new Date(f.storage.serverTimeMs).toISOString();
+    expect(result.failed).toEqual([]);
+    expect(result.warnings).toEqual(['deletion-paused-untrusted-clock']);
+    expect(f.objects.has(absentKey)).toBe(true);
+    expect(result.manifest.entries[absent.entry.path]!.missingSince).toBe(new Date(start).toISOString());
+    expect(result.manifest.entries[missing.entry.path]!.missingSince).toBe(serverTime);
+    expect(result.manifest.entries[missing.entry.path]).not.toHaveProperty('missingSinceUnverified');
+    expect(result.manifest.entries[changed.entry.path]!.versions).toMatchObject([{ supersededAt: serverTime }]);
+    expect(result.manifest.entries[changed.entry.path]!.versions?.[0]).not.toHaveProperty('supersededAtUnverified');
   });
 
   it('pauses expiry deletion when the client clock differs from server time by more than ten minutes', async () => {
@@ -1042,6 +1212,8 @@ describe('strict remote manifest loading', () => {
     ['historical uploadedAt', '2026-01-01T00:00:00-24:00'],
     ['supersededAt', '2026-02-29T00:00:00Z'],
     ['missingSince', '2026-01-01T00:00:00+09:60'],
+    ['missingSinceUnverified', 'true'],
+    ['supersededAtUnverified', 'true'],
     ['current and historical duplicate', 'current-key'],
     ['historical duplicate', 'history-key'],
     ['cross-entry duplicate', 'history-key'],
@@ -1060,6 +1232,8 @@ describe('strict remote manifest loading', () => {
       case 'historical uploadedAt': historical.uploadedAt = value; break;
       case 'supersededAt': historical.supersededAt = value; break;
       case 'missingSince': entry.missingSince = value; break;
+      case 'missingSinceUnverified': Object.assign(entry, { missingSinceUnverified: value }); break;
+      case 'supersededAtUnverified': Object.assign(historical, { supersededAtUnverified: value }); break;
       case 'current and historical duplicate': historical.objectKey = value; break;
       case 'historical duplicate': entry.versions.push({ ...historical, objectKey: value }); break;
       case 'cross-entry duplicate': manifest.entries['/second'] = { ...metadata, path: '/second', objectKey: value }; break;
