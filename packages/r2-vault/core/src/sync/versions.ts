@@ -159,9 +159,9 @@ export function listVersions(entry: ManifestEntry): VersionListing[] {
 /**
  * 現行版を `versions` の先頭へ移し、`replacement` を現行にした新しいエントリを返す。
  * 新しい現行版から missingSince を外し、既存の版と同じ objectKey への置き換えは拒否する。
- * 保持期間は置き換えた時刻から数える。サーバー時刻が得られなかった置き換えには未検証の印を付ける。
+ * 保持期間は置き換えた時刻から数える。時刻を信頼できない置き換えには未検証の印を付ける。
  */
-export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionInput, now: Date, serverTimeMissing = false): ManifestEntry {
+export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionInput, now: Date, timeUnverified = false): ManifestEntry {
   requireManifestEntry(entry);
   requireVersionMetadata(replacement, 'replacement');
   const supersededAt = new Date(requireDateMs(now, 'now')).toISOString();
@@ -178,7 +178,7 @@ export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionIn
     sha256: entry.sha256,
     uploadedAt: entry.uploadedAt,
     supersededAt,
-    ...(serverTimeMissing ? { supersededAtUnverified: true } : {}),
+    ...(timeUnverified ? { supersededAtUnverified: true } : {}),
   };
   return {
     ...currentEntry,

@@ -617,7 +617,7 @@ type HashedFile = { sha256: string; size: number; mtimeMs: number; cipherSize: n
 type InternalPlan = { items: SyncPlanItem[]; hashes: Map<string, HashedFile>; hashErrors: Map<string, string> };
 type SyncFailure = { path: string; error: string };
 type LoadedManifest = { manifest: Manifest; version: number; deletionEpoch?: number; clock: SyncClock };
-type SyncClock = { now: () => Date; expiryEnabled: boolean; serverTimeMissing: boolean };
+type SyncClock = { now: () => Date; expiryEnabled: boolean };
 type ManifestUpdate = { manifest: Manifest; changed: boolean; deferred: boolean; backlogBlocked?: true };
 export type RunResult = {
   manifest: Manifest;
@@ -715,6 +715,10 @@ function cloneManifest(manifest: Manifest): Manifest {
     };
   }
   return { ...manifest, entries };
+}
+
+function entryReferencesKey(entry: ManifestEntry | undefined, objectKey: string): boolean {
+  return entry?.objectKey === objectKey || (entry?.versions?.some((version) => version.objectKey === objectKey) ?? false);
 }
 
 function errorText(error: unknown): string {
@@ -919,14 +923,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
   function syncClock(serverTimeMs: number | undefined): SyncClock {
     if (serverTimeMs === undefined || !Number.isFinite(serverTimeMs)) {
-      return { now, expiryEnabled: false, serverTimeMissing: true };
+      return { now, expiryEnabled: false };
     }
     const receivedAt = monotonicNow();
     const skewMs = Math.abs(serverTimeMs - now().getTime());
     return {
       now: () => new Date(serverTimeMs + (monotonicNow() - receivedAt)),
       expiryEnabled: skewMs <= CLOCK_SKEW_TOLERANCE_MS,
-      serverTimeMissing: false,
     };
   }
 
@@ -1055,9 +1058,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     });
   }
 
-  async function stageManifest(manifest: Manifest, clockNow: () => Date): Promise<string> {
-    manifest.version = MANIFEST_FORMAT_VERSION;
-    manifest.generatedAt = clockNow().toISOString();
+  async function stageManifest(manifest: Manifest): Promise<string> {
     const encrypted = await opts.crypto.encryptJson(opts.key, manifest);
     const stagingKey = `manifest-${randomBytes(18).toString('base64url')}.enc`;
     const urls = await opts.api.uploadUrls([{ objectKey: stagingKey, size: encrypted.byteLength }]);
@@ -1160,7 +1161,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     applyChanges: (manifest: Manifest) => ManifestUpdate,
     update: ManifestUpdate,
     beforeCommit: (operation: ManifestCommitRequest, manifest: Manifest) => Promise<void>,
-    clockNow: () => Date,
     onConflict?: (latest: LoadedManifest) => Promise<void>,
   ): Promise<{ update: ManifestUpdate; appliedVersion?: number }> {
     let latest = loaded;
@@ -1174,7 +1174,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         update = applyChanges(latest.manifest);
       }
       if (!update.changed) return { update: { ...update, manifest: latest.manifest } };
-      const stagingKey = await stageManifest(update.manifest, clockNow);
+      const stagingKey = await stageManifest(update.manifest);
       const operation = { stagingKey, baseVersion: latest.version, deletionEpoch: loaded.deletionEpoch };
       await beforeCommit(operation, update.manifest);
       const result = await opts.api.commit([], [], operation);
@@ -1599,11 +1599,23 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         const entry = manifest.entries[item.path];
         const replacement = replacements.get(item.path);
         if (replacement) {
-          // A rescue fills a dropped path. A later CAS may reveal a fresh backup of it.
-          if (entry && rescuePaths.has(item.path)) continue;
+          if (entry && rescuePaths.has(item.path)) {
+            const history = entry.versions ?? [];
+            if (entry.sha256 !== replacement.sha256 && !history.some((version) => version.sha256 === replacement.sha256)) {
+              // Preserve the rescued version's original start so it can be restored as of that time.
+              entry.versions = [{
+                ...replacement,
+                uploadedAt: baseManifest.entries[item.path]!.uploadedAt,
+                supersededAt: publishedAtIso,
+                ...(!clock.expiryEnabled ? { supersededAtUnverified: true } : {}),
+              }, ...history];
+              changedPaths.add(item.path);
+            }
+            continue;
+          }
           const version = { ...replacement, uploadedAt: publishedAtIso };
           manifest.entries[item.path] = entry
-            ? supersedeCurrent(entry, version, publishedAt, clock.serverTimeMissing)
+            ? supersedeCurrent(entry, version, publishedAt, !clock.expiryEnabled)
             : { path: item.path, ...version };
           changedPaths.add(item.path);
           continue;
@@ -1623,7 +1635,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           continue;
         } else if (entry.missingSince === undefined) {
           entry.missingSince = publishedAtIso;
-          if (clock.serverTimeMissing) entry.missingSinceUnverified = true;
+          if (!clock.expiryEnabled) entry.missingSinceUnverified = true;
         } else {
           continue;
         }
@@ -1633,7 +1645,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       for (const [filePath, entry] of Object.entries(manifest.entries)) {
         // Re-anchor only unverified timestamps, even for paths this device did not scan.
         // Missing expiry above already ignored them; history expiry sees zero elapsed time.
-        if (!clock.serverTimeMissing) {
+        if (clock.expiryEnabled) {
           if (entry.missingSinceUnverified) {
             entry.missingSince = publishedAtIso;
             delete entry.missingSinceUnverified;
@@ -1703,12 +1715,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       const nextPending = [...pending].filter((key) => !references.has(key));
       if (nextPending.length > 0) manifest.pendingDeleted = nextPending;
       else delete manifest.pendingDeleted;
-      return {
-        manifest,
-        deferred,
-        // Fold acknowledged pending deletions into the next substantive update.
-        changed: changedPaths.size > 0 || (loaded.version > 0 && retention !== (base.retentionDays ?? 0)),
-      };
+      // Fold acknowledged pending deletions into the next substantive update.
+      const changed = changedPaths.size > 0 || (loaded.version > 0 && retention !== (base.retentionDays ?? 0));
+      if (!changed) {
+        if (base.version === MANIFEST_FORMAT_VERSION) return { manifest: base, deferred, changed: false };
+        return { manifest: { ...base, version: MANIFEST_FORMAT_VERSION }, deferred, changed: true };
+      }
+      manifest.version = MANIFEST_FORMAT_VERSION;
+      manifest.generatedAt = publishedAtIso;
+      return { manifest, deferred, changed: true };
     }
 
     const unavailable = new Map<string, string>();
@@ -1893,11 +1908,12 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     await uploadPlannedItems(internal, internal.items, targets);
 
     let manifest = baseManifest;
+    let uploaded = resumedUploads;
     try {
       const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(baseManifest), async (operation, staged) => {
         const journal = new Map(unpublished);
         for (const [filePath, { objectKey }] of replacements) {
-          if (staged.entries[filePath]?.objectKey === objectKey) journal.set(objectKey, operation.baseVersion);
+          if (entryReferencesKey(staged.entries[filePath], objectKey)) journal.set(objectKey, operation.baseVersion);
         }
         const pending: PendingManifest = { ...operation };
         if (operation.baseVersion === 0 && replacements.size === targets.size) {
@@ -1906,7 +1922,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         await saveUnpublished({ ...state, pendingManifest: pending }, journal);
         pendingManifest = pending;
         unpublished = journal;
-      }, clock.now, async (latest) => {
+      }, async (latest) => {
         // Keep this run's target selection, including LLM skips for backed-up files.
         // Promote unchanged targets only when the latest manifest is missing them.
         const droppedTargets = new Map<string, FileEntry>();
@@ -1944,7 +1960,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         const entry = manifest.entries[item.path];
         const replacement = replacements.get(item.path);
         const original = baseManifest.entries[item.path];
-        if (replacement && replacement.objectKey === entry?.objectKey) unpublished.delete(replacement.objectKey);
+        if (replacement && entryReferencesKey(entry, replacement.objectKey)) {
+          unpublished.delete(replacement.objectKey);
+          uploaded += 1;
+        }
         if (entry && (replacement?.objectKey === entry.objectKey
           || (rescuePaths.has(item.path) && replacement?.sha256 === entry.sha256)
           || (item.action === 'unchanged' && entry.sha256 === original?.sha256 && entry.size === targets.get(item.path)?.size))) {
@@ -1972,8 +1991,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     for (const item of internal.items) {
       if (item.action !== 'upload') progress(item.path);
     }
-    const uploaded = [...replacements].filter(([filePath, replacement]) => manifest.entries[filePath]?.objectKey === replacement.objectKey).length;
-    return { manifest, uploaded: resumedUploads + uploaded, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };
+    return { manifest, uploaded, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };
   }
 
   async function restore(
