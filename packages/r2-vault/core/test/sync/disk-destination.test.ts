@@ -5,7 +5,7 @@ import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MANIFEST_OBJECT_KEY, type Manifest } from 'r2-vault-contracts';
+import { MANIFEST_OBJECT_KEY, MULTIPART_THRESHOLD_BYTES, type Manifest } from 'r2-vault-contracts';
 import { createSyncEngine, openDiskDestination, readVaultVersions, selectDiskVault, vaultCrypto } from '../../src/index.js';
 import { DISK_FREE_RESERVE, DISK_LOCK_STALE_MS } from '../../src/sync/disk-files.js';
 import { createFileStateStore, createMemoryStateStore } from '../../src/sync/state-store.js';
@@ -487,6 +487,50 @@ describe('disk storage adapter', () => {
     });
   });
 
+  it('discards partial assembly on cancellation and allows a fresh multipart upload', async () => {
+    const controller = new AbortController();
+    let interruptAssembly = false;
+    const { disk, root, objects, selected, identity } = await fixture({
+      multipartSizing: sizing,
+      signal: controller.signal,
+      async freeBytes(vaultRoot) {
+        if (interruptAssembly) {
+          const directory = join(vaultRoot, 'parts');
+          const temporary = (await readdir(directory)).find((name) => name.startsWith('.tmp-'));
+          if (temporary && (await lstat(join(directory, temporary))).size > 0) controller.abort();
+        }
+        return BigInt(DISK_FREE_RESERVE + 1024);
+      },
+    });
+    const uploadParts = async (destination: typeof disk) => {
+      const { uploadId } = await destination.api.multipartCreate('multi', 10);
+      const contents = ['abcd', 'efgh', 'ij'];
+      const numbers = [1, 2, 3];
+      const urls = await destination.api.multipartPartUrls('multi', uploadId, numbers);
+      const parts = await Promise.all(numbers.map(async (partNumber) => {
+        const response = await put(destination.fetch, urls.get(partNumber)!, contents[partNumber - 1]!);
+        return { partNumber, etag: response.headers.get('etag')! };
+      }));
+      return { uploadId, parts };
+    };
+    await disk.withWriteLock(async () => {
+      const { uploadId, parts } = await uploadParts(disk);
+      interruptAssembly = true;
+      await expect(disk.api.multipartComplete('multi', uploadId, parts)).rejects.toMatchObject({ name: 'AbortError' });
+      expect(await readdir(objects)).toEqual([evidenceDirectory]);
+      expect(await readdir(join(root, 'parts'))).toEqual([`${uploadId}.3`]);
+      await disk.api.multipartAbort('multi', uploadId);
+      expect(await readdir(join(root, 'parts'))).toEqual([]);
+    });
+    const reopened = await openDiskDestination(selected, identity, { multipartSizing: sizing });
+    await reopened.withWriteLock(async () => {
+      const { uploadId, parts } = await uploadParts(reopened);
+      await reopened.api.multipartComplete('multi', uploadId, parts);
+      await reopened.api.commit(['multi'], []);
+      expect(await readFile(join(objects, 'multi'), 'utf8')).toBe('abcdefghij');
+    });
+  });
+
   it('keeps a 1 GiB reserve and allows already written data to be committed after a full error', async () => {
     let available = BigInt(DISK_FREE_RESERVE + 10);
     const { disk, objects, key } = await fixture({ freeBytes: async () => available });
@@ -804,6 +848,35 @@ it('keeps a deferred rescue past 24 hours and publishes it from the disk journal
   const output = (await readdir(restored, { recursive: true })).find((name) => name.endsWith('rescue.txt'));
   expect(await readFile(join(restored, output!), 'utf8')).toBe('rescued version');
 });
+
+it('backs up and restores a multipart file with room for one copy and the free space reserve', async () => {
+  const payload = Buffer.alloc(MULTIPART_THRESHOLD_BYTES + 1024, 0x5a);
+  const encryptedSize = vaultCrypto.ciphertextSize(payload.byteLength);
+  // Leave a little room for the manifest, well under the cost of duplicating even one full part.
+  const capacity = BigInt(DISK_FREE_RESERVE + encryptedSize + 64 * 1024);
+  const { parent, disk, root, key } = await fixture({
+    async freeBytes(vaultRoot) {
+      let used = 0n;
+      for (const name of await readdir(vaultRoot, { recursive: true })) {
+        const info = await lstat(join(vaultRoot, name), { bigint: true });
+        if (info.isFile()) used += info.size;
+      }
+      return capacity - used;
+    },
+  });
+  const source = join(parent, 'multipart.bin');
+  await writeFile(source, payload);
+  const engine = createSyncEngine({ ...disk, crypto: vaultCrypto, key, stateStore: createMemoryStateStore() });
+  const candidate = await keepFile(source);
+  const result = await disk.withWriteLock(() => engine.run([candidate]));
+  expect(result.failed).toEqual([]);
+  expect(result.uploaded).toBe(1);
+  expect(await readdir(join(root, 'parts'))).toEqual([]);
+  const restored = join(parent, 'restored');
+  expect(await engine.restore(restored)).toEqual({ restored: 1 });
+  const output = (await readdir(restored, { recursive: true })).find((name) => name.endsWith('multipart.bin'));
+  expect((await readFile(join(restored, output!))).equals(payload)).toBe(true);
+}, 30_000);
 
 it('round-trips encrypted files, skips rewrites, keeps generations, and later collects expired deletions', async () => {
   const { parent, selected, objects, identity } = await fixture();

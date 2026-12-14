@@ -1080,7 +1080,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     const credentials = await diskCredentials(identity);
     const disk = await openDiskDestination(path, identity, { signal, serverTimeMs, manifestKey: credentials.key });
     if (access === 'write') await disk.verify();
-    const stateStore = createFileStateStore(join(dataDir, 'state', 'disk', credentials.identity.vaultId), credentials.userId);
+    const stateStore = createFileStateStore(diskSettings.stateDirectory(credentials.identity.vaultId), credentials.userId);
     const engine = createSyncEngine({
       ...disk,
       crypto: vaultCrypto,
@@ -1159,6 +1159,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       clearSession(),
       deleteSecret(masterKeyName(userId)),
       diskSettings.clearAccount(diskSettings.owner(apiUrl, userId).accountId),
+      diskSettings.clearRegistrations(apiUrl, userId),
       clearUserState(userId),
       rm(statusPath, { force: true }),
     ]);
@@ -1480,6 +1481,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
       if (!allowApiUrlOverride && Object.hasOwn(patch, 'apiUrl')) {
         throw invalidInput('API URL の変更は開発モードでのみ利用できます。');
       }
+      if (accountDeletionInProgress) throw new VaultServiceError('busy', '別の処理が実行中です。');
       const update = configUpdateQueue.catch(() => undefined).then(async () => {
         const current = await getConfigStateInternal();
         const retentionDaysWasSet = Object.prototype.hasOwnProperty.call(patch, 'retentionDays')
@@ -1607,6 +1609,7 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         if (typeof password !== 'string' || password.length < 10 || password.length > MAX_PASSWORD_LENGTH) {
           throw new VaultServiceError('bad_credentials', 'パスワードを確認してください。');
         }
+        await configUpdateQueue;
         const token = await tokenValue();
         if (!token) throw new VaultServiceError('not_signed_in', 'ログインしてください。');
         const account = await readAccount(undefined, token);

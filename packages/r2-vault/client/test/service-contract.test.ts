@@ -698,6 +698,60 @@ describe.skipIf(!supportedPlatform)('disk backup destination', () => {
     expect(f.server.meCalls).toBe(calls);
   });
 
+  it.each(['current', 'legacy'] as const)('cleans up a %s disk registration on account deletion and keeps both vaults on disk', async (format) => {
+    const f = await fixture();
+    const source = await writeSource(f, 'fixture.jpg', 'first account fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    const destination = { kind: 'disk', path: f.scanRoot } as const;
+    await f.service.updateConfig({ destination });
+    expect((await f.service.backup()).uploaded).toBe(1);
+    const [first] = await f.service.listDiskVaults();
+    const settings = join(f.dataDir, 'disk-destinations');
+    const firstBinding = (await readdir(settings)).find((name) => name.startsWith('binding-'))!;
+    const firstStatus = join(settings, `status-${first!.vaultId}.json`);
+    const quarantinedStatus = `${firstStatus}.corrupt-fixture`;
+    await writeFile(quarantinedStatus, await readFile(firstStatus));
+
+    await f.service.signOut();
+    const secondEmail = 'second@example.invalid';
+    await f.service.signUp({ email: secondEmail, password: FAKE_PASSWORD });
+    const { recoveryPhrase } = await f.service.beginKeySetup();
+    await f.service.confirmRecoveryPhrase(recoveryPhrase);
+    await f.service.updateConfig({ destination });
+    await writeFile(source, 'second account fixture');
+    expect((await f.service.backup()).uploaded).toBe(1);
+    const other = (await f.service.listDiskVaults()).find(({ account }) => account === secondEmail)!;
+    await f.service.updateConfig({ destination: { kind: 'cloud' } });
+    await f.service.signOut();
+    await f.service.signIn({ email: FAKE_EMAIL, password: FAKE_PASSWORD });
+
+    let bindingPath = join(settings, firstBinding);
+    if (format === 'legacy') {
+      const legacyPath = join(settings, firstBinding.replace(/-[a-f0-9]{64}\.json$/u, '.json'));
+      const accountId = createHash('sha256').update(JSON.stringify(['https://api.test', FAKE_USER_ID])).digest('hex');
+      await writeFile(legacyPath, JSON.stringify({ userId: FAKE_USER_ID, accountId, vaultId: first!.vaultId }));
+      await rm(bindingPath);
+      bindingPath = legacyPath;
+    }
+    const stateRoot = join(f.dataDir, 'state', 'disk');
+    const firstState = join(stateRoot, first!.vaultId);
+    expect(await listFiles(firstState)).not.toHaveLength(0);
+    const vaultFiles = await listFiles(join(f.scanRoot, 'r2-vault-backup'));
+    const vaultContents = await Promise.all(vaultFiles.map((path) => readFile(path)));
+
+    await f.service.deleteAccount(FAKE_PASSWORD);
+
+    for (const path of [bindingPath, firstState, firstStatus, quarantinedStatus]) {
+      await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    expect(await f.service.listDiskVaults()).toEqual([other]);
+    expect(await listFiles(join(stateRoot, other.vaultId))).not.toHaveLength(0);
+    await expect(stat(join(settings, `status-${other.vaultId}.json`))).resolves.toBeDefined();
+    expect(await listFiles(join(f.scanRoot, 'r2-vault-backup'))).toEqual(vaultFiles);
+    expect(await Promise.all(vaultFiles.map((path) => readFile(path)))).toEqual(vaultContents);
+  });
+
   it('uses GiB for the free space reserve error', () => {
     expect(diskErrorToService(new DiskDestinationError('destination_full')).message).toContain('1 GiB');
   });
@@ -1475,6 +1529,7 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     await f.server.accountDeleteStarted;
     await expect(f.service.plan()).rejects.toMatchObject({ code: 'busy' });
     await expect(f.service.backup()).rejects.toMatchObject({ code: 'busy' });
+    await expect(f.service.updateConfig({ destination: { kind: 'cloud' } })).rejects.toMatchObject({ code: 'busy' });
     await expect(f.service.deleteAccount(FAKE_PASSWORD)).rejects.toMatchObject({ code: 'busy' });
     f.server.releaseAccountDelete();
     await expect(deletion).resolves.toBeUndefined();

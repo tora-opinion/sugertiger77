@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  MANIFEST_OBJECT_KEY, MULTIPART_MAX_PARTS, multipartPartCount, multipartPartSize,
+  MANIFEST_OBJECT_KEY, MULTIPART_MAX_PART_BYTES, MULTIPART_MAX_PARTS, multipartPartCount, multipartPartSize,
   type CommitResponse, type LlmClient, type MasterKey,
 } from 'r2-vault-contracts';
 import { vaultCrypto } from '../crypto/index.js';
@@ -518,7 +518,8 @@ export async function openDiskDestination(path: string, identity: DiskIdentity, 
       } catch {
         throw invalidRequest();
       }
-      if (!version(partSize) || partSize < 1 || partCount !== Math.ceil(size / partSize) || partCount > MULTIPART_MAX_PARTS) {
+      if (!version(partSize) || partSize < 1 || partSize > MULTIPART_MAX_PART_BYTES
+        || partCount !== Math.ceil(size / partSize) || partCount > MULTIPART_MAX_PARTS) {
         throw invalidRequest();
       }
       await ensureSpace(size, STAGING_KEY.test(objectKey));
@@ -540,23 +541,49 @@ export async function openDiskDestination(path: string, identity: DiskIdentity, 
     multipartComplete: (objectKey, uploadId, parts) => serialize(async () => {
       signal?.throwIfAborted();
       const upload = multipartFor(objectKey, uploadId);
-      if (!Array.isArray(parts) || parts.length !== upload.partCount || parts.some((part, index) =>
-        !isRecord(part) || part.partNumber !== index + 1 || part.etag !== upload.parts.get(index + 1)?.etag
-        || typeof part.etag !== 'string')) throw invalidRequest('Invalid multipart completion');
-      await ensureSpace(upload.size, STAGING_KEY.test(objectKey));
+      if (!Array.isArray(parts) || parts.length !== upload.partCount) throw invalidRequest('Invalid multipart completion');
+      for (const [index, part] of parts.entries()) {
+        if (!isRecord(part) || part.partNumber !== index + 1 || part.etag !== upload.parts.get(index + 1)?.etag
+          || typeof part.etag !== 'string') throw invalidRequest('Invalid multipart completion');
+      }
+      const metadata = STAGING_KEY.test(objectKey);
+      await ensureSpace(0, metadata);
+      const buffer = Buffer.allocUnsafe(Math.min(upload.partSize, upload.size));
+      async function readVerifiedPart(partNumber: number, etag: string): Promise<Buffer> {
+        signal?.throwIfAborted();
+        const { size } = upload.parts.get(partNumber)!;
+        const handle = await openRegular(partPath(uploadId, partNumber));
+        if (!handle) throw invalidRequest('Multipart part is missing');
+        const contents = buffer.subarray(0, size);
+        try {
+          let offset = 0;
+          while (offset < size) {
+            signal?.throwIfAborted();
+            const { bytesRead } = await handle.read(contents, offset, size - offset, offset);
+            if (bytesRead === 0) break;
+            offset += bytesRead;
+          }
+          if (offset !== size || (await handle.stat()).size !== size
+            || createHash('sha256').update(contents).digest('hex') !== etag) {
+            throw invalidRequest('Multipart part was changed');
+          }
+        } finally {
+          await handle.close();
+        }
+        return contents;
+      }
+      // Validate the full set first so a rejected part can be replaced and completion retried.
+      for (const { partNumber, etag } of parts) await readVerifiedPart(partNumber, etag);
       const concatenate = async function* () {
         for (const { partNumber, etag } of parts) {
-          const expected = upload.parts.get(partNumber)!;
-          const handle = await openRegular(partPath(uploadId, partNumber));
-          if (!handle) throw invalidRequest('Multipart part is missing');
-          const hash = createHash('sha256');
-          let bytes = 0;
-          for await (const chunk of handle.createReadStream() as AsyncIterable<Buffer>) {
-            bytes += chunk.byteLength;
-            hash.update(chunk);
-            yield chunk;
-          }
-          if (expected.size !== bytes || hash.digest('hex') !== etag) throw invalidRequest('Multipart part was changed');
+          const contents = await readVerifiedPart(partNumber, etag);
+          await checkWriter();
+          signal?.throwIfAborted();
+          // The assembled file is still temporary. Release this part before writing its bytes.
+          await unlinkIfPresent(partPath(uploadId, partNumber));
+          upload.parts.delete(partNumber);
+          await ensureSpace(contents.byteLength, metadata);
+          yield contents;
         }
       };
       const size = await atomicDiskWrite(uploadPath(objectKey), upload.size, concatenate(), checkWriter, signal, vault.parts);

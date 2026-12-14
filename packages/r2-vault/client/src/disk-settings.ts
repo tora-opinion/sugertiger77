@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, rm } from 'node:fs/promises';
 import { join, posix, win32 } from 'node:path';
 import { DiskDestinationError, isDiskBackupPath, isDiskIdentity, type DiskIdentity } from 'r2-vault-core';
 import type { SecretStore } from './key-store.js';
@@ -72,36 +72,50 @@ export function createDiskSettings(
     return isDiskIdentity(value) && value.accountId === owner(apiUrl, value.userId).accountId;
   }
 
-  async function registrations(apiUrl: string, knownPath?: string): Promise<DiskRegistration[]> {
-    const knownId = knownPath === undefined ? undefined : pathId(apiUrl, knownPath);
-    const names = await readdir(directory).catch((error: unknown) => {
+  async function diskSettingNames(): Promise<string[]> {
+    return readdir(directory).catch((error: unknown) => {
       if (isRecord(error) && error.code === 'ENOENT') return [];
       throw new VaultServiceError('internal', '登録済みの保管庫を読み取れません。');
     });
-    const result = new Map<string, DiskRegistration>();
+  }
+
+  async function* bindings(apiUrl: string, names: string[]) {
     for (const name of names) {
       const match = /^binding-([a-f0-9]{64})(?:-([a-f0-9]{64}))?\.json$/u.exec(name);
       if (!match) continue;
-      const value = await readJson(join(directory, name));
+      const file = join(directory, name);
+      const value = await readJson(file);
       if (!belongsToApi(value, apiUrl) || !isRecord(value)) continue;
+      const legacy = match[2] === undefined;
+      if (!legacy && match[2] !== value.accountId) continue;
+      yield { file, value, savedPathId: match[1], legacy };
+    }
+  }
+
+  async function registrations(apiUrl: string, knownPath?: string): Promise<DiskRegistration[]> {
+    const knownId = knownPath === undefined ? undefined : pathId(apiUrl, knownPath);
+    const result = new Map<string, DiskRegistration>();
+    for await (const { value, savedPathId, legacy } of bindings(apiUrl, await diskSettingNames())) {
       const identity = { userId: value.userId, accountId: value.accountId, vaultId: value.vaultId };
       let path: string | undefined;
-      if (match[2] === undefined) {
-        if (knownId === match[1]) path = knownPath;
+      if (legacy) {
+        if (knownId === savedPathId) path = knownPath;
       } else {
-        if (match[2] !== value.accountId) continue;
         try {
           path = validateDiskPath(value.path, platform);
         } catch {
           continue;
         }
-        if (match[1] !== pathId(apiUrl, path)) continue;
+        if (savedPathId !== pathId(apiUrl, path)) continue;
       }
-      const id = `${match[1]}-${identity.vaultId}`;
-      if (!result.has(id) || match[2] !== undefined) result.set(id, { ...identity, path });
+      const id = `${savedPathId}-${identity.vaultId}`;
+      if (!result.has(id) || !legacy) result.set(id, { ...identity, path });
     }
     return [...result.values()];
   }
+
+  const stateDirectory = (vaultId: string) => join(dataDir, 'state', 'disk', vaultId);
+  const statusName = (vaultId: string) => `status-${vaultId}.json`;
 
   async function readGrant(accountId: string, token: string) {
     const grant: unknown = await secrets.get(grantName(accountId))
@@ -133,6 +147,25 @@ export function createDiskSettings(
     async clearAccount(accountId: string): Promise<void> {
       await Promise.all([secrets.delete(grantName(accountId)), secrets.delete(labelName(accountId))]);
     },
+    async clearRegistrations(apiUrl: string, userId: string): Promise<void> {
+      const accountId = owner(apiUrl, userId).accountId;
+      const names = await diskSettingNames();
+      const files: string[] = [];
+      const vaults = new Set<string>();
+      for await (const { file, value } of bindings(apiUrl, names)) {
+        if (value.accountId !== accountId) continue;
+        files.push(file);
+        vaults.add(value.vaultId);
+      }
+      for (const vaultId of vaults) {
+        await rm(stateDirectory(vaultId), { recursive: true, force: true });
+        const status = statusName(vaultId);
+        for (const name of names) {
+          if (name === status || name.startsWith(`${status}.`)) await rm(join(directory, name), { force: true });
+        }
+      }
+      for (const file of files) await rm(file, { force: true });
+    },
     async confirm(accountId: string, token: string, allowed: boolean): Promise<void> {
       try {
         await secrets.set(grantName(accountId), Buffer.from(JSON.stringify({
@@ -156,6 +189,7 @@ export function createDiskSettings(
       const age = Date.now() - grant.checkedAt;
       return age >= 0 && age <= GRACE_MS;
     },
-    statusPath: (vaultId: string) => join(directory, `status-${vaultId}.json`),
+    stateDirectory,
+    statusPath: (vaultId: string) => join(directory, statusName(vaultId)),
   };
 }
