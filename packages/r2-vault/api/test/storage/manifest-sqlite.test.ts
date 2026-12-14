@@ -247,18 +247,23 @@ it.each(['adoption first', 'deletion first'] as const)('fences a stale sync proc
   const statePath = path.join(h.root, 'sync-state.json');
   const stateStore = () => createFileStateStore(statePath);
   const file = await h.file('race.txt', 'Recoverable encrypted backup');
-  const dataCommitted = gate<string>();
+  const beforeAdoption = gate<string>();
   const resumeA = gate<void>();
+  let uploadedKey: string | undefined;
   let adoptionStatus: number | undefined;
   let takeoverDeletes = 0;
   const a = h.engine(async (input, init) => {
     const req = new Request(input, init);
     const commit = await commitBody(req);
-    const response = await h.fetch(req);
     if (commit?.uploaded.length) {
-      dataCommitted.resolve(commit.uploaded[0]);
+      uploadedKey = commit.uploaded[0];
+    }
+    if (commit?.manifest) {
+      expect(uploadedKey).toBeDefined();
+      beforeAdoption.resolve(uploadedKey!);
       await resumeA.promise;
     }
+    const response = await h.fetch(req);
     if (commit?.manifest) adoptionStatus = response.status;
     return response;
   }, { stateStore: stateStore() });
@@ -270,12 +275,12 @@ it.each(['adoption first', 'deletion first'] as const)('fences a stale sync proc
   }, { stateStore: stateStore() });
 
   const runA = a.run([file]);
-  const objectKey = await dataCommitted.promise;
+  const objectKey = await Promise.race([beforeAdoption.promise, runA.then(() => { throw new Error('Adoption did not pause'); })]);
   const r2Key = `u/${h.userId}/${objectKey}`;
   try {
     // Every upload is journaled with its path and content before the data commit.
     expect((await stateStore().load()).unpublishedUploads).toEqual([[objectKey, expect.objectContaining({
-      path: file.entry.path, sha256: expect.stringMatching(/^[a-f0-9]{64}$/), dataCommitPending: true,
+      path: file.entry.path, sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
     })]]);
     expect(h.objectUsage()).toMatchObject([{ object_key: objectKey }]);
     await expect(b.cleanupPendingUploads()).rejects.toThrow('Sync state is locked');
@@ -285,13 +290,11 @@ it.each(['adoption first', 'deletion first'] as const)('fences a stale sync proc
     await b.cleanupPendingUploads();
     expect(takeoverDeletes).toBe(0);
     expect(h.bucket.objects.has(r2Key)).toBe(true);
-    // The server still fences a stale deletion against the adoption, whichever reaches it first.
+    // A request already past the local state save still relies on the server fence.
     const staleDelete = () => h.post('commit', { uploaded: [], deleted: [objectKey], deleteBaseVersion: 0 });
     if (order === 'adoption first') {
       resumeA.resolve();
-      const result = await runA;
-      expect(result).toMatchObject({ uploaded: 1, failed: [] });
-      expect(result.manifest.entries[file.entry.path].objectKey).toBe(objectKey);
+      await expect(runA).rejects.toThrow('Sync state lock was lost');
       expect((await staleDelete()).status).toBe(409);
       expect(adoptionStatus).toBe(200);
       expect(h.manifest()).toMatchObject({ version: 1 });
@@ -302,8 +305,7 @@ it.each(['adoption first', 'deletion first'] as const)('fences a stale sync proc
     } else {
       expect((await staleDelete()).status).toBe(200);
       resumeA.resolve();
-      const result = await runA;
-      expect(result).toMatchObject({ uploaded: 0, failed: [{ error: expect.stringContaining('objects were deleted') }] });
+      await expect(runA).rejects.toThrow('Sync state lock was lost');
       expect(adoptionStatus).toBe(409);
       expect(h.manifest()).toBeUndefined();
       expect(h.syncUsage()).toEqual([]);
@@ -312,7 +314,7 @@ it.each(['adoption first', 'deletion first'] as const)('fences a stale sync proc
     }
   } finally {
     resumeA.resolve();
-    await runA;
+    await Promise.allSettled([runA]);
   }
 });
 

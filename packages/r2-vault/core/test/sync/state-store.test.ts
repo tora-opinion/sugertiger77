@@ -222,6 +222,7 @@ describe('createFileStateStore', () => {
     const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
     vi.mocked(open).mockImplementation(async (...args) => {
       const handle = await actual.open(...args);
+      if (args[0] === `${filePath}.lock.reclaim`) return handle;
       const directory = args[1] === 'r';
       const write = handle.writeFile.bind(handle);
       vi.spyOn(handle, 'writeFile').mockImplementation((...params) => {
@@ -270,7 +271,7 @@ describe('createFileStateStore', () => {
     const second = createFileStateStore(filePath);
     const release = (await first.acquireLock!());
     expect(JSON.parse(await readFile(lockPath, 'utf8'))).toMatchObject({
-      pid: process.pid, timestamp: expect.any(Number),
+      pid: process.pid, timestamp: expect.any(Number), token: expect.any(String),
     });
     await expect(second.acquireLock!()).rejects.toThrow('locked');
     await release();
@@ -344,6 +345,55 @@ describe('createFileStateStore', () => {
       await releaseNext();
     }
     expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('merges journal records written since load and drops only resolved keys', async () => {
+    const filePath = join(await makeTempDir(), 'sync.json');
+    const first = createFileStateStore(filePath);
+    const second = createFileStateStore(filePath);
+    const resolvedKey = 'a'.repeat(43);
+    const deferredKey = 'b'.repeat(43);
+    const uploadKey = 'c'.repeat(43);
+    const upload = { path: 'peer-file', sha256: '0'.repeat(64), size: 1, mtimeMs: 1, createdAt: updatedAt };
+    await first.save({ ...makeState(), unpublishedUploads: [[resolvedKey, null]] });
+    const stale = await first.load();
+    await second.save({ ...stale, unpublishedUploads: [
+      [resolvedKey, null], [deferredKey, 'legacy-rescue-unknown'], [uploadKey, upload],
+    ] });
+
+    const release = await first.acquireLock!();
+    try {
+      await first.save({ ...stale, unpublishedUploads: [] }, new Set([resolvedKey]));
+      expect((await first.load()).unpublishedUploads).toEqual([[deferredKey, 'legacy-rescue-unknown'], [uploadKey, upload]]);
+    } finally {
+      await release();
+    }
+  });
+
+  it('checks ownership again after writing the temporary state and before replacing it', async () => {
+    const directory = await makeTempDir();
+    const filePath = join(directory, 'sync.json');
+    const lockPath = `${filePath}.lock`;
+    const store = createFileStateStore(filePath);
+    await store.save(makeState('previous'));
+    const release = await store.acquireLock!();
+    const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    vi.mocked(open).mockImplementation(async (...args) => {
+      if (String(args[0]).endsWith('.tmp')) {
+        await actual.writeFile(lockPath, JSON.stringify({ token: 'replacement-owner' }));
+      }
+      return actual.open(...args);
+    });
+    vi.mocked(rename).mockClear();
+
+    try {
+      await expect(store.save(makeState('stale'))).rejects.toThrow('Sync state lock was lost');
+      expect(rename).not.toHaveBeenCalled();
+      expect(await store.load()).toEqual(makeState('previous'));
+      expect(await readdir(directory)).toEqual(['sync.json', 'sync.json.lock']);
+    } finally {
+      await release();
+    }
   });
 
   it('keeps the previous state and removes the staged file if rename fails', async () => {

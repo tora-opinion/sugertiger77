@@ -5,8 +5,6 @@ import { TextDecoder } from 'node:util';
 
 // 端末ローカルの同期状態の保存先。他端末のファイルを「消えた」と誤認しないために、
 // この端末が過去にアップロード/確認したことのあるパス(knownPaths)を覚えておく。
-// 署名は司令塔が固定済み（J4=同期エンジンがこの署名に依存している）。署名を変えず、中身だけ実装すること。
-
 export type StateRecoveryReason = 'invalid-json' | 'invalid-schema';
 /** Metadata recorded before sending the data commit, with the object key as the journal key. */
 export interface UnpublishedUpload {
@@ -47,9 +45,16 @@ export interface SyncState {
 export interface SyncStateStore {
   /** Returns empty state for ENOENT or after quarantining corrupt data. Other I/O errors abort. */
   load(): Promise<SyncState>;
-  /** 原子的に保存する（途中で落ちても旧状態か新状態のどちらかが読める）。 */
-  save(state: SyncState): Promise<void>;
+  /** 原子的に保存する。resolvedUploads は今回の同期で解決を確認したジャーナルのキー。 */
+  save(state: SyncState, resolvedUploads?: ReadonlySet<string>): Promise<void>;
   acquireLock?(): Promise<() => Promise<void>>;
+}
+
+export class SyncStateLockLostError extends Error {
+  constructor() {
+    super('Sync state lock was lost');
+    this.name = 'SyncStateLockLostError';
+  }
 }
 
 export function emptySyncState(now?: Date): SyncState {
@@ -247,6 +252,22 @@ export function createFileStateStore(filePath: string, scope?: string): SyncStat
   const lockPath = `${targetPath}.lock`;
   const reclaimPath = `${lockPath}.reclaim`;
   const decoder = new TextDecoder('utf-8', { fatal: true });
+  let owner: string | undefined;
+
+  async function readLock(): Promise<string | undefined> {
+    try {
+      return await readFile(lockPath, 'utf8');
+    } catch (error) {
+      if (ioCode(error) !== 'ENOENT') throw error;
+      return undefined;
+    }
+  }
+
+  async function assertOwner(expected: string | undefined): Promise<void> {
+    if (await readLock() === expected) return;
+    if (expected === undefined) throw new Error('Sync state is locked');
+    throw new SyncStateLockLostError();
+  }
 
   async function withReclaimLock<T>(operation: () => Promise<T>): Promise<T> {
     const reclaim = await openReclaimLock(reclaimPath);
@@ -265,6 +286,27 @@ export function createFileStateStore(filePath: string, scope?: string): SyncStat
       if (ioCode(error) !== 'ENOENT') throw error;
     }
     return { ...emptySyncState(), recovered: true, recoveryReason: reason };
+  }
+
+  async function load(): Promise<SyncState> {
+    let contents: Buffer;
+    try {
+      contents = await readFile(targetPath);
+    } catch (error) {
+      if (ioCode(error) === 'ENOENT') return emptySyncState();
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(decoder.decode(contents));
+    } catch {
+      return quarantine('invalid-json');
+    }
+    try {
+      return normalizeSyncState(parsed);
+    } catch {
+      return quarantine('invalid-schema');
+    }
   }
 
   return {
@@ -296,8 +338,7 @@ export function createFileStateStore(filePath: string, scope?: string): SyncStat
         await rm(lockPath, { force: true });
         throw error;
       }
-      // This lease has no fencing. An event loop paused past the stale interval
-      // can resume running operations after another owner has claimed the lock.
+      owner = contents;
       const heartbeat = setInterval(() => {
         const time = new Date();
         void file.utimes(time, time).catch(() => undefined);
@@ -305,14 +346,11 @@ export function createFileStateStore(filePath: string, scope?: string): SyncStat
       heartbeat.unref();
       return async () => {
         clearInterval(heartbeat);
+        if (owner === contents) owner = undefined;
         try {
           await file.close();
           await withReclaimLock(async () => {
-            const current = await readFile(lockPath, 'utf8').catch((error: unknown) => {
-              if (ioCode(error) !== 'ENOENT') throw error;
-              return undefined;
-            });
-            if (current === contents) await rm(lockPath, { force: true });
+            if (await readLock() === contents) await rm(lockPath, { force: true });
           });
         } catch {
           // Release is best-effort. With the heartbeat stopped, a lock left
@@ -320,45 +358,44 @@ export function createFileStateStore(filePath: string, scope?: string): SyncStat
         }
       };
     },
-    async load() {
-      let contents: Buffer;
-      try {
-        contents = await readFile(targetPath);
-      } catch (error) {
-        if (ioCode(error) === 'ENOENT') return emptySyncState();
-        throw error;
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(decoder.decode(contents));
-      } catch {
-        return quarantine('invalid-json');
-      }
-      try {
-        return normalizeSyncState(parsed);
-      } catch {
-        return quarantine('invalid-schema');
-      }
-    },
-    async save(state) {
-      const contents = JSON.stringify(normalizeSyncState(state));
+    load,
+    async save(state, resolvedUploads) {
+      const snapshot = normalizeSyncState(state);
+      const resolved = new Set(resolvedUploads);
+      const expectedOwner = owner;
       return enqueueSave(async () => {
         await mkdir(targetDirectory, { recursive: true });
-        const temporaryPath = join(targetDirectory, `.sync-state-${randomUUID()}.tmp`);
-        const file = await open(temporaryPath, 'wx', 0o600);
-        try {
-          try {
-            await file.writeFile(contents, 'utf8');
-            await file.sync();
-          } finally {
-            await file.close();
+        await assertOwner(expectedOwner);
+        // Serialize the read, merge and replacement with stale-lock reclamation.
+        await withReclaimLock(async () => {
+          await assertOwner(expectedOwner);
+          const disk = await load();
+          const uploads = new Map(snapshot.unpublishedUploads);
+          for (const [key, journal] of disk.unpublishedUploads ?? []) {
+            if (!uploads.has(key) && !resolved.has(key)) uploads.set(key, journal);
           }
-          await rename(temporaryPath, targetPath);
-          await syncDirectory(targetDirectory);
-        } catch (error) {
-          await rm(temporaryPath, { force: true });
-          throw error;
-        }
+          const contents = JSON.stringify(normalizeSyncState({
+            ...snapshot,
+            unpublishedUploads: [...uploads],
+            unpublishedJournalVersion: snapshot.unpublishedJournalVersion ?? disk.unpublishedJournalVersion,
+          }));
+          const temporaryPath = join(targetDirectory, `.sync-state-${randomUUID()}.tmp`);
+          const file = await open(temporaryPath, 'wx', 0o600);
+          try {
+            try {
+              await file.writeFile(contents, 'utf8');
+              await file.sync();
+            } finally {
+              await file.close();
+            }
+            await assertOwner(expectedOwner);
+            await rename(temporaryPath, targetPath);
+            await syncDirectory(targetDirectory);
+          } catch (error) {
+            await rm(temporaryPath, { force: true });
+            throw error;
+          }
+        });
       });
     },
   };
