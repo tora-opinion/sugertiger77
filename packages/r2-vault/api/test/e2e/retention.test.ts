@@ -1,6 +1,6 @@
 import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MANIFEST_OBJECT_KEY, type Classification, type Manifest } from 'r2-vault-contracts';
 import { vaultCrypto } from '../../../core/src/crypto/index.js';
@@ -24,11 +24,10 @@ it('keeps a superseded version for seven days, restores it as of an earlier time
   const updateTime = new Date(initialTime.getTime() + DAY_MS);
   let currentTime = initialTime;
   const key = vaultCrypto.masterKeyFromPhrase(vaultCrypto.generateRecoveryPhrase());
-  const e2eDirectory = path.dirname(fileURLToPath(import.meta.url));
   const api = createApiClient({
     baseUrl: 'https://api.example.test',
     token,
-    homeDir: e2eDirectory,
+    homeDir: tmpdir(),
     fetch: withFakeServerTime(harness.apiFetch, () => currentTime),
     sleep: async () => undefined,
   });
@@ -40,9 +39,10 @@ it('keeps a superseded version for seven days, restores it as of an earlier time
     fetch: fetchSigned,
     retentionDays: 7,
     now: () => currentTime,
+    monotonicNow: () => 0,
   });
 
-  const tempRoot = await mkdtemp(path.join(e2eDirectory, '.tmp-r2-vault-retention-'));
+  const tempRoot = await mkdtemp(path.join(tmpdir(), 'r2-vault-retention-e2e-'));
   const basename = 'retention-fixture.txt';
   const sourcePath = path.join(tempRoot, basename);
   const classification: Classification = {
@@ -124,6 +124,7 @@ it('keeps a superseded version for seven days, restores it as of an earlier time
     expect(manifestResponse.ok).toBe(true);
     const encryptedManifest = new Uint8Array(await manifestResponse.arrayBuffer());
     const manifest = await vaultCrypto.decryptJson<Manifest>(key, encryptedManifest);
+    expect(manifest.version).toBe(2);
     expect(manifest.entries[sourcePath].objectKey).toBe(v2.objectKey);
     expect(manifest.entries[sourcePath].versions ?? []).toEqual([]);
     expect(harness.bucket.objects.has(v1R2Key)).toBe(false);

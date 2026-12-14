@@ -120,18 +120,18 @@ export interface ManifestEntry {
   /** 平文のsha256(hex)。差分検出用（マニフェスト自体が暗号化されるので平文ハッシュを持ってよい） */
   sha256: string;
   uploadedAt: string; // ISO8601
-  /** ローカルから消えたファイルの猶予期間マーカー。猶予(N日)を過ぎたらR2から削除 */
+  /** ローカルから消えたファイルの削除猶予の起点。未検証の間は経過時間を0として扱う。 */
   missingSince?: string; // ISO8601
-  /** サーバー時刻を取得できなかったため、missingSince は削除猶予の起点に使わない */
+  /** 記録時にサーバー時刻を取得できなかった印。取得できる次の同期で missingSince を付け直す。 */
   missingSinceUnverified?: true;
   /**
-   * 過去版（世代保持が有効なときだけ）。新しい順。各版は**不変**のobjectKey（版ごとにランダム生成）で保存され、
-   * 上書きされない。`supersededAt` から `retentionDays` 日を過ぎた版は、マニフェスト確定後にR2から削除する。
+   * 過去版を新しい順に並べる。各版は不変の objectKey（版ごとにランダム生成）で保存する。
+   * 検証済みの `supersededAt` から保持期間（最低24時間）が過ぎた版は、マニフェスト確定後にR2から削除する。
    */
   versions?: ManifestVersion[];
 }
 
-/** 保持できる世代期間（日）。0 = 最新版のみ（同期型・既定）。7 = 変更/削除したファイルの旧版を7日間保持（オプション） */
+/** 世代保持の設定（日）。0 = 置き換えた版を24時間保持（既定）。7 = 置き換えた版を7日間保持（オプション）。 */
 export const RETENTION_DAYS_OPTIONS = [0, 7] as const;
 export type RetentionDays = (typeof RETENTION_DAYS_OPTIONS)[number];
 
@@ -142,16 +142,17 @@ export interface ManifestVersion {
   /** 平文のsha256(hex)。復元時の照合用 */
   sha256: string;
   uploadedAt: string; //   ISO8601
-  /** この版が最新でなくなった（更新された/削除が確定した）時刻。保持期限の起点 */
+  /** この版を置き換えた時刻。検証済みの場合に保持期限の起点として使う。 */
   supersededAt: string; // ISO8601
-  /** サーバー時刻を取得できなかったため、supersededAt は保持期限の起点に使わない */
+  /** 記録時にサーバー時刻を取得できなかった印。取得できる次の同期で supersededAt を付け直す。 */
   supersededAtUnverified?: true;
 }
 
 export interface Manifest {
-  version: 1;
+  /** 暗号化マニフェストの形式。1 と 2 を読み込み、書き込みは 2 を使う。 */
+  version: 1 | 2;
   generatedAt: string; // ISO8601
-  /** 世代保持の設定。端末間で共有するためマニフェストに持つ。省略 = 0（最新版のみ） */
+  /** 端末間で共有する世代保持の設定。省略時は 0（置き換えた版は24時間保持）。 */
   retentionDays?: RetentionDays;
   entries: Record<string, ManifestEntry>; // key = path
   /**

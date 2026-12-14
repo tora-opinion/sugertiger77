@@ -159,7 +159,7 @@ export function listVersions(entry: ManifestEntry): VersionListing[] {
 /**
  * 現行版を `versions` の先頭へ移し、`replacement` を現行にした新しいエントリを返す。
  * 新しい現行版から missingSince を外し、既存の版と同じ objectKey への置き換えは拒否する。
- * 未検証の missingSince はサーバー時刻が得られれば now に置き換え、得られなければ履歴にも未検証の印を引き継ぐ。
+ * 保持期間は置き換えた時刻から数える。サーバー時刻が得られなかった置き換えには未検証の印を付ける。
  */
 export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionInput, now: Date, serverTimeMissing = false): ManifestEntry {
   requireManifestEntry(entry);
@@ -171,16 +171,14 @@ export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionIn
     throw new Error('Version object key already in use');
   }
 
-  const useMissingSince = missingSince !== undefined && (!missingSinceUnverified || serverTimeMissing);
-  const unverified = useMissingSince ? missingSinceUnverified : serverTimeMissing;
   const previous: ManifestVersion = {
     objectKey: entry.objectKey,
     size: entry.size,
     mtimeMs: entry.mtimeMs,
     sha256: entry.sha256,
     uploadedAt: entry.uploadedAt,
-    supersededAt: useMissingSince ? missingSince : supersededAt,
-    ...(unverified ? { supersededAtUnverified: true } : {}),
+    supersededAt,
+    ...(serverTimeMissing ? { supersededAtUnverified: true } : {}),
   };
   return {
     ...currentEntry,

@@ -142,7 +142,7 @@ describe('supersedeCurrent', () => {
     expect(result).toEqual({
       path,
       ...replacement,
-      versions: [{ ...currentVersion, supersededAt: input.missingSince }, previous, oldest],
+      versions: [{ ...currentVersion, supersededAt: updateAt.toISOString() }, previous, oldest],
     });
     expect(result).not.toHaveProperty('missingSince');
     expect(result).not.toBe(input);
@@ -151,6 +151,26 @@ describe('supersedeCurrent', () => {
     expect(result.versions?.[2]).not.toBe(oldest);
     expect(input).toEqual(before);
     expect(replacement).toEqual(replacementBefore);
+  });
+
+  describe.each([
+    { state: 'present', marker: {} },
+    { state: 'present with an orphaned flag', marker: { missingSinceUnverified: true as const } },
+    { state: 'verified missing', marker: { missingSince: '2026-01-03T18:00:00.000Z' } },
+    { state: 'unverified missing', marker: { missingSince: '2026-01-03T18:00:00.000Z', missingSinceUnverified: true as const } },
+  ])('superseding a $state entry', ({ marker }) => {
+    it.each([false, true])('starts retention at replacement time (server time missing: %s)', (serverTimeMissing) => {
+      const result = supersedeCurrent({ ...entry, ...marker }, replacement, updateAt, serverTimeMissing);
+      const { path: _path, ...currentVersion } = current;
+
+      expect(result).not.toHaveProperty('missingSince');
+      expect(result).not.toHaveProperty('missingSinceUnverified');
+      expect(result.versions?.[0]).toEqual({
+        ...currentVersion,
+        supersededAt: updateAt.toISOString(),
+        ...(serverTimeMissing ? { supersededAtUnverified: true } : {}),
+      });
+    });
   });
 
   it('prepends each superseded version starting from a legacy entry without history', () => {

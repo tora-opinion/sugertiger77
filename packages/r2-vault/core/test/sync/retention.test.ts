@@ -26,7 +26,7 @@ async function fixture() {
   const events: string[] = [];
   const storage = { version: 0, deletionEpoch: 0, failManifest: false, conflicts: 0, serverTimeMs: undefined as number | null | undefined, onConflict: async () => {} };
   const adoptions = new Map<number, string>();
-  const clock = { date: new Date(start) };
+  const clock = { date: new Date(start), monotonicMs: 0 };
   const unsupported = async (): Promise<never> => { throw new Error('Unexpected multipart or classify request'); };
   const api: VaultApiClient = {
     async uploadUrls(request) {
@@ -122,7 +122,7 @@ async function fixture() {
     return new Response(null);
   };
   const engine = (overrides: Partial<SyncEngineOptions> = {}) => createSyncEngine({
-    api, fetch, key, crypto: vaultCrypto, now: () => clock.date, ...overrides,
+    api, fetch, key, crypto: vaultCrypto, now: () => clock.date, monotonicNow: () => clock.monotonicMs, ...overrides,
   });
   async function file(name: string, contents: string) {
     const filePath = path.join(root, name);
@@ -461,7 +461,7 @@ describe('sync retention', () => {
     expect(f.commits.at(-1)?.deleted).toEqual([retained.objectKey, entry.objectKey]);
   });
 
-  it('preserves the past deletion interval after the same contents reappear', async () => {
+  it('restores the former version during the past deletion interval after the same contents reappear', async () => {
     const f = await fixture();
     const file = await f.file('reappeared.txt', 'unchanged content');
     const sync = f.engine({ retentionDays: 7 });
@@ -473,9 +473,9 @@ describe('sync retention', () => {
     const dest = path.join(f.root, 'restore-reappeared');
     expect((await sync.restore(dest, { asOf: new Date(start) })).restored).toBe(1);
     for (const time of [start + dayMs, start + 2 * dayMs - 1]) {
-      expect(await sync.restore(dest, { asOf: new Date(time) })).toEqual({
-        restored: 0, skipped: [{ path: file.entry.path, reason: 'deleted-at-that-time' }],
-      });
+      const gapDest = path.join(f.root, `restore-reappeared-${time}`);
+      expect(await sync.restore(gapDest, { asOf: new Date(time) })).toEqual({ restored: 1 });
+      expect(await readFile(f.restoredPath(gapDest, file.entry.path), 'utf8')).toBe('unchanged content');
     }
     const currentDest = path.join(f.root, 'restore-reappeared-current');
     expect(await sync.restore(currentDest, { asOf: f.clock.date })).toEqual({ restored: 1 });
@@ -484,7 +484,7 @@ describe('sync retention', () => {
     ]);
   });
 
-  it('starts a new version after reappearance with zero retention and prunes the former version', async () => {
+  it.each(['same content', 'replacement content'])('keeps the former version for 24 hours when a file reappears with %s at zero retention', async (contents) => {
     const f = await fixture();
     const sync = f.engine({ retentionDays: 0 });
     const file = await f.file('zero-retention-reappearance.txt', 'same content');
@@ -496,19 +496,31 @@ describe('sync retention', () => {
       { path: file.entry.path, reason: 'deleted-at-that-time' },
     ]);
 
-    f.clock.date = new Date(start + 2 * dayMs + 1);
-    const reappeared = await sync.run([file]);
+    const reappearedAt = start + 4 * dayMs;
+    f.clock.date = new Date(reappearedAt);
+    const replacement = await f.file('zero-retention-reappearance.txt', contents);
+    const reappeared = await sync.run([replacement]);
+    expect(reappeared.failed).toEqual([]);
     expect(reappeared.uploaded).toBe(1);
     const current = reappeared.manifest.entries[file.entry.path];
     expect(current.objectKey).not.toBe(original.objectKey);
     expect(current.uploadedAt).toBe(f.clock.date.toISOString());
     expect(current.missingSince).toBeUndefined();
-    expect(current.versions).toBeUndefined();
-    expect(f.objects.has(original.objectKey)).toBe(false);
-    expect(await sync.restore(dest, { asOf: new Date(start + dayMs) })).toEqual({
-      restored: 0, skipped: [{ path: file.entry.path, reason: 'outside-retention' }],
-    });
+    expect(current.versions).toMatchObject([{ objectKey: original.objectKey, supersededAt: f.clock.date.toISOString() }]);
+    expect(f.objects.has(original.objectKey)).toBe(true);
     expect(await sync.restore(dest, { asOf: f.clock.date })).toEqual({ restored: 1 });
+    expect(await readFile(f.restoredPath(dest, file.entry.path), 'utf8')).toBe(contents);
+
+    f.clock.date = new Date(reappearedAt + dayMs);
+    expect((await sync.run([replacement])).manifest.entries[file.entry.path].versions).toHaveLength(1);
+    const formerDest = path.join(f.root, 'restore-former-zero-retention');
+    expect(await sync.restore(formerDest, { asOf: new Date(start + dayMs) })).toEqual({ restored: 1 });
+    expect(await readFile(f.restoredPath(formerDest, file.entry.path), 'utf8')).toBe('same content');
+    f.clock.date = new Date(reappearedAt + dayMs + 1);
+    const pruned = await sync.run([replacement]);
+    expect(pruned.failed).toEqual([]);
+    expect(pruned.manifest.entries[file.entry.path].versions).toBeUndefined();
+    expect(f.objects.has(original.objectKey)).toBe(false);
   });
 
   it('uses configured retention when explaining restore skips', async () => {
@@ -713,6 +725,7 @@ describe('sync retention', () => {
       const remote = await f.file('concurrent.txt', 'other device update');
       expect((await f.engine().run([remote])).failed).toEqual([]);
       f.clock.date = new Date(start + 3 * dayMs);
+      f.clock.monotonicMs += 2 * dayMs;
     };
     const merged = await sync.run([local]);
     expect(merged.failed).toEqual([]);
@@ -756,12 +769,8 @@ describe('sync retention', () => {
     expect(next.manifest.entries[filePath].objectKey).not.toBe(key);
     expect(next.manifest.entries[filePath].uploadedAt).toBe(f.clock.date.toISOString());
     expect(next.uploaded).toBe(1);
-    if (retentionDays === 7) {
-      expect(next.manifest.entries[filePath].versions).toMatchObject([{ objectKey: key, supersededAt: missingSince }]);
-    } else {
-      expect(next.manifest.entries[filePath].versions).toBeUndefined();
-      expect(f.objects.has(key)).toBe(false);
-    }
+    expect(next.manifest.entries[filePath].versions).toMatchObject([{ objectKey: key, supersededAt: f.clock.date.toISOString() }]);
+    expect(f.objects.has(key)).toBe(true);
   });
 
   it('uses separate device state and records unchanged paths even without a manifest write', async () => {
@@ -838,7 +847,8 @@ describe('sync retention', () => {
 
   it('does not treat a present non-user skip as missing, even long after the grace period', async () => {
     const f = await fixture();
-    const sync = f.engine({ retentionDays: 0, graceDays: 0 });
+    const state = createMemoryStateStore();
+    const sync = f.engine({ stateStore: state, retentionDays: 0, graceDays: 0 });
     const backedUp = await f.file('classification-flap.txt', 'backed up contents');
     const initial = await sync.run([backedUp]);
     const key = initial.manifest.entries[backedUp.entry.path]!.objectKey;
@@ -854,6 +864,27 @@ describe('sync retention', () => {
     expect(result.manifest.entries[backedUp.entry.path]).toMatchObject({ objectKey: key });
     expect(result.manifest.entries[backedUp.entry.path]!.missingSince).toBeUndefined();
     expect(f.objects.has(key)).toBe(true);
+    expect((await state.load()).knownPaths).toEqual([backedUp.entry.path]);
+  });
+
+  it('does not learn a skipped path backed up only by another device', async () => {
+    const f = await fixture();
+    const file = await f.file('other-device-only.txt', 'device B contents');
+    const filePath = file.entry.path;
+    const backedUp = await f.engine().run([file]);
+    const stateC = createMemoryStateStore();
+    const deviceC = f.engine({ stateStore: stateC, graceDays: 0 });
+    const skipped = { ...file, classification: { ...file.classification, verdict: 'skip' as const, reason: 'heuristic' as const } };
+
+    expect((await deviceC.run([skipped])).failed).toEqual([]);
+    expect((await stateC.load()).knownPaths).toEqual([]);
+    await rm(filePath);
+    f.clock.date = new Date(start + 40 * dayMs);
+    expect(await deviceC.plan([])).toEqual([]);
+    const absent = await deviceC.run([]);
+    expect(absent.failed).toEqual([]);
+    expect(absent.manifest.entries[filePath]).toEqual(backedUp.manifest.entries[filePath]);
+    expect(f.objects.has(backedUp.manifest.entries[filePath].objectKey)).toBe(true);
   });
 
   it('keeps explicit user exclusion deletion-eligible while protecting other skip reasons', async () => {
@@ -913,6 +944,48 @@ describe('sync retention', () => {
     expect(merged.manifest.entries[local.entry.path]).toBeDefined();
     expect(merged.manifest.entries[local.entry.path]!.objectKey).not.toBe(oldKey);
     expect(merged.uploaded).toBe(2);
+  });
+
+  it.each(['contents A', 'newer contents B'])('adopts a remote backup of %j after two CAS conflicts and cleans up the rescue upload', async (remoteContents) => {
+    const f = await fixture();
+    const state = createMemoryStateStore();
+    const sync = f.engine({ stateStore: state });
+    const local = await f.file('rescued.txt', 'contents A');
+    const filePath = local.entry.path;
+    const baseline = (await f.engine().run([local])).manifest;
+    expect(await sync.plan([local])).toMatchObject([{ path: filePath, action: 'unchanged' }]);
+    const trigger = await f.file('rescue-trigger.txt', 'forces publication');
+    const commitStart = f.commits.length;
+    let remoteEntry: Manifest['entries'][string] | undefined;
+    f.storage.conflicts = 2;
+    f.storage.onConflict = async () => {
+      if (f.storage.conflicts === 1) {
+        f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, { ...baseline, entries: {} })));
+        f.storage.version += 1;
+        return;
+      }
+      const remoteFile = await f.file('rescued.txt', remoteContents);
+      const remote = await f.engine().run([remoteFile]);
+      expect(remote.failed).toEqual([]);
+      remoteEntry = remote.manifest.entries[filePath];
+    };
+
+    const merged = await sync.run([local, trigger]);
+    expect(merged.failed).toEqual([]);
+    expect(merged.uploaded).toBe(1);
+    expect(remoteEntry).toBeDefined();
+    expect(merged.manifest.entries[filePath]).toEqual(remoteEntry);
+    const commits = f.commits.slice(commitStart);
+    const [triggerKey, rescueKey, remoteKey] = commits.flatMap(({ uploaded }) => uploaded);
+    expect(merged.manifest.entries[trigger.entry.path].objectKey).toBe(triggerKey);
+    expect(merged.manifest.entries[filePath].objectKey).toBe(remoteKey);
+    expect(commits.flatMap(({ deleted }) => deleted)).toEqual([rescueKey]);
+    expect(f.objects.has(rescueKey)).toBe(false);
+    expect(f.objects.has(remoteKey)).toBe(true);
+    expect((await state.load()).knownPaths.includes(filePath)).toBe(remoteContents === 'contents A');
+    const dest = path.join(f.root, 'restore-adopted');
+    expect(await sync.restore(dest, (candidatePath) => candidatePath === filePath)).toEqual({ restored: 1 });
+    expect(await readFile(f.restoredPath(dest, filePath), 'utf8')).toBe(remoteContents);
   });
 
   it.each([false, true])('retries a dropped LLM skip and reports it if the source disappears (%s)', async (sourceDisappears) => {
@@ -1007,6 +1080,59 @@ describe('sync retention', () => {
     expect(f.objects.has('no-server-time-key')).toBe(true);
   });
 
+  it.each(['2026-01-09', '2026-02-30T00:00:00Z', 123])('pauses expiry and records an unverified marker when serverTime is %j', async (serverTime) => {
+    const f = await fixture();
+    const state = createMemoryStateStore();
+    const initial = f.engine({ stateStore: state, retentionDays: 0, graceDays: 1 });
+    const alreadyGone = await f.file('previously-missing.txt', 'original');
+    const nowGone = await f.file('recently-missing.txt', 'original');
+    await initial.run([alreadyGone, nowGone]);
+    await rm(alreadyGone.entry.path);
+    await initial.run([nowGone]);
+    f.clock.date = new Date(start + 8 * dayMs);
+    await rm(nowGone.entry.path);
+    const client = createApiClient({
+      baseUrl: 'https://vault.test', homeDir: f.root, token: 'placeholder',
+      async fetch() {
+        return Response.json({
+          manifestVersion: f.storage.version,
+          manifestDeletionEpoch: f.storage.deletionEpoch,
+          serverTime,
+          urls: [{ objectKey: MANIFEST_OBJECT_KEY, url: `get:${MANIFEST_OBJECT_KEY}`, expiresAt: new Date(start + 9 * dayMs).toISOString() }],
+        }, { headers: { date: f.clock.date.toUTCString() } });
+      },
+    });
+    const sync = f.engine({ stateStore: state, graceDays: 1, api: { ...f.api, downloadUrls: client.downloadUrls } });
+
+    const result = await sync.run([]);
+    expect(result.failed).toEqual([]);
+    expect(result.warnings).toEqual(['deletion-paused-untrusted-clock']);
+    expect(result.manifest.entries[alreadyGone.entry.path].missingSince).toBe(new Date(start).toISOString());
+    expect(result.manifest.entries[nowGone.entry.path]).toMatchObject({
+      missingSince: f.clock.date.toISOString(), missingSinceUnverified: true,
+    });
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+  });
+
+  it.each([null, start + 9 * dayMs])('restores referenced history without a retention horizon when server time is unavailable or skewed (%s)', async (serverTimeMs) => {
+    const f = await fixture();
+    const sync = f.engine({ retentionDays: 7 });
+    const original = await f.file('restore-history.txt', 'earlier content');
+    await sync.run([original]);
+    f.clock.date = new Date(start + dayMs);
+    const replacement = await f.file('restore-history.txt', 'new content');
+    const newFile = await f.file('restore-no-history.txt', 'first publication');
+    await sync.run([replacement, newFile]);
+    f.clock.date = new Date(start + 10 * dayMs);
+    f.storage.serverTimeMs = serverTimeMs;
+
+    const destination = path.join(f.root, 'restore-untrusted-clock');
+    expect(await sync.restore(destination, { asOf: new Date(start) })).toEqual({
+      restored: 1, skipped: [{ path: newFile.entry.path, reason: 'before-history' }],
+    });
+    expect(await readFile(f.restoredPath(destination, original.entry.path), 'utf8')).toBe('earlier content');
+  });
+
   it('starts missing-file grace at the first server time even when a different device performs the next sync', async () => {
     const f = await fixture();
     const sync = f.engine();
@@ -1083,7 +1209,7 @@ describe('sync retention', () => {
     expect(f.objects.has(objectKey)).toBe(false);
   });
 
-  it.each([false, true])('carries unverified missing age into history when a file reappears (server time available: %s)', async (serverTimeAvailable) => {
+  it.each([false, true])('starts history retention at reappearance (server time available: %s)', async (serverTimeAvailable) => {
     const f = await fixture();
     const sync = f.engine();
     const original = await f.file('unverified-reappearance.txt', 'original contents');
@@ -1092,12 +1218,13 @@ describe('sync retention', () => {
     f.clock.date = new Date(start - 59 * dayMs);
     f.storage.serverTimeMs = null;
     await rm(filePath);
-    await sync.run([]);
+    const marked = await sync.run([]);
+    expect(marked.manifest.entries[filePath]).toMatchObject({
+      missingSince: new Date(start - 59 * dayMs).toISOString(), missingSinceUnverified: true,
+    });
 
-    if (serverTimeAvailable) {
-      f.clock.date = new Date(start + 2 * dayMs);
-      f.storage.serverTimeMs = undefined;
-    }
+    f.clock.date = new Date(start + 2 * dayMs);
+    if (serverTimeAvailable) f.storage.serverTimeMs = undefined;
     const restored = await f.file('unverified-reappearance.txt', 'replacement contents');
     const result = await sync.run([restored]);
     const current = result.manifest.entries[filePath]!;
@@ -1108,6 +1235,35 @@ describe('sync retention', () => {
     if (serverTimeAvailable) expect(current.versions?.[0]).not.toHaveProperty('supersededAtUnverified');
     else expect(current.versions?.[0]).toHaveProperty('supersededAtUnverified', true);
     expect(f.objects.has(objectKey)).toBe(true);
+  });
+
+  it('keeps advancing server-based timestamps when the wall clock rolls back during backup', async () => {
+    const f = await fixture();
+    let trackElapsed = false;
+    const sync = f.engine({ async fetch(input, init) {
+      if (trackElapsed && String(input) === `get:${MANIFEST_OBJECT_KEY}`) f.clock.monotonicMs += 1_000;
+      return f.fetch(input, init);
+    } });
+    const vanished = await f.file('wall-clock-missing.txt', 'vanishing content');
+    const initial = await f.file('wall-clock-update.txt', 'original content');
+    expect((await sync.run([vanished, initial])).failed).toEqual([]);
+    await rm(vanished.entry.path);
+    const replacement = await f.file('wall-clock-update.txt', 'replacement content');
+
+    const serverTime = start + dayMs;
+    f.clock.date = new Date(serverTime);
+    trackElapsed = true;
+    const result = await sync.run([replacement], (_done, _total, filePath) => {
+      if (filePath !== replacement.entry.path) return;
+      f.clock.date = new Date(serverTime - dayMs);
+      f.clock.monotonicMs += 2_000;
+    });
+    const expected = new Date(serverTime + 3_000).toISOString();
+    expect(result.failed).toEqual([]);
+    expect(result.warnings).toBeUndefined();
+    expect(result.manifest.entries[vanished.entry.path].missingSince).toBe(expected);
+    expect(result.manifest.entries[replacement.entry.path].versions).toMatchObject([{ supersededAt: expected }]);
+    expect(result.manifest.generatedAt).toBe(expected);
   });
 
   it('uses corrected server time for new expiry markers even while skew pauses eligible deletions', async () => {
@@ -1191,6 +1347,55 @@ describe('sync retention', () => {
 });
 
 describe('strict remote manifest loading', () => {
+  it('reads a version 1 manifest and writes version 2 on the next update', async () => {
+    const f = await fixture();
+    const sync = f.engine();
+    const local = await f.file('legacy.txt', 'legacy backup');
+    const original = await sync.run([local]);
+    expect(original.manifest.version).toBe(2);
+    const legacy = { ...original.manifest, version: 1 };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, legacy)));
+
+    expect(await sync.plan([local])).toMatchObject([{ path: local.entry.path, action: 'unchanged' }]);
+    expect(await sync.restore(path.join(f.root, 'restore-v1'))).toEqual({ restored: 1 });
+    expect((await sync.run([local])).manifest.version).toBe(1);
+    const added = await f.file('new.txt', 'new backup');
+    const updated = await sync.run([local, added]);
+    expect(updated.failed).toEqual([]);
+    expect(updated.manifest.version).toBe(2);
+    expect(updated.manifest.entries[local.entry.path]).toEqual(legacy.entries[local.entry.path]);
+    expect(await vaultCrypto.decryptJson<Manifest>(f.key, f.objects.get(MANIFEST_OBJECT_KEY)!)).toEqual(updated.manifest);
+  });
+
+  it('reads false and orphaned timestamp flags and omits them when writing the manifest', async () => {
+    const f = await fixture();
+    const sync = f.engine({ retentionDays: 7 });
+    const withHistory = await f.file('normalize-history.txt', 'original contents');
+    const withoutMissingTime = await f.file('normalize-orphan.txt', 'orphan marker');
+    await sync.run([withHistory, withoutMissingTime]);
+    f.clock.date = new Date(start + dayMs);
+    const changed = await f.file('normalize-history.txt', 'replacement contents');
+    const { manifest } = await sync.run([changed, withoutMissingTime]);
+    const missing = manifest.entries[changed.entry.path];
+    const orphan = manifest.entries[withoutMissingTime.entry.path];
+    const timestamp = f.clock.date.toISOString();
+    Object.assign(missing, { missingSince: timestamp, missingSinceUnverified: false });
+    Object.assign(missing.versions![0], { supersededAtUnverified: false });
+    Object.assign(orphan, { missingSinceUnverified: true });
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, manifest)));
+
+    expect(await sync.restore(path.join(f.root, 'restore-normalized'))).toEqual({ restored: 2 });
+    const result = await sync.run([withoutMissingTime, await f.file('normalize-trigger.txt', 'forces publication')]);
+    expect(result.failed).toEqual([]);
+    const published = await vaultCrypto.decryptJson<Manifest>(f.key, f.objects.get(MANIFEST_OBJECT_KEY)!);
+    expect(published.entries[missing.path].missingSince).toBe(timestamp);
+    expect(published.entries[missing.path]).not.toHaveProperty('missingSinceUnverified');
+    expect(published.entries[missing.path].versions?.[0]).toMatchObject({ supersededAt: timestamp });
+    expect(published.entries[missing.path].versions?.[0]).not.toHaveProperty('supersededAtUnverified');
+    expect(published.entries[orphan.path]).not.toHaveProperty('missingSince');
+    expect(published.entries[orphan.path]).not.toHaveProperty('missingSinceUnverified');
+  });
+
   it.each([
     '2026-01-01',
     '2026-01-01T00:00:00',
@@ -1262,6 +1467,7 @@ describe('strict remote manifest loading', () => {
     ['decryption', /JSON|ciphertext/i],
     ['JSON', SyntaxError],
     ['schema', /invalid shape/],
+    ['version 3', /invalid shape/],
     ['retention', /invalid shape/],
     ['version metadata', /invalid version metadata/],
     ['invalid date', /invalid shape/],
@@ -1290,7 +1496,7 @@ describe('strict remote manifest loading', () => {
       versions: [{ objectKey: 'bad/key', size: 1, mtimeMs: 0, sha256: 'a'.repeat(64), uploadedAt: generatedAt, supersededAt: generatedAt }],
     } } : {};
     const payload = mode === 'decryption' ? Buffer.from('invalid ciphertext') : await vaultCrypto.encryptJson(f.key, {
-      version: mode === 'schema' ? 99 : 1, generatedAt, retentionDays: mode === 'retention' ? 1 : 7, entries,
+      version: mode === 'schema' ? 99 : mode === 'version 3' ? 3 : 1, generatedAt, retentionDays: mode === 'retention' ? 1 : 7, entries,
     });
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(payload));
     const sync = f.engine({

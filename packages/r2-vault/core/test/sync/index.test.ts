@@ -391,6 +391,7 @@ function engine(storage: FakeStorage, crypto = fakeCipher(), extra: Partial<Para
     key: new Uint8Array([1]),
     fetch: storage.fetch,
     now: () => new Date('2026-01-01T00:00:00.000Z'),
+    monotonicNow: () => 0,
     ...extra,
   });
 }
@@ -2100,6 +2101,29 @@ describe('createSyncEngine', () => {
         expect(storage.commits.at(-1)!.manifest!.stagingKey).not.toBe(stage.stagingKey);
         expect(storage.state.deletionEpoch).toBe(1);
       }
+    });
+
+    it('rebuilds an unpublished version 1 manifest after upgrading even when the scan matches', async () => {
+      const { a, storage, key, original, options, stateStore, restart } = await interruptFirstBackup();
+      const local = await candidate(a);
+      const scope = options(a).scope;
+      const staged = await fakeCipher().decryptJson<Manifest>(new Uint8Array([1]), storage.objects.get(original.stagingKey)!);
+      const legacyFingerprint = createHash('sha256');
+      legacyFingerprint.update(JSON.stringify([7, scope.scannedRoots, scope.unreadable]));
+      legacyFingerprint.update(JSON.stringify([a, local.entry.size, local.entry.mtimeMs, staged.entries[a].sha256]));
+      const legacy = await fakeCipher().encryptJson(new Uint8Array([1]), { ...staged, version: 1 });
+      storage.objects.set(original.stagingKey, Buffer.from(legacy));
+      await stateStore.save({
+        ...await stateStore.load(),
+        pendingManifest: { ...original, planFingerprint: legacyFingerprint.digest('hex') },
+      });
+
+      const result = await restart().run([local], undefined, options(a));
+      expect(result).toMatchObject({ failed: [], uploaded: 1, manifest: { version: 2 } });
+      expect(result.manifest.entries[a].sha256).toBe(staged.entries[a].sha256);
+      expect(storage.commits.at(-1)?.manifest?.stagingKey).not.toBe(original.stagingKey);
+      expect(storage.objects.has(original.stagingKey)).toBe(false);
+      expect(storage.objects.has(key)).toBe(false);
     });
 
     it.each([true, false])('backs up B instead of publishing A after a root change (fence: %s)', async (fenced) => {
