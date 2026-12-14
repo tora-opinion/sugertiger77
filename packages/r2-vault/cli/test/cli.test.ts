@@ -174,6 +174,63 @@ describe('r2vault commands', () => {
     });
   });
 
+  it('shows current upload operations and the UTC reset in status JSON', async () => {
+    const { service } = makeService();
+    const uploadOps = { used: 74, limit: 200_000, resetsAt: '2027-01-01T00:00:00.000Z' };
+    const manifestUploadOps = { used: 10_000, limit: 10_000, resetsAt: uploadOps.resetsAt };
+    const account = await service.getAccount();
+    const withUsage = { ...service, getAccount: async () => ({ ...account, uploadOps, manifestUploadOps }) };
+    const human = makeHarness(withUsage);
+    await expect(runCli(['status'], human)).resolves.toBe(0);
+    expect(human.stdout).toContain('今月のアップロード回数: 74 / 200,000 回');
+    expect(human.stdout).toContain('今月のマニフェスト書き込み回数: 10,000 / 10,000 回');
+    expect(human.stdout).toContain(manifestUploadOps.resetsAt);
+    const json = makeHarness(withUsage);
+    await expect(runCli(['status', '--json'], json)).resolves.toBe(0);
+    expect(JSON.parse(json.stdout)).toMatchObject({ planSummary: { uploadOps, manifestUploadOps } });
+  });
+
+  it('guides manifest cap warnings and errors to the manifest reset', async () => {
+    const { service } = makeService({
+      backup: async () => ({ ...backupResult, deferredUploads: 2, limitScope: 'manifest', warnings: ['持ち越し 2 件'] }),
+    });
+    const warning = makeHarness(service);
+    await expect(runCli(['backup'], warning)).resolves.toBe(4);
+    expect(warning.stdout).toContain('マニフェスト枠の更新後');
+    expect(warning.stdout).not.toContain('上位プラン');
+
+    const failing = { ...service, backup: async () => { throw new VaultServiceError('upload_limit_exceeded', 'limit', 'manifest'); } };
+    const error = makeHarness(failing);
+    await expect(runCli(['backup'], error)).resolves.toBe(4);
+    expect(error.stderr).toContain('今月のマニフェスト書き込み回数の上限に達しました');
+    expect(error.stderr).toContain('マニフェスト枠の更新後');
+    expect(error.stderr).not.toContain('上位プラン');
+
+    const json = makeHarness(failing);
+    await expect(runCli(['backup', '--json'], json)).resolves.toBe(4);
+    expect(JSON.parse(json.stderr)).toMatchObject({ error: { code: 'upload_limit_exceeded', limitScope: 'manifest' } });
+  });
+
+  it('reports a partial backup and returns the same exit code as a direct upload cap error', async () => {
+    const { service } = makeService({
+      backup: async () => ({ ...backupResult, deferredUploads: 2, warnings: ['持ち越し 2 件'] }),
+    });
+    const human = makeHarness(service);
+    await expect(runCli(['backup'], human)).resolves.toBe(4);
+    expect(human.stdout).toContain('バックアップ完了: 1 件を保存');
+    expect(human.stdout).toContain('持ち越し 2 件');
+    expect(human.stdout).toContain('来月1日');
+    expect(human.stdout).toContain('上位プランでは上限が増えます');
+    const json = makeHarness(service);
+    await expect(runCli(['backup', '--json'], json)).resolves.toBe(4);
+    expect(JSON.parse(json.stdout)).toMatchObject({ uploaded: 1, failed: [], deferredUploads: 2 });
+
+    const error = makeHarness({ ...service, backup: async () => { throw new VaultServiceError('upload_limit_exceeded', 'limit'); } });
+    await expect(runCli(['backup'], error)).resolves.toBe(4);
+    expect(error.stderr).toContain('今月のアップロード回数の上限に達しました');
+    expect(error.stderr).toContain('来月1日');
+  });
+
   it.each(['whoami', 'status'])('uses the server quota and omits the unknown price for legacy Plus in %s', async (command) => {
     const { service } = makeService();
     const quotaBytes = 500 * 1024 ** 3;

@@ -219,6 +219,38 @@ describe('registerIpc', () => {
     harness.registered.dispose();
   });
 
+  it('passes upload usage, deferred warnings and typed cap errors through main and preload', async () => {
+    const uploadOps = { used: 20_000, limit: 20_000, resetsAt: '2027-01-01T00:00:00.000Z' };
+    const message = '今月のアップロード回数の上限に達しました。残りのファイルは来月のバックアップで保存します。';
+    const harness = await makeHarness({ getAccount: async () => ({ ...accountForPlan('free', 0), uploadOps }) });
+    const preload = connectPreload(harness);
+    await expect(preload.getAccount()).resolves.toMatchObject({ uploadOps });
+    const backup = vi.mocked(harness.service.backup);
+    backup.mockResolvedValueOnce({ ...harness.result, deferredUploads: 2, warnings: [`${message}（持ち越し 2 件）`] });
+    await expect(preload.backup()).resolves.toMatchObject({ deferredUploads: 2, warnings: [expect.stringContaining('持ち越し 2 件')] });
+    backup.mockRejectedValueOnce(new VaultServiceError('upload_limit_exceeded', message));
+    await expect(preload.backup()).rejects.toMatchObject({ code: 'upload_limit_exceeded', message });
+    harness.registered.dispose();
+  });
+
+  it('passes manifest usage and scope through backup results, errors and events', async () => {
+    const manifestUploadOps = { used: 10_000, limit: 10_000, resetsAt: '2027-01-01T00:00:00.000Z' };
+    const harness = await makeHarness({ getAccount: async () => ({ ...accountForPlan('plus', 0), manifestUploadOps }) });
+    const preload = connectPreload(harness);
+    await expect(preload.getAccount()).resolves.toMatchObject({ manifestUploadOps });
+    const limitScope = 'manifest';
+    const message = 'マニフェスト書き込み回数の上限に達しました。';
+    const backup = vi.mocked(harness.service.backup);
+    backup.mockResolvedValueOnce({ ...harness.result, deferredUploads: 2, limitScope, warnings: [message] });
+    await expect(preload.backup()).resolves.toMatchObject({ deferredUploads: 2, limitScope, warnings: [message] });
+    backup.mockRejectedValueOnce(new VaultServiceError('upload_limit_exceeded', message, limitScope));
+    await expect(preload.backup()).rejects.toMatchObject({ code: 'upload_limit_exceeded', message, limitScope });
+    expect(harness.webContents.send).toHaveBeenCalledWith(IPC_EVENT_CHANNEL, {
+      type: 'backup-failed', code: 'upload_limit_exceeded', message, limitScope, trigger: 'manual',
+    });
+    harness.registered.dispose();
+  });
+
   it.each(PAID_PLAN_IDS)('passes checkout for %s through preload to the service', async (plan) => {
     const harness = await makeHarness();
     const bridge = connectPreload(harness);

@@ -178,9 +178,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function safeFailure(error: unknown): { code: string; message: string } {
+function safeFailure(error: unknown): Pick<Extract<DesktopEvent, { type: 'backup-failed' }>, 'code' | 'message' | 'limitScope'> {
   if (error instanceof VaultServiceError) {
-    return { code: error.code, message: error.message.slice(0, 500) || 'Backup failed.' };
+    return {
+      code: error.code, message: error.message.slice(0, 500) || 'Backup failed.',
+      ...(error.limitScope ? { limitScope: error.limitScope } : {}),
+    };
   }
   return { code: 'internal', message: 'Backup failed because of an internal error.' };
 }
@@ -392,7 +395,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
         return;
       }
       const failure = safeFailure(error);
-      deps.emit({ type: 'backup-failed', message: failure.message, code: failure.code, trigger: 'schedule' });
+      deps.emit({ type: 'backup-failed', ...failure, trigger: 'schedule' });
       if (started) {
         state = { ...state, lastCompletedAt: now().toISOString() };
       } else {

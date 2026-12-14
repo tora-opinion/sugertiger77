@@ -15,6 +15,11 @@ export interface Env {
   R2_ACCOUNT_ID: string;
   R2_BUCKET_NAME: string;
   DOWNLOAD_MODE?: string;
+  UPLOAD_OPS_LIMIT_FREE?: string;
+  UPLOAD_OPS_LIMIT_PLUS?: string;
+  UPLOAD_OPS_LIMIT_PRO?: string;
+  UPLOAD_OPS_LIMIT_ULTRA?: string;
+  MANIFEST_OPS_LIMIT?: string;
   APP_URL: string;
   LLM_MODEL: string;
   STRIPE_PRICE_PLUS: string;

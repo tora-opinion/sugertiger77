@@ -1,11 +1,12 @@
 // 司令塔が管理。デスクトップの preload が window.r2vault として公開し、レンダラー（UI）が使う。
 import type { BackupResult, ProgressEvent, RunStatus, VaultService } from './types.js';
+import type { UploadLimitScope } from 'r2-vault-contracts';
 
 /** メインプロセスからレンダラーへ push されるイベント */
 export type DesktopEvent =
   | { type: 'progress'; operation: 'plan' | 'backup' | 'restore'; progress: ProgressEvent }
   | { type: 'backup-finished'; result: BackupResult; trigger: 'manual' | 'schedule' }
-  | { type: 'backup-failed'; message: string; code: string; trigger: 'manual' | 'schedule' }
+  | { type: 'backup-failed'; message: string; code: string; trigger: 'manual' | 'schedule'; limitScope?: UploadLimitScope }
   | { type: 'status'; status: RunStatus };
 
 /**

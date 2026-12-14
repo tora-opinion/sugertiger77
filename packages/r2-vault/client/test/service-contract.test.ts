@@ -91,7 +91,12 @@ interface FakeServerSettings {
   authUserId?: string;
   auth5xxRemaining: number;
   authThrowsRemaining: number;
-  meError?: { status: number; code: string; message: string };
+  meError?: { status: number; code: string; message: string; limitScope?: unknown };
+  uploadOps?: unknown;
+  manifestUploadOps?: unknown;
+  uploadLimitScope?: unknown;
+  rejectNewDataUploads?: boolean;
+  rejectManifestUploads?: boolean;
   accountDeleteStatus: number;
   accountDeleteMessage: string;
   storagePutStatus?: number;
@@ -179,6 +184,13 @@ function createFakeServer(): FakeServer {
       if (segments[0] !== 'objects' || segments.length !== 2) return new Response(null, { status: 404 });
       const key = segments[1]!;
       if (method === 'PUT') {
+        const blockedByUploadLimit = key.startsWith('manifest-') ? settings.rejectManifestUploads : settings.rejectNewDataUploads;
+        if (blockedByUploadLimit) {
+          return jsonResponse({
+            ...apiError('upload_limit_exceeded'), limitScope: settings.uploadLimitScope,
+            uploadOps: settings.uploadOps, manifestUploadOps: settings.manifestUploadOps,
+          }, 403);
+        }
         if (settings.storagePutStatus !== undefined) return jsonResponse(apiError('internal', 'fake storage rejection'), settings.storagePutStatus);
         objects.set(key, await readBody(init?.body));
         uploadedKeys.push(key);
@@ -260,13 +272,17 @@ function createFakeServer(): FakeServer {
       const authHeader = new Headers(init?.headers).get('authorization');
       const userId = authHeader?.startsWith('Bearer ') ? usersByToken.get(authHeader.slice('Bearer '.length)) : undefined;
       if (!userId || deletedUsers.has(userId)) return jsonResponse(apiError('unauthorized'), 401);
-      if (settings.meError) return jsonResponse(apiError(settings.meError.code, settings.meError.message), settings.meError.status);
+      if (settings.meError) return jsonResponse({
+        ...apiError(settings.meError.code, settings.meError.message), limitScope: settings.meError.limitScope,
+      }, settings.meError.status);
       return jsonResponse({
         userId,
         email: emailsByUserId.get(userId) ?? FAKE_EMAIL,
         plan: 'pro',
         subscriptionStatus: 'active',
         usage: { bytesUsed: [...objects.values()].reduce((sum, item) => sum + item.byteLength, 0), quotaBytes: 1024 * 1024 * 1024 },
+        uploadOps: settings.uploadOps,
+        manifestUploadOps: settings.manifestUploadOps,
       });
     }
     if (url.pathname === '/v1/llm/classify') {
@@ -1010,6 +1026,79 @@ describe.skipIf(!supportedPlatform)('VaultService contract coverage', () => {
     await expect(active).rejects.toMatchObject({ code: 'cancelled' });
     expect((await f.service.getStatus()).running).toBe(null);
     expect((await f.service.plan()).summary.uploadFiles).toBe(1);
+  });
+
+  it('passes upload usage through the account and persists the localized deferred backup warning', async () => {
+    const f = await fixture();
+    await writeSource(f, 'deferred.jpg', 'local fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    const resetsAt = '2027-01-01T00:00:00.000Z';
+    const uploadOps = { used: 100, limit: 100, resetsAt };
+    const message = '今月のアップロード回数の上限に達しました。残りのファイルは来月のバックアップで保存します。';
+    f.server.settings.uploadOps = uploadOps;
+    await expect(f.service.getAccount()).resolves.toMatchObject({ uploadOps });
+
+    f.server.settings.rejectNewDataUploads = true;
+    const result = await f.service.backup();
+    expect(result).toMatchObject({ uploaded: 0, failed: [], deferredUploads: 1, warnings: [`${message}（持ち越し 1 件）`] });
+    const restarted = createVaultService({ dataDir: f.dataDir, secrets: f.secrets, fetch: f.server.fetch });
+    await expect(restarted.getStatus()).resolves.toMatchObject({ lastBackup: { deferredUploads: 1, warnings: result.warnings } });
+
+    f.server.settings.uploadOps = { ...uploadOps, resetsAt: 'invalid date' };
+    await expect(f.service.getAccount()).rejects.toMatchObject({ code: 'internal' });
+    f.server.settings.meError = { status: 403, code: 'upload_limit_exceeded', message: 'fake error detail' };
+    await expect(f.service.getAccount()).rejects.toMatchObject({ code: 'upload_limit_exceeded', message });
+  });
+
+  it('validates manifest usage and persists a scoped manifest cap warning for deferred data', async () => {
+    const f = await fixture();
+    await writeSource(f, 'deferred.jpg', 'local fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    const resetsAt = '2027-01-01T00:00:00.000Z';
+    const uploadOps = { used: 1, limit: 100, resetsAt };
+    const manifestUploadOps = { used: 10_000, limit: 10_000, resetsAt };
+    f.server.settings.uploadOps = uploadOps;
+    f.server.settings.manifestUploadOps = manifestUploadOps;
+    await expect(f.service.getAccount()).resolves.toMatchObject({ uploadOps, manifestUploadOps });
+    for (const invalid of [{ used: -1 }, { limit: 0.5 }, { resetsAt: '2027-02-30T00:00:00.000Z' }]) {
+      f.server.settings.manifestUploadOps = { ...manifestUploadOps, ...invalid };
+      await expect(f.service.getAccount()).rejects.toMatchObject({ code: 'internal' });
+    }
+    f.server.settings.manifestUploadOps = manifestUploadOps;
+    f.server.settings.rejectNewDataUploads = true;
+    f.server.settings.uploadLimitScope = 'manifest';
+    const result = await f.service.backup();
+    expect(result).toMatchObject({
+      uploaded: 0, failed: [], deferredUploads: 1, limitScope: 'manifest',
+      warnings: [expect.stringContaining('マニフェスト書き込み回数の上限')],
+    });
+    const restarted = createVaultService({ dataDir: f.dataDir, secrets: f.secrets, fetch: f.server.fetch });
+    await expect(restarted.getStatus()).resolves.toMatchObject({
+      lastBackup: { limitScope: 'manifest', deferredUploads: 1, warnings: result.warnings },
+    });
+    f.server.settings.meError = { status: 403, code: 'upload_limit_exceeded', message: 'fake error detail', limitScope: 'manifest' };
+    await expect(f.service.getAccount()).rejects.toMatchObject({
+      code: 'upload_limit_exceeded', limitScope: 'manifest', message: expect.stringContaining('マニフェスト書き込み回数の上限'),
+    });
+  });
+
+  it.each([undefined, 'manifest', 'unknown'] as const)('uses the upload limit message when manifest staging is refused with scope %s', async (limitScope) => {
+    const f = await fixture();
+    await writeSource(f, 'pending.jpg', 'local fixture');
+    await configureScanRoot(f);
+    await authenticate(f);
+    f.server.settings.rejectManifestUploads = true;
+    f.server.settings.uploadLimitScope = limitScope;
+    await expect(f.service.backup()).rejects.toMatchObject({
+      code: 'upload_limit_exceeded',
+      limitScope: limitScope === 'manifest' ? 'manifest' : undefined,
+      message: limitScope === 'manifest'
+        ? '今月のマニフェスト書き込み回数の上限に達しました。残りのファイルは枠が更新された後のバックアップで保存します。'
+        : '今月のアップロード回数の上限に達しました。残りのファイルは来月のバックアップで保存します。',
+    });
+    expect((await f.service.getStatus()).running).toBe(null);
   });
 
   it('deletes local secrets, sync state, and status only after account deletion succeeds', async () => {

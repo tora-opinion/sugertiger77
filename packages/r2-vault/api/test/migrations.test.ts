@@ -22,13 +22,16 @@ it('applies the ordered migrations to an empty SQLite database with foreign keys
     expect(db.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     for (const table of [
-      'object_usage', 'multipart_uploads', 'upload_reservations', 'manifest_state', 'checkout_in_progress', 'sync_usage', 'manifest_adoptions', 'ai_budget_ledger',
+      'object_usage', 'multipart_uploads', 'upload_reservations', 'manifest_state', 'checkout_in_progress', 'sync_usage', 'manifest_adoptions', 'ai_budget_ledger', 'upload_ops_usage', 'manifest_upload_ops_usage',
     ]) {
       expect(db.prepare('SELECT * FROM pragma_foreign_key_list(?)').all(table)).toMatchObject([
         { table: 'users', from: 'user_id', to: 'id', on_delete: 'CASCADE' },
       ]);
     }
 
+    expect(db.prepare("SELECT * FROM pragma_foreign_key_list('multipart_upload_ops')").all()).toMatchObject([
+      { table: 'multipart_uploads', from: 'upload_id', to: 'upload_id', on_delete: 'CASCADE' },
+    ]);
     const indexes = db.prepare("SELECT name, tbl_name AS owner FROM sqlite_schema WHERE type = 'index'").all();
     expect(indexes).toEqual(expect.arrayContaining([
       { name: 'multipart_uploads_user_status_created_idx', owner: 'multipart_uploads' },

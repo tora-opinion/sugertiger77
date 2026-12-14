@@ -18,6 +18,7 @@ import {
 } from 'r2-vault-contracts';
 import type {
   ApiErrorCode,
+  UploadLimitScope,
   Classification,
   CommitRequest,
   CommitResponse,
@@ -80,24 +81,18 @@ const LLM_CLASSIFY_DEADLINE_MS = 25_000;
 const CLOCK_SKEW_TOLERANCE_MS = 10 * 60 * 1000;
 const MANIFEST_FORMAT_VERSION = 4;
 
-export type DownloadUrlMap = Map<string, string> & {
-  manifestVersion: number;
-  manifestDeletionEpoch?: number;
+export type DownloadUrlMap = Map<string, string> & Pick<DownloadUrlsResponse, 'manifestVersion' | 'manifestDeletionEpoch'> & {
   /** API が返したサーバー時刻（epoch ms）。古いサーバーまたはテスト用偽物では省略されることがある */
   serverTimeMs?: number;
 };
 export type ManifestCommitRequest = NonNullable<CommitRequest['manifest']> & Pick<PendingManifest, 'deletionEpoch'>;
-interface DownloadApiResponse extends DownloadUrlsResponse {
-  manifestVersion: number;
-  manifestDeletionEpoch?: number;
-}
 
 /** APIエラーを契約コードとHTTPステータス付きで表す。 */
 export class VaultApiError extends Error {
   readonly code: ApiErrorCode;
   readonly status?: number;
 
-  constructor(code: ApiErrorCode, message: string, status?: number) {
+  constructor(code: ApiErrorCode, message: string, status?: number, readonly limitScope?: UploadLimitScope) {
     super(message);
     this.name = 'VaultApiError';
     this.code = code;
@@ -129,6 +124,7 @@ const API_ERROR_CODES: readonly ApiErrorCode[] = [
   'subscription_inactive',
   'quota_exceeded',
   'sync_limit_exceeded',
+  'upload_limit_exceeded',
   'plan_not_allowed',
   'rate_limited',
   'llm_budget_exceeded',
@@ -147,13 +143,25 @@ function apiErrorFrom(status: number, payload: unknown): VaultApiError {
   if (isRecord(payload) && isRecord(payload.error)) {
     const code = isApiErrorCode(payload.error.code) ? payload.error.code : 'internal';
     const message = typeof payload.error.message === 'string' ? payload.error.message : 'Vault API request failed';
-    return new VaultApiError(code, message, status);
+    const scope = payload.limitScope;
+    const limitScope = code === 'upload_limit_exceeded' && (scope === 'data' || scope === 'manifest') ? scope : undefined;
+    return new VaultApiError(code, message, status, limitScope);
   }
   return new VaultApiError('internal', `Vault API request failed with HTTP ${status}`, status);
 }
 
 function responseErrorPayload(response: Response): Promise<unknown> {
   return response.json().catch(() => undefined) as Promise<unknown>;
+}
+
+function isUploadLimitError(error: unknown): error is VaultApiError {
+  return error instanceof VaultApiError && error.code === 'upload_limit_exceeded';
+}
+
+async function checkUploadLimitResponse(response: Response): Promise<void> {
+  if (response.status !== 403) return;
+  const error = apiErrorFrom(response.status, await responseErrorPayload(response));
+  if (isUploadLimitError(error)) throw error;
 }
 
 function defaultSleep(milliseconds: number): Promise<void> {
@@ -336,7 +344,8 @@ export function createApiClient(opts: {
       }
       const apiError = apiErrorFrom(response.status, errorPayload);
       const neverRetry = apiError.code === 'subscription_inactive' || apiError.code === 'quota_exceeded'
-        || apiError.code === 'sync_limit_exceeded' || apiError.code === 'plan_not_allowed'
+        || apiError.code === 'sync_limit_exceeded' || apiError.code === 'upload_limit_exceeded'
+        || apiError.code === 'plan_not_allowed'
         || apiError.code === 'llm_budget_exceeded';
       const retryableStatus = response.status === 429 || response.status >= 500;
       if (!neverRetry && retryableStatus && attempt < MAX_RETRIES) {
@@ -383,7 +392,7 @@ export function createApiClient(opts: {
         const parsedTime = Date.parse(httpResponse.headers.get('date') ?? '');
         if (Number.isFinite(parsedTime)) headerTime = parsedTime;
       });
-      const response = assertApiResponse<DownloadApiResponse>(raw, 'download-urls');
+      const response = assertApiResponse<DownloadUrlsResponse>(raw, 'download-urls');
       if (!Number.isSafeInteger(response.manifestVersion) || response.manifestVersion < 0
         || (response.manifestDeletionEpoch !== undefined
           && (!Number.isSafeInteger(response.manifestDeletionEpoch) || response.manifestDeletionEpoch < 0))) {
@@ -634,7 +643,8 @@ export type RunResult = {
   failed: SyncFailure[];
   retainedVersionBytes: number;
   warnings?: Array<'pending-delete-limit' | 'state-recovered-invalid-json' | 'state-recovered-invalid-schema'
-    | 'deletion-paused-untrusted-clock' | `pending-delete-failed:${number}` | `pending-delete-protected:${number}`>;
+    | 'deletion-paused-untrusted-clock' | `pending-delete-failed:${number}` | `pending-delete-protected:${number}`
+    | { code: 'upload_limit_exceeded'; deferredFiles: number; limitScope?: UploadLimitScope }>;
 };
 export type RestoreFilter = (path: string) => boolean;
 export type RestoreOptions = { filter?: RestoreFilter; asOf?: string | Date };
@@ -1178,6 +1188,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       },
       body: Buffer.from(encrypted) as unknown as BodyInit,
     });
+    await checkUploadLimitResponse(response);
     if (!response.ok) throw new Error(`Manifest upload failed with HTTP ${response.status}`);
     return stagingKey;
   }
@@ -1391,6 +1402,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     entry: FileEntry,
     objectKey: string,
     hash: HashedFile,
+    checkCanStart: () => void,
+    stopNewUploads: (error: VaultApiError) => void,
   ): Promise<void> {
     const filePath = entry.path;
     let sourceHandle: FileHandle | undefined;
@@ -1417,6 +1430,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       producerLocked = true;
       const source = await openSourceFile(entry, hash.snapshot);
       sourceHandle = source.handle;
+      checkCanStart();
       const created: unknown = await opts.api.multipartCreate(objectKey, hash.cipherSize);
       if (isRecord(created) && typeof created.uploadId === 'string' && created.uploadId.length > 0) {
         uploadId = created.uploadId;
@@ -1471,6 +1485,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           }
 
           if (response.status === 403) {
+            await checkUploadLimitResponse(response);
             if (retries >= MAX_RETRIES) throw new Error(`Multipart part ${partNumber} upload failed with HTTP 403`);
             await multipartSleep(100 * (2 ** retries));
             retries += 1;
@@ -1509,7 +1524,12 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           try {
             etags.set(partNumber, await putPart(partNumber, body));
           } catch (error) {
-            partFailure ??= error;
+            if (isUploadLimitError(error)) {
+              stopNewUploads(error);
+              partFailure = error;
+            } else {
+              partFailure ??= error;
+            }
           } finally {
             inFlight.delete(task);
           }
@@ -1568,12 +1588,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       if (!isRecord(result) || result.size !== hash.cipherSize) throw new Error('Multipart complete response size does not match ciphertext');
       completed = true;
     } catch (error) {
+      if (isUploadLimitError(error)) stopNewUploads(error);
       await Promise.all([...inFlight]);
       const message = errorText(error);
       if (uploadId && !completed) {
         try {
           await opts.api.multipartAbort(objectKey, uploadId);
         } catch (abortError) {
+          if (isUploadLimitError(error)) throw error;
           throw new Error(`${message}; multipart abort failed: ${errorText(abortError)}`);
         }
       }
@@ -2120,6 +2142,25 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       else commitTimer ??= setTimeout(commitBufferedUploads, UPLOAD_COMMIT_DELAY_MS);
     }
 
+    let uploadLimit: VaultApiError | undefined;
+    const deferredUploads = new Set<string>();
+    function checkCanStart(): void {
+      if (uploadLimit) throw uploadLimit;
+    }
+    function deferUpload(filePath: string): void {
+      if (deferredUploads.has(filePath)) return;
+      deferredUploads.add(filePath);
+      progress(filePath);
+    }
+    function handleUploadFailure(error: unknown): string | undefined {
+      if (!isUploadLimitError(error)) return errorText(error);
+      stopNewUploads(error);
+      return undefined;
+    }
+    function stopNewUploads(error: VaultApiError): void {
+      if (uploadLimit?.limitScope !== 'manifest') uploadLimit = error;
+    }
+
     async function uploadPlannedItems(plan: InternalPlan, items: SyncPlanItem[], targetMap: ReadonlyMap<string, FileEntry>): Promise<void> {
       const uploadItems = items.filter((item) => {
         if (item.action !== 'upload') return false;
@@ -2130,6 +2171,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         return false;
       });
     for (const batch of chunk(uploadItems, Math.min(concurrency, API_URL_CHUNK_SIZE))) {
+      if (uploadLimit) {
+        for (const item of batch) deferUpload(item.path);
+        continue;
+      }
       const batchFiles = batch.map((item) => ({
         item,
         entry: targetMap.get(item.path),
@@ -2161,7 +2206,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           })));
         } catch (error) {
           uploadBlockedByQuota ||= error instanceof VaultApiError && error.code === 'quota_exceeded';
-          uploadUrlsError = errorText(error);
+          uploadUrlsError = handleUploadFailure(error);
         }
       }
 
@@ -2170,12 +2215,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         const { objectKey } = file;
         let sourceHandle: FileHandle | undefined;
         try {
+          checkCanStart();
           if (uploadUrlsError) throw new Error(uploadUrlsError);
           const url = urls.get(objectKey);
           if (!url) throw new Error('Upload URL is missing');
           const hash = file.hash;
           const source = await openSourceFile(file.entry, hash.snapshot);
           sourceHandle = source.handle;
+          checkCanStart();
 
           const uploadHash = createHash('sha256');
           let uploadedSha256: string | undefined;
@@ -2210,6 +2257,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
             duplex: 'half',
           } as RequestInit;
           const response = await fetchImpl(url, streamRequest);
+          await checkUploadLimitResponse(response);
           if (!response.ok) throw new Error(`File upload failed with HTTP ${response.status}`);
           await assertSourceFileUnchanged(file.entry, source.handle, source.snapshot);
           if (!uploadedSha256
@@ -2221,7 +2269,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           }
           return { file, objectKey, hash, error: undefined } as const;
         } catch (error) {
-          return { file, objectKey, error: errorText(error) } as const;
+          return { file, objectKey, error: handleUploadFailure(error) } as const;
         } finally {
           await closeReadOnlyHandle(sourceHandle);
         }
@@ -2229,11 +2277,11 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         ...multipartFiles.map(async (file) => {
           const { objectKey } = file;
           try {
-            await uploadMultipartFile(file.entry, objectKey, file.hash);
+            await uploadMultipartFile(file.entry, objectKey, file.hash, checkCanStart, stopNewUploads);
             return { file, objectKey, hash: file.hash, error: undefined } as const;
           } catch (error) {
             uploadBlockedByQuota ||= error instanceof VaultApiError && error.code === 'quota_exceeded';
-            return { file, objectKey, error: errorText(error) } as const;
+            return { file, objectKey, error: handleUploadFailure(error) } as const;
           }
         }),
       ].map(async (upload) => {
@@ -2244,7 +2292,11 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
       for (const result of batchResults) {
         if (!result.hash) {
-          failures.push({ path: result.file.item.path, error: result.error ?? 'Upload failed' });
+          if (result.error === undefined) {
+            deferUpload(result.file.item.path);
+            continue;
+          }
+          failures.push({ path: result.file.item.path, error: result.error });
         } else {
           replacements.set(result.file.item.path, {
             objectKey: result.objectKey,
@@ -2280,6 +2332,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
 
     let manifest = baseManifest;
     let uploaded = resumedKeys.size;
+    let manifestUploadLimit: VaultApiError | undefined;
     try {
       const outcome = await retryManifestMerge(loaded, applyChanges, applyChanges(loaded), async (operation) => {
         const pending: PendingManifest = { ...operation };
@@ -2341,6 +2394,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       const failedPaths = new Set(failures.map(({ path }) => path));
       for (const filePath of targets.keys()) {
         if (manifest.entries[filePath] !== undefined || failedPaths.has(filePath)) continue;
+        // Uploads deferred by the monthly upload cap are reported through the upload_limit_exceeded warning.
+        // Their tombstones stay protected because the local content is not in the published manifest.
+        if (deferredUploads.has(filePath)) continue;
         failures.push({ path: filePath, error: 'Target file is missing from the published manifest' });
         failedPaths.add(filePath);
       }
@@ -2379,7 +2435,14 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       for (const key of deleted) acknowledgedDeletes.add(key);
     } catch (error) {
       if (error instanceof SyncStateLockLostError) throw error;
-      failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
+      if (isUploadLimitError(error)) {
+        // Manifest-only maintenance can wait when this run has no data to publish and
+        // the remaining data uploads were already deferred by either monthly limit.
+        if (error.limitScope === 'manifest' && uploadLimit && replacements.size === 0) {
+          // Both limits are spent; only the manifest one makes the user wait for next month.
+          uploadLimit = error;
+        } else manifestUploadLimit = error;
+      } else failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
     }
     for (const { path: filePath } of failures) {
       // Force a fresh read of failed targets when the peer's metadata may match the local file.
@@ -2405,8 +2468,16 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       if (error instanceof SyncStateLockLostError) throw error;
       failures.push({ path: '<sync-state>', error: 'Sync state save failed' });
     }
+    if (manifestUploadLimit) throw manifestUploadLimit;
     for (const item of internal.items) {
       if (item.action !== 'upload') progress(item.path);
+    }
+    if (deferredUploads.size > 0) {
+      warnings.push({
+        code: 'upload_limit_exceeded',
+        deferredFiles: deferredUploads.size,
+        ...(uploadLimit?.limitScope ? { limitScope: uploadLimit.limitScope } : {}),
+      });
     }
     return { manifest, uploaded, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };
   }

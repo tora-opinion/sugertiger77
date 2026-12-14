@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1139,6 +1140,154 @@ describe('createVaultService', () => {
       console.warn = oldWarn;
       console.error = oldError;
     }
+  });
+});
+
+describe('response body deadlines', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  function streamedBody() {
+    let onRead!: (stream: ReadableStreamDefaultController<Uint8Array>) => void;
+    const reading = new Promise<ReadableStreamDefaultController<Uint8Array>>((resolve) => { onRead = resolve; });
+    const cancel = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({ pull: onRead, cancel }, { highWaterMark: 0 });
+    return { stream, reading, cancel };
+  }
+
+  async function fixture(wrapFetch: (fetch: typeof globalThis.fetch) => typeof globalThis.fetch) {
+    const root = await tempDirectory();
+    const scanRoot = join(root, 'scan');
+    await mkdir(scanRoot);
+    const token = randomBytes(32).toString('base64url');
+    const userId = 'fixture-user';
+    const server = createFakeServer(token, userId, 'fixture@example.invalid');
+    const secrets = memorySecrets();
+    await secrets.set('session-token', new TextEncoder().encode(token));
+    await secrets.set(`master-key-${userId}`, randomBytes(32));
+    const service = createVaultService({
+      dataDir: join(root, 'data'), secrets, defaultApiUrl: 'https://api.test', homeDir: root,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin', fetch: wrapFetch(server.fetch),
+    });
+    await service.updateConfig({ roots: [scanRoot], include: ['**/fixture.txt'] });
+    return { service, root, scanRoot };
+  }
+
+  it.each(['cancelled', 'network'] as const)('releases the backup lock after an idle JSON response (%s)', async (code) => {
+    const body = streamedBody();
+    let requestSignal: AbortSignal | null | undefined;
+    const { service } = await fixture((fetch) => async (input, init) => {
+      if (new URL(String(input)).pathname !== '/v1/me') return fetch(input, init);
+      requestSignal = init?.signal;
+      return new Response(body.stream);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const parent = new AbortController();
+    const backup = service.backup({ signal: parent.signal });
+    const rejected = expect(backup).rejects.toMatchObject({ code });
+    await body.reading;
+    await expect(service.plan()).rejects.toMatchObject({ code: 'busy' });
+    if (code === 'cancelled') parent.abort();
+    else await vi.advanceTimersByTimeAsync(30_000);
+    await rejected;
+    expect(requestSignal?.aborted).toBe(true);
+    expect(body.cancel).toHaveBeenCalledOnce();
+    expect(body.stream.locked).toBe(false);
+    expect((await service.getStatus()).running).toBe(null);
+    expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('refreshes the deadline during a slow JSON response and releases it at EOF', async () => {
+    const body = streamedBody();
+    let accountJson = '';
+    let requestSignal: AbortSignal | null | undefined;
+    const { service } = await fixture((fetch) => async (input, init) => {
+      const response = await fetch(input, init);
+      if (new URL(String(input)).pathname !== '/v1/me') return response;
+      accountJson = await response.text();
+      requestSignal = init?.signal;
+      return new Response(body.stream, { headers: response.headers });
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const parent = new AbortController();
+    const plan = service.plan({ signal: parent.signal });
+    const completed = expect(plan).resolves.toMatchObject({ summary: { scannedFiles: 0 } });
+    const stream = await body.reading;
+    expect(getEventListeners(parent.signal, 'abort')).toHaveLength(1);
+    const encoder = new TextEncoder();
+    for (const part of [accountJson.slice(0, 1), accountJson.slice(1, 2), accountJson.slice(2)]) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      stream.enqueue(encoder.encode(part));
+    }
+    stream.close();
+    await completed;
+    expect(body.stream.locked).toBe(false);
+    expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    parent.abort();
+    expect(requestSignal?.aborted).toBe(false);
+  });
+
+  it.each([204, 401] as const)('cleans up an empty or discarded account response (HTTP %s)', async (status) => {
+    const body = streamedBody();
+    const { service } = await fixture(() => async () => new Response(status === 204 ? null : body.stream, { status }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const parent = new AbortController();
+    await expect(service.backup({ signal: parent.signal })).rejects.toMatchObject({
+      code: status === 204 ? 'internal' : 'not_signed_in',
+    });
+    expect(body.cancel).toHaveBeenCalledTimes(status === 204 ? 0 : 1);
+    expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('releases the deadline when the underlying body errors', async () => {
+    const body = streamedBody();
+    const { service } = await fixture(() => async () => new Response(body.stream));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const parent = new AbortController();
+    const rejected = expect(service.backup({ signal: parent.signal })).rejects.toMatchObject({ code: 'network' });
+    const stream = await body.reading;
+    stream.error(new TypeError('Broken stream'));
+    await rejected;
+    expect(body.stream.locked).toBe(false);
+    expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('discards unused PUT bodies and cancels a stalled encrypted download', async () => {
+    const body = streamedBody();
+    const cancelPut = vi.fn();
+    const { service, root, scanRoot } = await fixture((fetch) => async (input, init) => {
+      const url = new URL(String(input));
+      if (url.origin === 'https://storage.test') {
+        if (init?.method === 'PUT') {
+          const response = await fetch(input, init);
+          return new Response(new ReadableStream<Uint8Array>({ cancel: cancelPut }), {
+            status: response.status, headers: response.headers,
+          });
+        }
+        if (url.pathname !== '/manifest.enc') return new Response(body.stream);
+      }
+      return fetch(input, init);
+    });
+    await writeFile(join(scanRoot, 'fixture.txt'), 'backup fixture');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await expect(service.backup()).resolves.toMatchObject({ uploaded: 1, failed: [] });
+    expect(cancelPut).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    const parent = new AbortController();
+    const destination = join(root, 'restore');
+    const restore = service.restore({ destDir: destination }, { signal: parent.signal });
+    const rejected = expect(restore).rejects.toMatchObject({ code: 'cancelled' });
+    await body.reading;
+    parent.abort();
+    await rejected;
+    expect(body.cancel).toHaveBeenCalledOnce();
+    expect(await listFiles(destination)).toEqual([]);
+    expect((await service.getStatus()).running).toBe(null);
+    expect(getEventListeners(parent.signal, 'abort')).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

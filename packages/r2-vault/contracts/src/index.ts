@@ -226,6 +226,14 @@ export const PLAN_MONTHLY_SYNC_LIMIT: Record<PlanId, number | null> = {
   ultra: null,
 };
 
+/** データアップロードに使える R2 Class A 操作数（UTC 暦月）。 */
+export const PLAN_MONTHLY_UPLOAD_OPS: Record<PlanId, number> = {
+  free: 20_000,
+  plus: 150_000,
+  pro: 600_000,
+  ultra: 3_000_000,
+};
+
 /**
  * プランに**含まれる** LLM（AI分類）の月間予算（1 microUSD = 1e-6 USD）。AI は有料プランに含めず、
  * 別オプション（下の AI_ADDON_*）にしたので、全プラン 0。
@@ -297,6 +305,7 @@ export type ApiErrorCode =
   | 'subscription_inactive'
   | 'quota_exceeded'
   | 'sync_limit_exceeded' // Free の月間同期回数（1回）を超えた
+  | 'upload_limit_exceeded'
   | 'plan_not_allowed' // 現在のプランでは使えない機能（例: AI 分類（別オプション））
   | 'rate_limited'
   | 'llm_budget_exceeded'
@@ -308,6 +317,18 @@ export type ApiErrorCode =
 
 export interface ApiError {
   error: { code: ApiErrorCode; message: string };
+  limitScope?: UploadLimitScope;
+  uploadOps?: UploadOpsUsage;
+  manifestUploadOps?: UploadOpsUsage;
+}
+
+export type UploadLimitScope = 'data' | 'manifest';
+
+export interface UploadOpsUsage {
+  used: number;
+  limit: number;
+  /** 次の UTC 暦月の開始時刻（ISO 8601）。 */
+  resetsAt: string;
 }
 
 // --- auth（D） ---
@@ -327,6 +348,8 @@ export interface MeResponse {
   plan: PlanId | null;
   subscriptionStatus: SubscriptionStatus;
   usage: { bytesUsed: number; quotaBytes: number };
+  uploadOps: UploadOpsUsage;
+  manifestUploadOps: UploadOpsUsage;
   /** Stripe の顧客情報があり、管理ポータルを開けるか。古いサーバー応答では省略される */
   billing?: { portalAvailable: boolean };
   /** 現在のプランの制限と今月の消費（UTC暦月）。UI の表示用 */
@@ -360,6 +383,8 @@ export interface DownloadUrlsResponse {
   urls: Array<{ objectKey: string; url: string; expiresAt: string }>;
   /** 現在のマニフェスト版数。未作成は 0。マニフェストを更新するときは「読んだ時点のこの値」を commit の baseVersion に使う */
   manifestVersion: number;
+  /** スナップショット取得時点の削除世代。古いサーバーでは省略される */
+  manifestDeletionEpoch?: number;
   /** サーバーが応答を生成した時刻（ISO8601）。クライアントは保持期限の判定基準に使う。古いサーバーでは省略される */
   serverTime?: string;
 }

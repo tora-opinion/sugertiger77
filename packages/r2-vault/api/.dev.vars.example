@@ -1,5 +1,12 @@
 JWT_SECRET=change-me-local-only
 DOWNLOAD_MODE=worker
+# Optional monthly data upload operation limits (positive integers).
+# UPLOAD_OPS_LIMIT_FREE=20000
+# UPLOAD_OPS_LIMIT_PLUS=150000
+# UPLOAD_OPS_LIMIT_PRO=600000
+# UPLOAD_OPS_LIMIT_ULTRA=3000000
+# Separate monthly manifest staging operation limit for every plan.
+# MANIFEST_OPS_LIMIT=10000
 OPENAI_API_KEY=
 STRIPE_SECRET_KEY=
 STRIPE_WEBHOOK_SECRET=

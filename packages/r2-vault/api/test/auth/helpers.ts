@@ -65,6 +65,7 @@ export interface FakeMultipartUploadRow {
   part_count: number;
   status: 'pending' | 'completed' | 'aborted';
   created_at: string;
+  upload_ops_reserved?: number;
 }
 
 interface FakeMultipartPart {
@@ -131,6 +132,9 @@ export class FakeD1 {
   readonly llmUsage = new Map<string, FakeLlmUsage>();
   readonly aiBudgetLedger = new Map<string, FakeAiBudgetLedgerRow>();
   readonly syncUsage = new Map<string, number>();
+  readonly uploadOpsUsage = new Map<string, number>();
+  readonly manifestUploadOpsUsage = new Map<string, number>();
+  readonly multipartUploadOps = new Map<string, unknown>();
   readonly llmCache = new Set<string>();
   lifecycleSweepState = {
     user_cursor: null as string | null,
@@ -292,6 +296,48 @@ export class FakeD1 {
       const userId = String(values[0]);
       const count = this.syncsUsed(userId);
       return result(count > 0 ? [{ sync_count: count }] : []);
+    }
+    if (normalized.startsWith('select used from upload_ops_usage')
+      || normalized.startsWith('select used from manifest_upload_ops_usage')) {
+      const usage = normalized.includes('manifest_upload_ops_usage') ? this.manifestUploadOpsUsage : this.uploadOpsUsage;
+      const used = usage.get(`${values[0]}\0${values[1]}`);
+      return result(used === undefined ? [] : [{ used }]);
+    }
+    if (normalized.startsWith('with requested as (')) {
+      const [requestedJson, userId, limit, currentMonth, manifestLimit] = values;
+      const requested = JSON.parse(String(requestedJson)) as Array<{ month: string; operations: number }>;
+      const kind = currentMonth === undefined ? 'manifest' : 'data';
+      const usage = kind === 'manifest' ? this.manifestUploadOpsUsage : this.uploadOpsUsage;
+      const totals = requested.map(({ month, operations }) => {
+        const key = `${userId}\0${month}`;
+        return { month, key, used: usage.get(key) ?? 0, operations };
+      });
+      const blockedByKind = totals.find(({ used, operations }) => used + operations > Number(limit));
+      const manifestUsed = this.manifestUploadOpsUsage.get(`${userId}\0${currentMonth}`) ?? 0;
+      const blocked = kind === 'data' && manifestUsed >= Number(manifestLimit)
+        ? { month: String(currentMonth), used: manifestUsed, scope: 'manifest' }
+        : blockedByKind && { ...blockedByKind, scope: kind };
+      if (normalized.endsWith('order by blocked.month_key, blocked.limit_scope desc limit 1')) {
+        return result(blocked ? [{
+          month_key: blocked.month, used: blocked.used, limit_scope: blocked.scope,
+          data_used: this.uploadOpsUsage.get(`${userId}\0${blocked.month}`) ?? 0,
+        }] : []);
+      }
+      if (blocked) return result();
+      for (const { key, used, operations } of totals) usage.set(key, used + operations);
+      return result([], totals.length);
+    }
+    if (normalized.startsWith('insert into multipart_upload_ops')) {
+      const [operation, attemptedAt, uploadId] = values;
+      const upload = this.multipartUploads.get(String(uploadId));
+      const key = `${uploadId}\0${operation}`;
+      if (upload?.status !== 'pending' || upload.upload_ops_reserved !== 1 || this.multipartUploadOps.has(key)) return result();
+      this.multipartUploadOps.set(key, attemptedAt);
+      return result([], 1);
+    }
+    if (normalized.startsWith('select attempted_at from multipart_upload_ops')) {
+      const attemptedAt = this.multipartUploadOps.get(`${values[0]}\0${0}`);
+      return result(attemptedAt === undefined ? [] : [{ attempted_at: attemptedAt }]);
     }
     if (normalized.startsWith('select id, plan, subscription_status, bytes_used, deletion_started_at from users')) {
       const user = this.users.get(String(values[0]));

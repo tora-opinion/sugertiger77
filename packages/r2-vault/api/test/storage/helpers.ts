@@ -509,6 +509,7 @@ export function makeStorageEnv() {
       setup.db.multipartUploads.set(id, {
         upload_id: id, user_id: String(userId), object_key: String(objectKey), size: Number(size),
         part_size: Number(partSize), part_count: Number(partCount), status: 'pending', created_at: String(now),
+        upload_ops_reserved: 1,
       });
       return result([], 1);
     }

@@ -253,6 +253,8 @@ describe('auth endpoints', () => {
       plan: 'plus',
       subscriptionStatus: 'trialing',
       usage: { bytesUsed: 1234, quotaBytes: TEST_PLAN_QUOTA_BYTES.plus },
+      uploadOps: { used: 0, limit: 150_000, resetsAt: expect.stringMatching(/^\d{4}-\d{2}-01T00:00:00\.000Z$/) },
+      manifestUploadOps: { used: 0, limit: 10_000, resetsAt: expect.stringMatching(/^\d{4}-\d{2}-01T00:00:00\.000Z$/) },
       billing: { portalAvailable: false },
       limits: { monthlySyncLimit: null, syncsUsedThisMonth: 1, aiAddon: false, llmEnabled: false },
     });

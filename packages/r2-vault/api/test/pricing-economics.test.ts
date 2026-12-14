@@ -4,6 +4,7 @@ import {
   AI_ADDON_PRICE_JPY,
   PAID_PLAN_IDS,
   PLAN_LLM_MONTHLY_BUDGET_MICROUSD,
+  PLAN_MONTHLY_UPLOAD_OPS,
   PLAN_PRICE_JPY,
   PLAN_QUOTA_BYTES,
   llmMonthlyBudgetMicroUsd,
@@ -11,15 +12,17 @@ import {
   type PlanId,
 } from 'r2-vault-contracts';
 import { aiAddonBudgetMicroUsdForPaidJpy } from '../src/billing/index.js';
+import { DEFAULT_MANIFEST_OPS_LIMIT } from '../src/storage/upload-ops.js';
 
 // Cloudflare R2 料金表（T25 の前提にある 2027 年以降の Standard 保存単価）。
 // https://developers.cloudflare.com/r2/pricing/
 // 安全側に倒して 1 GB = 10^9 bytes とし、アカウント共通の無料枠 10 GB は引かない。
 const R2_USD_PER_GB_MONTH = 0.0185;
+const R2_USD_PER_MILLION_CLASS_A = 4.50;
 const BYTES_PER_GB = 1000 ** 3;
 
 // T25 の月次試算で固定した為替と消費税率。Stripe 手数料は税込価格に掛ける。
-// R2 操作料・Workers・D1 は未算入。本体プランと AI オプションのサブスク売上には、
+// 本体プランと AI オプションのサブスク売上には、
 // 決済手数料 3.6% に加えて Stripe Billing 0.7% を差し引く。
 const JPY_PER_USD = 150;
 const TAX_RATE = 0.10;
@@ -35,6 +38,13 @@ function netRevenueJpy(priceJpy: number): number {
 function baseMarginJpy(plan: PlanId): number {
   const storageUsd = PLAN_QUOTA_BYTES[plan] / BYTES_PER_GB * R2_USD_PER_GB_MONTH;
   return netRevenueJpy(PLAN_PRICE_JPY[plan]) - storageUsd * JPY_PER_USD;
+}
+
+function marginAtFullUploadUsageJpy(plan: PlanId): number {
+  // R2 の無料枠は引かない。Class B、Workers、D1 の費用はこの試算の対象外。
+  const operations = PLAN_MONTHLY_UPLOAD_OPS[plan] + DEFAULT_MANIFEST_OPS_LIMIT;
+  const classACostJpy = operations / 1_000_000 * R2_USD_PER_MILLION_CLASS_A * JPY_PER_USD;
+  return baseMarginJpy(plan) - classACostJpy;
 }
 
 function llmCostJpy(microusd: number): number {
@@ -74,6 +84,21 @@ it('keeps the monthly loss on a full free account below 50 JPY', () => {
   const lossJpy = -baseMarginJpy('free');
   expect(lossJpy).toBeGreaterThan(0);
   expect(lossJpy).toBeLessThan(50);
+});
+
+it.each([['plus', 0], ['pro', 200], ['ultra', 200]] as const)(
+  '%s meets its margin floor at full storage and both upload limits', (plan, marginFloor) => {
+    expect(marginAtFullUploadUsageJpy(plan)).toBeGreaterThanOrEqual(marginFloor);
+  },
+);
+
+it('budgets for 10,000 monthly manifest writes per account', () => {
+  expect(DEFAULT_MANIFEST_OPS_LIMIT).toBe(10_000);
+  expect(DEFAULT_MANIFEST_OPS_LIMIT / 1_000_000 * R2_USD_PER_MILLION_CLASS_A * JPY_PER_USD).toBe(6.75);
+});
+
+it('keeps free account losses below 50 JPY at full storage and both upload limits', () => {
+  expect(-marginAtFullUploadUsageJpy('free')).toBeLessThan(50);
 });
 
 it.each([
