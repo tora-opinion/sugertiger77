@@ -37,7 +37,7 @@ AI 予算は `invoice.paid` または `invoice_payment.paid` を受けて Stripe
 台帳行には確認できた最大の付与額を保持し、同じ Stripe 課金期間に利用できる合計は 1 ドルが上限です。
 取り直した請求書は `status` が `paid` かつ `amount_remaining` が 0 以下の場合に集計します。
 この条件を満たさない場合、`invoice.paid` は処理権を解放して 500 を返し、Stripe の再送時に請求書を取り直します。
-同じ状態で `invoice_payment.paid` を受けた場合は、付与せずに 200 を返し、後続の `invoice.paid` に処理を任せます。
+同じ状態で `invoice_payment.paid` を受けた場合も、処理権を解放して 500 を返します。Stripe の公式資料には「請求書が支払い済みと読める時点で、支払い（InvoicePayment）の一覧も反映済み」という保証が見当たらないため、先に届いた `invoice.paid` が古い支払い一覧を読んでも、この再送で取り直して増額できるようにしています。r2-vault のサブスクリプションは分割払いを使わないので、この再送が起きるのは請求書の確定との行き違いのときだけです。請求書に `customer` が無い場合も、応答形式の不正として 500 を返します。
 Stripe API の取得失敗、応答形式の不正（`amount_remaining` の欠落や整数以外の値を含む）、ページ数上限の超過でも同じイベントを再送できます。
 Billing credits、過払い、税込 Price とクーポンの組み合わせは、想定した Stripe 応答を使うモックテストで確認済みです。実 Stripe の応答形状は未検証です。
 現行の Stripe では credit grant の適用先は Meters を使う従量課金 Price に限られるため、固定月額の AI Price では通常発生しません。[Stripe の Billing credits 仕様](https://docs.stripe.com/billing/subscriptions/usage-based/billing-credits#credit-grant-eligibility)

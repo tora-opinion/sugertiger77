@@ -1337,7 +1337,10 @@ async function applyInvoicePaymentSignal(
   env: Env,
 ): Promise<void> {
   const paidInvoice = await retrieveBudgetInvoice(invoiceId, deps.stripe);
-  if (!paidInvoice.settled) return;
+  // Stripe does not document that the paid InvoicePayment list is current once the
+  // invoice reads as paid. Retry a payment seen before its invoice settles, so this
+  // event can still recount it after a later invoice.paid read a stale payment list.
+  if (!paidInvoice.settled) throw new Error('Stripe invoice is not settled yet');
 
   let customerId: string | null;
   let subscriptionId: string | null;
@@ -1347,20 +1350,19 @@ async function applyInvoicePaymentSignal(
   } catch {
     throw new Error('invalid Stripe invoice response');
   }
+  // Without the customer the lock below could not cover subscription and ledger writes.
+  if (customerId === null) throw new Error('invalid Stripe invoice response');
 
   // InvoicePayment identifies the invoice. The customer lock can be acquired
   // once the invoice supplies the customer, before reading subscription state.
   const lockId = `invoice-payment-${crypto.randomUUID()}`;
-  if (customerId !== null &&
-    !await acquireStripeCustomerLock(env.DB, customerId, lockId, (deps.clock ?? systemClock).now())) {
+  if (!await acquireStripeCustomerLock(env.DB, customerId, lockId, (deps.clock ?? systemClock).now())) {
     throw new Error('Stripe customer is busy');
   }
   try {
     await applyInvoiceSignal({ customerId, subscriptionId }, paidInvoice, deps, env);
   } finally {
-    if (customerId !== null) {
-      await env.DB.prepare('DELETE FROM stripe_customer_locks WHERE event_id = ?1').bind(lockId).run();
-    }
+    await env.DB.prepare('DELETE FROM stripe_customer_locks WHERE event_id = ?1').bind(lockId).run();
   }
 }
 
