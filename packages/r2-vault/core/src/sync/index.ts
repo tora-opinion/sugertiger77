@@ -1605,7 +1605,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
               // Preserve the rescued version's original start so it can be restored as of that time.
               entry.versions = [{
                 ...replacement,
-                uploadedAt: baseManifest.entries[item.path]!.uploadedAt,
+                uploadedAt: baseManifest.entries[item.path]?.uploadedAt ?? publishedAtIso,
                 supersededAt: publishedAtIso,
                 ...(!clock.expiryEnabled ? { supersededAtUnverified: true } : {}),
               }, ...history];
