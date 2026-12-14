@@ -3,6 +3,7 @@ import {
   MULTIPART_MAX_OBJECT_BYTES,
   MANIFEST_OBJECT_KEY,
   MANIFEST_QUOTA_ALLOWANCE_BYTES,
+  PLAN_MONTHLY_SYNC_LIMIT,
   PLAN_QUOTA_BYTES,
   MULTIPART_THRESHOLD_BYTES,
   isSubscriptionUsable,
@@ -41,8 +42,10 @@ const MAX_PENDING_MULTIPARTS = 10;
 const MAX_MULTIPART_ETAG_LENGTH = 1024;
 const MULTIPART_PART_DOMAIN = 'r2-vault/multipart-part/v1';
 const OBJECT_PUT_DOMAIN = 'r2-vault/object-put/v1';
-const OBJECT_PUT_PATH = '/v1/storage/object';
+const OBJECT_GET_DOMAIN = 'r2-vault/object-get/v1';
+const OBJECT_PATH = '/v1/storage/object';
 const OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}(?:\.enc)?$/;
+const VERSION_OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const MANIFEST_STAGING_KEY_PATTERN = /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/;
 function manifestStagingKeySql(key: string): string {
   return `(${key} GLOB 'manifest-*.enc' AND LENGTH(${key}) BETWEEN 29 AND 77
@@ -96,7 +99,7 @@ const COMPLETED_GENERATIONS_EXIST = `NOT EXISTS (
 )`;
 const encoder = new TextEncoder();
 
-type StorageErrorCode = 'invalid_request' | 'unauthorized' | 'subscription_inactive' | 'quota_exceeded' | 'rate_limited' | 'not_found' | 'internal';
+type StorageErrorCode = 'invalid_request' | 'unauthorized' | 'subscription_inactive' | 'quota_exceeded' | 'sync_limit_exceeded' | 'rate_limited' | 'not_found' | 'internal';
 
 class StorageError extends Error {
   constructor(
@@ -239,6 +242,23 @@ function quotaFor(plan: PlanId | null): number {
   return plan && Object.prototype.hasOwnProperty.call(PLAN_QUOTA_BYTES, plan) ? PLAN_QUOTA_BYTES[plan] : 0;
 }
 
+async function syncsUsedThisMonth(env: Env, userId: string): Promise<number> {
+  const row = await env.DB.prepare(
+    `SELECT sync_count FROM sync_usage
+     WHERE user_id = ? AND month_key = strftime('%Y-%m', 'now')`,
+  ).bind(userId).first<{ sync_count: number }>();
+  return row?.sync_count ?? 0;
+}
+
+async function assertSyncLimitAvailable(env: Env, userId: string, plan: PlanId | null): Promise<void> {
+  if (plan === null) return;
+  const limit = PLAN_MONTHLY_SYNC_LIMIT[plan];
+  if (limit === null) return;
+  if (await syncsUsedThisMonth(env, userId) >= limit) {
+    throw new StorageError(403, 'sync_limit_exceeded', 'monthly sync limit exceeded');
+  }
+}
+
 async function requireUser(req: Request, env: Env): Promise<{ userId: string }> {
   const user = await authenticate(req, env);
   if (!user) throw new StorageError(401, 'unauthorized', 'unauthorized');
@@ -246,10 +266,10 @@ async function requireUser(req: Request, env: Env): Promise<{ userId: string }> 
 }
 
 async function getStorageUser(env: Env, userId: string): Promise<UserStorageRow | null> {
-  return env.DB.prepare(
-    'SELECT id, plan, subscription_status, bytes_used, deletion_started_at FROM users WHERE id = ?',
-  ).bind(userId).first<UserStorageRow>();
+  return env.DB.prepare(STORAGE_USER_SELECT).bind(userId).first<UserStorageRow>();
 }
+
+const STORAGE_USER_SELECT = 'SELECT id, plan, subscription_status, bytes_used, deletion_started_at FROM users WHERE id = ?';
 
 function requireStorageAccount(user: UserStorageRow | null): asserts user is UserStorageRow {
   if (!user || user.deletion_started_at !== null) {
@@ -361,6 +381,7 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
     throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
   }
   if (canonical.length === 0) return Response.json({ urls: [] });
+  await assertSyncLimitAvailable(env, userId, user.plan);
   const expiredReservations = await env.DB.prepare(
     `SELECT user_id, object_key, reserved_size, created_at, expires_at
      FROM upload_reservations
@@ -466,11 +487,8 @@ async function handleUploadUrls(req: Request, env: Env): Promise<Response> {
       userId, objectKey, reservationId: reservation.id, size: reservation.reserved_size,
       expiresAt: Date.parse(reservation.expires_at),
     };
-    const payload = base64UrlEncode(encoder.encode(JSON.stringify(claims)));
-    const signature = await crypto.subtle.sign('HMAC', signingKey, encoder.encode(payload));
-    const url = new URL(OBJECT_PUT_PATH, req.url);
-    url.searchParams.set('token', `${payload}.${base64UrlEncode(new Uint8Array(signature))}`);
-    return { objectKey, url: url.toString(), expiresAt: reservation.expires_at };
+    const url = await signObjectUrl(req.url, signingKey, claims);
+    return { objectKey, url, expiresAt: reservation.expires_at };
   }));
   return Response.json({ urls });
 }
@@ -481,37 +499,48 @@ async function handleDownloadUrls(req: Request, env: Env): Promise<Response> {
   const value = await readJson(req);
   if (!isRecord(value)) throw new StorageError(400, 'invalid_request', 'invalid request');
   const objectKeys = requireObjectKeys(value.objectKeys, 'object keys');
-  const manifestState = await getManifestState(env, userId);
-  const client = awsClient(env);
-  const expiresAt = new Date(Date.now() + URL_TTL_SECONDS * 1000).toISOString();
+  const manifestState = await env.DB.prepare(
+    `SELECT COALESCE(manifest.version, 0) AS version, manifest.object_key, users.manifest_deletion_epoch
+     FROM users LEFT JOIN manifest_state AS manifest ON manifest.user_id = users.id WHERE users.id = ?`,
+  ).bind(userId).first<Pick<ManifestStateRow, 'version' | 'object_key'> & { manifest_deletion_epoch: number }>();
+  if (!manifestState) throw new StorageError(404, 'not_found', 'account not found');
+  const expiration = Date.now() + URL_TTL_SECONDS * 1000;
+  const expiresAt = new Date(expiration).toISOString();
+  let signUrl: (objectKey: string) => Promise<string>;
+  if (env.DOWNLOAD_MODE === 'worker') {
+    const signingKey = await storageSigningKey(env.JWT_SECRET, OBJECT_GET_DOMAIN, ['sign']);
+    signUrl = (objectKey) => signObjectUrl(req.url, signingKey, { userId, objectKey, expiresAt: expiration });
+  } else {
+    const client = awsClient(env);
+    signUrl = (objectKey) => presign(client, env, userId, objectKey);
+  }
   const resolved = await Promise.all(objectKeys.map(async (objectKey) => {
+    let actualKey = objectKey;
     if (objectKey === MANIFEST_OBJECT_KEY) {
-      const actualKey = manifestState?.object_key;
-      if (!actualKey || !OBJECT_KEY_PATTERN.test(actualKey)) return null;
+      const manifestKey = manifestState.object_key;
+      if (!manifestKey || !OBJECT_KEY_PATTERN.test(manifestKey)) return null;
+      actualKey = manifestKey;
       const object = await env.BUCKET.head(`u/${userId}/${actualKey}`);
       if (!object) return null;
-      return {
-        objectKey: MANIFEST_OBJECT_KEY,
-        url: await presign(client, env, userId, actualKey),
-        expiresAt,
-      };
     }
-    return {
-      objectKey,
-      url: await presign(client, env, userId, objectKey),
-      expiresAt,
-    };
+    return { objectKey, url: await signUrl(actualKey), expiresAt };
   }));
   return Response.json({
     urls: resolved.filter((item): item is NonNullable<typeof item> => item !== null),
-    manifestVersion: manifestState?.version ?? 0,
+    manifestVersion: manifestState.version,
+    manifestDeletionEpoch: manifestState.manifest_deletion_epoch,
   });
 }
 
 interface CommitRequest {
   uploaded: string[];
   deleted: string[];
-  manifest?: { stagingKey: string; baseVersion: number };
+  deleteBaseVersion?: number;
+  manifest?: { stagingKey: string; baseVersion: number; deletionEpoch?: number };
+}
+
+function isVersion(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function parseCommitRequest(value: unknown): CommitRequest {
@@ -527,51 +556,93 @@ function parseCommitRequest(value: unknown): CommitRequest {
   if (uploaded.some((key) => key === MANIFEST_OBJECT_KEY || MANIFEST_STAGING_KEY_PATTERN.test(key))) {
     throw new StorageError(400, 'invalid_request', 'manifest keys must use the manifest field');
   }
+  if (value.deleteBaseVersion !== undefined) {
+    if (!isVersion(value.deleteBaseVersion) || uploaded.length || value.manifest !== undefined
+      || deleted.some((key) => key === MANIFEST_OBJECT_KEY)) {
+      throw new StorageError(400, 'invalid_request', 'invalid conditional delete');
+    }
+    return { uploaded, deleted, deleteBaseVersion: value.deleteBaseVersion };
+  }
+  // Older clients can resume after a local lock takeover too. Never let their
+  // unguarded recovery remove a version object that was published in the meantime.
+  if (deleted.some((key) => VERSION_OBJECT_KEY_PATTERN.test(key))) {
+    throw new StorageError(409, 'invalid_request', 'version object deletion requires a manifest version');
+  }
   if (value.manifest === undefined) return { uploaded, deleted };
   if (
     !isRecord(value.manifest) ||
     typeof value.manifest.stagingKey !== 'string' ||
     !MANIFEST_STAGING_KEY_PATTERN.test(value.manifest.stagingKey) ||
-    typeof value.manifest.baseVersion !== 'number' ||
-    !Number.isSafeInteger(value.manifest.baseVersion) ||
-    value.manifest.baseVersion < 0
+    !isVersion(value.manifest.baseVersion) ||
+    (value.manifest.deletionEpoch !== undefined && !isVersion(value.manifest.deletionEpoch))
   ) {
     throw new StorageError(400, 'invalid_request', 'invalid manifest update');
   }
   return {
     uploaded,
     deleted,
-    manifest: { stagingKey: value.manifest.stagingKey, baseVersion: value.manifest.baseVersion },
+    manifest: { stagingKey: value.manifest.stagingKey, baseVersion: value.manifest.baseVersion,
+      deletionEpoch: value.manifest.deletionEpoch },
   };
 }
 
 async function getManifestState(env: Env, userId: string): Promise<ManifestStateRow | null> {
+  return env.DB.prepare(MANIFEST_STATE_SELECT).bind(userId).first<ManifestStateRow>();
+}
+
+const MANIFEST_STATE_SELECT = 'SELECT version, object_key, object_size FROM manifest_state WHERE user_id = ?';
+const PLAN_QUOTA_SQL = `CASE plan ${Object.entries(PLAN_QUOTA_BYTES)
+  .map(([plan, bytes]) => `WHEN '${plan}' THEN ${bytes}`).join(' ')} ELSE 0 END`;
+
+type ManifestCommit = NonNullable<CommitRequest['manifest']>;
+type ManifestResult = { status: 'applied' | 'conflict'; version: number };
+type ManifestAdoption = Pick<ManifestStateRow, 'version' | 'object_key'>;
+
+const syncCountSql = `COALESCE((SELECT sync_count FROM sync_usage
+  WHERE user_id = users.id AND month_key = strftime('%Y-%m', 'now')), 0)`;
+const freeSyncLimit = PLAN_MONTHLY_SYNC_LIMIT.free;
+const monthlyLimitReachedSql = `plan IS 'free' AND ${syncCountSql} >= ${freeSyncLimit ?? 'NULL'}`;
+
+function manifestReceipt(env: Env, userId: string, manifest: ManifestCommit): D1PreparedStatement {
   return env.DB.prepare(
-    'SELECT version, object_key, object_size FROM manifest_state WHERE user_id = ?',
-  ).bind(userId).first<ManifestStateRow>();
+    'SELECT version, object_key FROM manifest_adoptions WHERE user_id = ? AND version = ? AND object_key = ?',
+  ).bind(userId, manifest.baseVersion + 1, manifest.stagingKey);
+}
+
+function appliedManifest(
+  state: ManifestAdoption | null | undefined,
+  manifest: ManifestCommit,
+): ManifestResult | undefined {
+  if (state?.object_key === manifest.stagingKey && state.version === manifest.baseVersion + 1) {
+    return { status: 'applied', version: state.version };
+  }
+  return undefined;
 }
 
 async function processManifestCommit(
   env: Env,
   userId: string,
-  manifest: NonNullable<CommitRequest['manifest']>,
+  manifest: ManifestCommit,
   actualSize: number,
   state: ManifestStateRow | null,
-  priorSize: number,
   completedGenerations: string,
-): Promise<{ status: 'applied' | 'conflict'; version: number }> {
+): Promise<ManifestResult> {
   const targetVersion = manifest.baseVersion + 1;
-  const delta = actualSize - priorSize;
+  const delta = actualSize - (state?.object_key ? (state.object_size ?? 0) : 0);
+  // A future base can become current after the read that supplied the old size.
+  const matchesBase = (state?.version ?? 0) === manifest.baseVersion;
+  const commitId = crypto.randomUUID();
   const reservationKeys = JSON.stringify([manifest.stagingKey]);
 
-  // D1 batches run in one SQLite transaction. The usage write is guarded by the
-  // same preconditions as the compare-and-set statements below it, so either the
-  // whole winner transaction commits or the loser leaves usage unchanged.
+  // The epoch covers data deletions since the publisher took its snapshot.
+  // Unfenced writers can only publish before the first data deletion.
   const usageUpdate = env.DB.prepare(
     `UPDATE users
-     SET bytes_used = MAX(0, bytes_used + ?)
+     SET bytes_used = MAX(0, bytes_used + ?), storage_commit_id = ?
      WHERE id = ? AND deletion_started_at IS NULL
        AND subscription_status IN ('active', 'trialing')
+       AND ? = 1
+       AND (? <= ${MANIFEST_QUOTA_ALLOWANCE_BYTES} OR MAX(0, bytes_used + ?) <= ${PLAN_QUOTA_SQL})
        AND (
          (? = 0 AND NOT EXISTS (
            SELECT 1 FROM manifest_state WHERE user_id = ?
@@ -579,58 +650,78 @@ async function processManifestCommit(
          OR EXISTS (
            SELECT 1 FROM manifest_state WHERE user_id = ? AND version = ?
          )
-       ) AND ${COMPLETED_GENERATIONS_EXIST}`,
+       ) AND ${COMPLETED_GENERATIONS_EXIST}
+       AND manifest_deletion_epoch = ?
+       AND NOT COALESCE((${monthlyLimitReachedSql}), 0)`,
   ).bind(
     delta,
+    commitId,
     userId,
+    Number(matchesBase),
+    actualSize,
+    delta,
     manifest.baseVersion,
     userId,
     userId,
     manifest.baseVersion,
     completedGenerations,
     userId,
+    manifest.deletionEpoch ?? 0,
   );
-  const updateExisting = env.DB.prepare(
-    `UPDATE manifest_state SET version = version + 1, object_key = ?, object_size = ?
-     WHERE user_id = ? AND version = ?
-       AND EXISTS (
-         SELECT 1 FROM users
-         WHERE id = ? AND deletion_started_at IS NULL
-           AND subscription_status IN ('active', 'trialing')
-       ) AND ${COMPLETED_GENERATIONS_EXIST}`,
-  ).bind(manifest.stagingKey, actualSize, userId, manifest.baseVersion, userId, completedGenerations, userId);
-  const insertInitial = env.DB.prepare(
-    `INSERT OR IGNORE INTO manifest_state (user_id, version, object_key, object_size)
-     SELECT ?, 1, ?, ?
-     WHERE ? = 0 AND EXISTS (
-       SELECT 1 FROM users
-       WHERE id = ? AND deletion_started_at IS NULL
-         AND subscription_status IN ('active', 'trialing')
-     ) AND ${COMPLETED_GENERATIONS_EXIST}`,
-  ).bind(userId, manifest.stagingKey, actualSize, manifest.baseVersion, userId, completedGenerations, userId);
+  const adopt = env.DB.prepare(
+    `INSERT INTO manifest_state (user_id, version, object_key, object_size)
+     SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND storage_commit_id = ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       version = excluded.version, object_key = excluded.object_key, object_size = excluded.object_size
+     RETURNING version, object_key`,
+  ).bind(userId, targetVersion, manifest.stagingKey, actualSize, userId, commitId);
   const removeReservation = env.DB.prepare(
     `DELETE FROM upload_reservations WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))
-     AND ${COMPLETED_GENERATIONS_EXIST}`,
-  ).bind(userId, reservationKeys, completedGenerations, userId);
+     AND ${COMPLETED_GENERATIONS_EXIST}
+     AND NOT EXISTS (
+       SELECT 1 FROM users WHERE id = ? AND ${monthlyLimitReachedSql}
+       AND COALESCE((SELECT version FROM manifest_state WHERE user_id = users.id), 0) = ?
+     )
+     RETURNING object_key`,
+  ).bind(userId, reservationKeys, completedGenerations, userId, userId, manifest.baseVersion);
 
-  // A future base version can become current after the read that supplied priorSize.
-  const matchesBase = (state?.version ?? 0) === manifest.baseVersion;
-  const results = await env.DB.batch(matchesBase
-    ? [usageUpdate, updateExisting, insertInitial, removeReservation]
-    : [removeReservation]);
-  const applied = matchesBase && (results[1]?.meta.changes === 1 || results[2]?.meta.changes === 1);
-
+  const [, adoption, removed, manifestAfter, userAfter, receipt] = await env.DB.batch([
+    usageUpdate,
+    adopt,
+    removeReservation,
+    env.DB.prepare(MANIFEST_STATE_SELECT).bind(userId),
+    env.DB.prepare(`SELECT id, plan, subscription_status, bytes_used, deletion_started_at,
+      manifest_deletion_epoch, ${syncCountSql} AS sync_count FROM users WHERE id = ?`).bind(userId),
+    manifestReceipt(env, userId, manifest),
+  ]);
+  const adopted = adoption?.results[0] as ManifestAdoption | undefined;
+  const applied = appliedManifest(adopted, manifest);
   if (applied) {
     if (state?.object_key) await deleteUnprotectedObjects(env, userId, [state.object_key]);
-    return { status: 'applied', version: targetVersion };
+    return applied;
   }
 
-  const current = await getManifestState(env, userId);
-  const version = current?.version ?? 0;
-  // An identical concurrent retry may have won with this exact object. Keep the
-  // now-active object and remove only a losing, unreferenced staging object.
-  if (current?.object_key !== manifest.stagingKey && results.at(-1)?.meta.changes === 1) {
+  const current = manifestAfter?.results[0] as ManifestStateRow | undefined;
+  const replay = appliedManifest(receipt?.results[0] as ManifestAdoption | undefined, manifest);
+  if (replay) return replay;
+  const removedStaging = removed?.results.length === 1;
+  if (current?.object_key !== manifest.stagingKey && removedStaging) {
     await deleteUnprotectedObjects(env, userId, [manifest.stagingKey]);
+  }
+  const version = current?.version ?? 0;
+  const currentUser = userAfter?.results[0] as (UserStorageRow & { manifest_deletion_epoch: number; sync_count: number }) | undefined;
+  if (currentUser && currentUser.manifest_deletion_epoch !== (manifest.deletionEpoch ?? 0)) {
+    throw new StorageError(409, 'invalid_request', 'objects were deleted since publication began');
+  }
+  if (matchesBase && version === manifest.baseVersion && currentUser?.plan === 'free' && freeSyncLimit !== null
+    && currentUser.sync_count >= freeSyncLimit) {
+    throw new StorageError(403, 'sync_limit_exceeded', 'monthly sync limit exceeded');
+  }
+  if (matchesBase && version === manifest.baseVersion && removedStaging
+    && currentUser?.deletion_started_at === null && isSubscriptionUsable(currentUser.subscription_status)
+    && actualSize > MANIFEST_QUOTA_ALLOWANCE_BYTES
+    && Math.max(0, currentUser.bytes_used + delta) > quotaFor(currentUser.plan)) {
+    throw new StorageError(413, 'quota_exceeded', 'storage quota exceeded');
   }
   return { status: 'conflict', version };
 }
@@ -639,54 +730,69 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   const { userId } = await requireUser(req, env);
   const user = await getStorageUser(env, userId);
   requireStorageAccount(user);
-  const { uploaded, deleted, manifest } = parseCommitRequest(await readJson(req));
+  const { uploaded, deleted, deleteBaseVersion, manifest } = parseCommitRequest(await readJson(req));
 
   const nowIso = new Date().toISOString();
-  let manifestActualSize: number | undefined;
-  let manifestState: ManifestStateRow | null = null;
-  let priorManifestSize = 0;
-  let manifestGeneration = '[]';
+  let manifestResult: ManifestResult | undefined;
+  let stagedManifest: { size: number; state: ManifestStateRow | null; generation: string } | undefined;
   if (manifest) {
-    const [reservation, state] = await Promise.all([
+    const [reservation, state, receipt] = await Promise.all([
       env.DB.prepare(
         `SELECT reserved_size, object_key, id, created_at, put_at FROM upload_reservations
          WHERE user_id = ? AND object_key = ?
            AND (put_at IS NOT NULL OR (id IS NULL AND expires_at > ?))`,
       ).bind(userId, manifest.stagingKey, nowIso).first<Omit<UploadReservationRow, 'put_started_at'>>(),
       getManifestState(env, userId),
+      manifestReceipt(env, userId, manifest).first<ManifestAdoption>(),
     ]);
-    const stagedObject = await env.BUCKET.head(`u/${userId}/${manifest.stagingKey}`);
-    if (
-      !stagedObject ||
-      !Number.isSafeInteger(stagedObject.size) ||
-      stagedObject.size < 0 ||
-      !reservation ||
-      !Number.isSafeInteger(reservation.reserved_size) ||
-      reservation.reserved_size < 0 ||
-      stagedObject.size > reservation.reserved_size
-    ) {
-      throw new StorageError(400, 'invalid_request', 'manifest staging object is invalid');
+    manifestResult = appliedManifest(receipt ?? state, manifest);
+    if (!manifestResult) {
+      if (state?.object_key === manifest.stagingKey) {
+        throw new StorageError(400, 'invalid_request', 'manifest staging key is already active');
+      }
+      const stagedObject = await env.BUCKET.head(`u/${userId}/${manifest.stagingKey}`);
+      if (
+        !stagedObject ||
+        !Number.isSafeInteger(stagedObject.size) ||
+        stagedObject.size < 0 ||
+        !reservation ||
+        !Number.isSafeInteger(reservation.reserved_size) ||
+        reservation.reserved_size < 0 ||
+        stagedObject.size > reservation.reserved_size
+      ) {
+        manifestResult = appliedManifest(await manifestReceipt(env, userId, manifest).first<ManifestAdoption>(), manifest);
+        if (!manifestResult) throw new StorageError(400, 'invalid_request', 'manifest staging object is invalid');
+      } else {
+        if (state?.object_key && !OBJECT_KEY_PATTERN.test(state.object_key)) throw new Error('invalid manifest object key');
+        stagedManifest = { size: stagedObject.size, state, generation: JSON.stringify([reservation]) };
+      }
     }
-    if (state?.object_key === manifest.stagingKey) {
-      throw new StorageError(400, 'invalid_request', 'manifest staging key is already active');
-    }
-    if (state?.object_key) {
-      if (!OBJECT_KEY_PATTERN.test(state.object_key)) throw new Error('invalid manifest object key');
-      priorManifestSize = state.object_size ?? 0;
-    }
-    manifestState = state;
-    manifestActualSize = stagedObject.size;
-    manifestGeneration = JSON.stringify([reservation]);
   }
 
   const deletionCandidates = deleted.filter((key) => key !== MANIFEST_OBJECT_KEY && key !== manifest?.stagingKey);
+  const stagingCancellationKeys = deleteBaseVersion === undefined ? []
+    : deletionCandidates.filter((key) => MANIFEST_STAGING_KEY_PATTERN.test(key));
+  const conditionalDataKeys = deleted.filter((key) => !MANIFEST_STAGING_KEY_PATTERN.test(key));
   const protectedKeys = await objectProtectionSets(env, userId, deletionCandidates, nowIso, false);
+  // A manifest staging key can only be released through the fenced conditional
+  // delete, which verifies the reservation's generation and that it was never
+  // adopted. Before any manifest has ever been published for this account there
+  // is nothing else (no active manifest key) protecting such a key from an
+  // unguarded, unfenced delete, so that specific case is also rejected here -
+  // this is exactly the interrupted-first-backup scenario the fenced path
+  // exists for. Once an account has an established manifest, an unfenced
+  // delete that merely mentions an untracked staging-shaped key is a harmless
+  // no-op (nothing to protect or release), same as before this feature existed.
+  if (deleteBaseVersion === undefined && protectedKeys.manifestKey === null
+    && deletionCandidates.some((key) => MANIFEST_STAGING_KEY_PATTERN.test(key))) {
+    throw new StorageError(409, 'invalid_request', 'version object deletion requires a manifest version');
+  }
   const deletable = deletionCandidates.filter((key) =>
     !protectedKeys.reserved.has(key) && !protectedKeys.multipart.has(key) && protectedKeys.manifestKey !== key,
   );
 
   const uploadedJson = JSON.stringify(uploaded);
-  const [singleReservations, priorObjects] = await Promise.all([
+  const [singleReservations, priorObjects, stagingReservations] = await Promise.all([
     env.DB.prepare(
       `SELECT object_key, reserved_size, id, created_at, put_at, put_started_at FROM upload_reservations
        WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND (id IS NOT NULL OR expires_at > ? OR put_at IS NOT NULL)`,
@@ -695,6 +801,17 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
       `SELECT object_key, size, updated_at FROM object_usage
        WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?))`,
     ).bind(userId, JSON.stringify([...new Set([...uploaded, ...deleted])])).all<ObjectSizeRow>(),
+    env.DB.prepare(
+      `SELECT object_key, reserved_size, id, created_at, put_started_at, put_at, expires_at FROM upload_reservations
+       WHERE user_id = ? AND object_key IN (SELECT value FROM json_each(?)) AND put_at IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM manifest_state AS active
+           WHERE active.user_id = upload_reservations.user_id AND active.object_key = upload_reservations.object_key
+         ) AND NOT EXISTS (
+           SELECT 1 FROM manifest_adoptions AS adoption
+           WHERE adoption.user_id = upload_reservations.user_id AND adoption.object_key = upload_reservations.object_key
+         )`,
+    ).bind(userId, JSON.stringify(stagingCancellationKeys)).all<ObjectPutReservationRow>(),
   ]);
 
   const reservations = new Map(singleReservations.results.map((row) => [row.object_key, row]));
@@ -725,7 +842,7 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
     });
   }
 
-  const allowInactiveRecommits = !manifest && actualSizes.length === 0;
+  const allowInactiveRecommits = (!manifest || manifestResult?.status === 'applied') && actualSizes.length === 0;
   if (!isSubscriptionUsable(user.subscription_status) && !allowInactiveRecommits) {
     throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
   }
@@ -740,6 +857,10 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   const deletableKeys = new Set(deletable);
   const deletions = priorObjects.results.filter(({ object_key }) => deletableKeys.has(object_key));
   const deletionGenerations = JSON.stringify(deletions);
+  const stagingCancellationGenerations = JSON.stringify(stagingReservations.results
+    .map(({ object_key, reserved_size, id, created_at, put_started_at, put_at, expires_at }) => ({
+      object_key, reserved_size, id, created_at, put_started_at, put_at, expires_at,
+    })));
   const quotaBytes = quotaFor(user.plan);
   const candidates = actualSizes.filter(({ objectKey }) => !rejected.has(objectKey));
   let projectedUsage = user.bytes_used
@@ -778,6 +899,18 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   const matchesDeletion = (object: string) => `${object}.object_key = json_extract(deleted.value, '$.object_key')
     AND ${object}.size = json_extract(deleted.value, '$.size')
     AND ${object}.updated_at = json_extract(deleted.value, '$.updated_at')`;
+  // The client found these keys unreferenced at this version. If the manifest
+  // advanced, or a candidate changed or is still being uploaded, defer deletion.
+  const conditionalDelete = deleteBaseVersion === undefined ? '' : `
+       AND COALESCE((SELECT version FROM manifest_state WHERE user_id = users.id), 0) = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM json_each(?) AS candidate
+         LEFT JOIN object_usage AS prior ON prior.user_id = users.id AND prior.object_key = candidate.value
+         WHERE NOT (${canDelete('users.id', 'candidate.value')})
+           OR (prior.object_key IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM json_each(?) AS deleted WHERE ${matchesDeletion('prior')}
+           ))
+       )`;
   const usageUpdate = env.DB.prepare(
     `UPDATE users
      SET bytes_used = MAX(0, bytes_used
@@ -793,6 +926,7 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
          JOIN object_usage AS prior ON prior.user_id = users.id AND ${matchesDeletion('prior')}
          WHERE ${canDelete('users.id', 'prior.object_key')}
        ), 0)), storage_commit_id = ?
+       ${deleteBaseVersion === undefined ? '' : ', manifest_deletion_epoch = manifest_deletion_epoch + ?'}
      WHERE id = ? AND deletion_started_at IS NULL
        AND (subscription_status IN ('active', 'trialing') OR ? = 1)
        AND (? = 0 OR (plan IS ? AND bytes_used = ?))
@@ -802,11 +936,13 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
              AND ${matchesDeletion('prior')} AND ${canDelete('users.id', 'prior.object_key')}
          )
        ))
-       AND ${COMPLETED_GENERATIONS_EXIST}
+       AND ${COMPLETED_GENERATIONS_EXIST}${conditionalDelete}
      RETURNING bytes_used, plan`,
-  ).bind(JSON.stringify(accepted), deletionGenerations, now, commitId, userId, Number(allowInactiveRecommits),
+  ).bind(JSON.stringify(accepted), deletionGenerations, now, commitId,
+    ...(deleteBaseVersion === undefined ? [] : [Number(deletions.length > 0 || stagingReservations.results.length > 0)]), userId, Number(allowInactiveRecommits),
     Number(hasNewObjects), user.plan, user.bytes_used, Number(dependsOnDeletions), deletionGenerations, now,
-    completedGenerations, userId);
+    completedGenerations, userId,
+    ...(deleteBaseVersion === undefined ? [] : [deleteBaseVersion, JSON.stringify(conditionalDataKeys), now, deletionGenerations]));
   // Every mutation shares the first statement's guard within this D1 batch.
   // A concurrent plan/usage change must not turn a stale quota check into a write.
   const commitApplied = 'EXISTS (SELECT 1 FROM users WHERE id = ? AND storage_commit_id = ?)';
@@ -840,8 +976,30 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
          AND upload_reservations.created_at = json_extract(item.value, '$.created_at')
      ) AND ${commitApplied}`,
   ).bind(userId, JSON.stringify(consumedReservations), userId, commitId);
+  const removeStagingReservations = env.DB.prepare(
+    `DELETE FROM upload_reservations
+     WHERE user_id = ? AND EXISTS (
+       SELECT 1 FROM json_each(?) AS item
+       WHERE upload_reservations.object_key = json_extract(item.value, '$.object_key')
+         AND upload_reservations.reserved_size = json_extract(item.value, '$.reserved_size')
+         AND upload_reservations.id IS json_extract(item.value, '$.id')
+         AND upload_reservations.created_at = json_extract(item.value, '$.created_at')
+         AND upload_reservations.put_started_at IS json_extract(item.value, '$.put_started_at')
+         AND upload_reservations.put_at IS json_extract(item.value, '$.put_at')
+         AND upload_reservations.expires_at = json_extract(item.value, '$.expires_at')
+     ) AND upload_reservations.put_at IS NOT NULL AND ${commitApplied}
+       AND NOT EXISTS (
+         SELECT 1 FROM manifest_state AS active
+         WHERE active.user_id = upload_reservations.user_id AND active.object_key = upload_reservations.object_key
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM manifest_adoptions AS adoption
+         WHERE adoption.user_id = upload_reservations.user_id AND adoption.object_key = upload_reservations.object_key
+       )
+     RETURNING object_key`,
+  ).bind(userId, stagingCancellationGenerations, userId, commitId);
 
-  const results = await env.DB.batch([usageUpdate, upsertObjects, removeObjects, removeReservations]);
+  const results = await env.DB.batch([usageUpdate, upsertObjects, removeObjects, removeReservations, removeStagingReservations]);
   const postCommit = results[0]?.results?.[0] as { bytes_used: number; plan: PlanId | null } | undefined;
   if (!postCommit) {
     const currentUser = await getStorageUser(env, userId);
@@ -855,27 +1013,22 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
   // D1 is the source of finalized state. A failed R2 delete is safe because the
   // orphan sweep removes objects after the D1 record is gone.
   const removed = (results[2]?.results ?? []) as Array<{ object_key: string }>;
-  const cleanupKeys = [...removed.map(({ object_key }) => object_key), ...rejected];
+  const cancelledStaging = (results[4]?.results ?? []) as Array<{ object_key: string }>;
+  const cleanupKeys = [...removed.map(({ object_key }) => object_key), ...cancelledStaging.map(({ object_key }) => object_key), ...rejected];
   if (cleanupKeys.length) await deleteUnprotectedObjects(env, userId, cleanupKeys);
 
-  let manifestResult: { status: 'applied' | 'conflict'; version: number } | undefined;
-  if (manifest && manifestActualSize !== undefined) {
+  if (manifest && stagedManifest) {
     manifestResult = await processManifestCommit(
       env,
       userId,
       manifest,
-      manifestActualSize,
-      manifestState,
-      priorManifestSize,
-      manifestGeneration,
+      stagedManifest.size,
+      stagedManifest.state,
+      stagedManifest.generation,
     );
   }
 
-  const finalUser = manifestResult?.status === 'applied'
-    ? await env.DB.prepare(
-      'SELECT id, plan, subscription_status, bytes_used FROM users WHERE id = ?',
-    ).bind(userId).first<UserStorageRow>()
-    : postCommit;
+  const finalUser = manifestResult?.status === 'applied' ? await getStorageUser(env, userId) : postCommit;
   if (!finalUser) throw new StorageError(404, 'not_found', 'account not found');
   const manifestResponse = manifestResult ? { manifest: manifestResult } : {};
   const missingResponse = missingObjectKeys.length ? { missingObjectKeys } : {};
@@ -993,6 +1146,7 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
     throw new StorageError(402, 'subscription_inactive', 'subscription is inactive');
   }
   if (!hasValidPlan(user.plan)) throw new StorageError(402, 'subscription_inactive', 'storage plan is unavailable');
+  await assertSyncLimitAvailable(env, userId, user.plan);
 
   const cutoff = pendingCutoff();
   const reservationNow = new Date().toISOString();
@@ -1098,8 +1252,15 @@ async function storageSigningKey(secret: string, domain: string, usages: KeyUsag
   return crypto.subtle.importKey('raw', derived, { name: 'HMAC', hash: 'SHA-256' }, false, usages);
 }
 
-async function verifyObjectPutToken(req: Request, env: Env) {
-  const invalid = new StorageError(403, 'unauthorized', 'invalid upload token');
+async function signObjectUrl(requestUrl: string, signingKey: CryptoKey, claims: object): Promise<string> {
+  const payload = base64UrlEncode(encoder.encode(JSON.stringify(claims)));
+  const signature = await crypto.subtle.sign('HMAC', signingKey, encoder.encode(payload));
+  const url = new URL(OBJECT_PATH, requestUrl);
+  url.searchParams.set('token', `${payload}.${base64UrlEncode(new Uint8Array(signature))}`);
+  return url.toString();
+}
+
+async function verifyObjectToken(req: Request, env: Env, domain: string, invalid: StorageError) {
   const token = singleQueryParam(new URL(req.url), 'token');
   if (!token || token.length > 1024) throw invalid;
   const [payload, encodedSignature, extra] = token.split('.');
@@ -1107,7 +1268,7 @@ async function verifyObjectPutToken(req: Request, env: Env) {
   const bytes = base64UrlDecode(payload);
   const signature = base64UrlDecode(encodedSignature);
   if (!bytes || !signature || signature.byteLength !== 32) throw invalid;
-  const key = await storageSigningKey(env.JWT_SECRET, OBJECT_PUT_DOMAIN, ['verify']);
+  const key = await storageSigningKey(env.JWT_SECRET, domain, ['verify']);
   if (!await crypto.subtle.verify('HMAC', key, new Uint8Array(signature), encoder.encode(payload))) throw invalid;
 
   let claims: unknown;
@@ -1119,16 +1280,35 @@ async function verifyObjectPutToken(req: Request, env: Env) {
   if (
     !isRecord(claims) || typeof claims.userId !== 'string' || !UUID_PATTERN.test(claims.userId) ||
     typeof claims.objectKey !== 'string' || !OBJECT_KEY_PATTERN.test(claims.objectKey) ||
-    typeof claims.reservationId !== 'string' || !UUID_PATTERN.test(claims.reservationId) ||
-    typeof claims.size !== 'number' || !Number.isSafeInteger(claims.size) ||
-    claims.size < 1 || claims.size > MULTIPART_THRESHOLD_BYTES ||
     typeof claims.expiresAt !== 'number' || !Number.isSafeInteger(claims.expiresAt) || claims.expiresAt <= Date.now()
   ) throw invalid;
   if (req.headers.has('Authorization') && (await authenticate(req, env))?.userId !== claims.userId) throw invalid;
-  return {
-    userId: claims.userId, objectKey: claims.objectKey, reservationId: claims.reservationId,
-    size: claims.size, expiresAt: claims.expiresAt,
-  };
+  return { claims, userId: claims.userId, objectKey: claims.objectKey, expiresAt: claims.expiresAt };
+}
+
+async function verifyObjectPutToken(req: Request, env: Env) {
+  const invalid = new StorageError(403, 'unauthorized', 'invalid upload token');
+  const { claims, userId, objectKey, expiresAt } = await verifyObjectToken(req, env, OBJECT_PUT_DOMAIN, invalid);
+  if (
+    typeof claims.reservationId !== 'string' || !UUID_PATTERN.test(claims.reservationId) ||
+    typeof claims.size !== 'number' || !Number.isSafeInteger(claims.size) ||
+    claims.size < 1 || claims.size > MULTIPART_THRESHOLD_BYTES
+  ) throw invalid;
+  return { userId, objectKey, reservationId: claims.reservationId, size: claims.size, expiresAt };
+}
+
+async function handleObjectGet(req: Request, env: Env): Promise<Response> {
+  const invalid = new StorageError(403, 'unauthorized', 'invalid download token');
+  const { userId, objectKey } = await verifyObjectToken(req, env, OBJECT_GET_DOMAIN, invalid);
+  const object = await env.BUCKET.get(`u/${userId}/${objectKey}`);
+  if (!object) throw new StorageError(404, 'not_found', 'object not found');
+  return new Response(object.body, {
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(object.size),
+      'Cache-Control': 'no-store',
+    },
+  });
 }
 
 function exactLengthBody(body: ReadableStream<Uint8Array>, size: number): ReadableStream<Uint8Array> {
@@ -1201,7 +1381,7 @@ async function handleObjectPut(req: Request, env: Env): Promise<Response> {
        AND NOT EXISTS (SELECT 1 FROM multipart_uploads WHERE user_id = ?2 AND object_key = ?3 AND status = 'pending')
        AND EXISTS (
          SELECT 1 FROM users WHERE id = ?2 AND deletion_started_at IS NULL
-           AND subscription_status IN ('active', 'trialing') AND plan IN ('basic', 'plus', 'pro')
+           AND subscription_status IN ('active', 'trialing') AND plan IN ('free', 'plus', 'pro', 'ultra')
        )`,
   ).bind(startedAt, userId, objectKey, reservationId, size).run();
   if (claimed.meta.changes !== 1) throw conflict;
@@ -1334,10 +1514,15 @@ async function handleMultipartPartUrls(req: Request, env: Env): Promise<Response
   const partNumbers = requirePartNumbers(value.partNumbers, upload.part_count);
   const exp = Math.floor(Date.now() / 1000) + MULTIPART_URL_TTL_SECONDS;
   const requestUrl = new URL(req.url);
+  // http はローカル実験（DOWNLOAD_MODE=worker）かつループバック宛てのときだけ許す。
+  // 本番（presigned）では Host ヘッダーに関係なく常に https。
+  const loopback = env.DOWNLOAD_MODE === 'worker' &&
+    ['localhost', '127.0.0.1', '[::1]'].includes(requestUrl.hostname);
+  const protocol = loopback ? requestUrl.protocol : 'https:';
   const urls = await Promise.all(partNumbers.map(async (partNumber) => {
     const length = expectedPartLength(upload, partNumber);
     const sig = await signMultipartPart(env, multipartMessage(userId, objectKey, uploadId, partNumber, exp, length));
-    const url = new URL('/v1/storage/multipart/part', `https://${requestUrl.host}`);
+    const url = new URL('/v1/storage/multipart/part', `${protocol}//${requestUrl.host}`);
     url.searchParams.set('uid', userId);
     url.searchParams.set('k', objectKey);
     url.searchParams.set('u', uploadId);
@@ -1884,7 +2069,8 @@ export async function handleStorage(req: Request, env: Env, _ctx: ExecutionConte
   const { pathname } = new URL(req.url);
   const { method } = req;
   try {
-    if (pathname === OBJECT_PUT_PATH && method === 'PUT') return await handleObjectPut(req, env);
+    if (pathname === OBJECT_PATH && method === 'PUT') return await handleObjectPut(req, env);
+    if (pathname === OBJECT_PATH && method === 'GET' && env.DOWNLOAD_MODE === 'worker') return await handleObjectGet(req, env);
     if (pathname === '/v1/storage/multipart/part' && method === 'PUT') return await handleMultipartPart(req, env);
     if (pathname === '/v1/storage/upload-urls' && method === 'POST') return await handleUploadUrls(req, env);
     if (pathname === '/v1/storage/download-urls' && method === 'POST') return await handleDownloadUrls(req, env);

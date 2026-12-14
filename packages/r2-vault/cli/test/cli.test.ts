@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { VaultServiceError, type BackupResult, type PlanReport, type RunStatus, type VaultConfig, type VaultService } from 'r2-vault-client';
+import { AI_ADDON_PRICE_JPY } from 'r2-vault-contracts';
+import { VaultServiceError, type AccountInfo, type BackupResult, type PlanReport, type RunStatus, type VaultConfig, type VaultService } from 'r2-vault-client';
 import { getDefaultDataDir, resolveDataDir } from '../src/args.js';
 import { runCli } from '../src/cli.js';
 import type { Output, Prompter } from '../src/io.js';
@@ -61,11 +62,13 @@ function makeService(overrides: Partial<VaultService> = {}) {
     getAccount: vi.fn(async () => ({
       userId: 'user-1',
       email: 'person@example.test',
-      plan: 'basic' as const,
+      plan: 'plus' as const,
       subscriptionStatus: 'active' as const,
       usage: { bytesUsed: 1024, quotaBytes: 100 * 1024 ** 3 },
+      limits: { monthlySyncLimit: null, syncsUsedThisMonth: 3, aiAddon: false, llmEnabled: false },
     })),
     getBillingUrl: vi.fn(async () => 'https://billing.example.test/session'),
+    setAiAddon: vi.fn(async (enabled: boolean) => ({ aiAddon: enabled })),
     deleteAccount: vi.fn(async () => undefined),
     plan: vi.fn(async () => structuredClone(planReport)),
     backup: vi.fn(async () => structuredClone(backupResult)),
@@ -158,9 +161,80 @@ describe('r2vault commands', () => {
     const harness = makeHarness();
     await expect(runCli(['whoami'], harness)).resolves.toBe(0);
     expect(harness.stdout).toContain('person@example.test');
+    expect(harness.stdout).toContain('プラン: プラス');
+    expect(harness.stdout).toContain('月額: 500 円');
+    expect(harness.stdout).toContain('容量: 100.0 GiB');
+    expect(harness.stdout).toContain('今月の同期: 3 回（上限なし）');
     const jsonHarness = makeHarness();
     await expect(runCli(['--json', 'whoami'], jsonHarness)).resolves.toBe(0);
-    expect(JSON.parse(jsonHarness.stdout)).toMatchObject({ email: 'person@example.test', usage: { bytesUsed: 1024 } });
+    expect(JSON.parse(jsonHarness.stdout)).toMatchObject({
+      email: 'person@example.test',
+      usage: { bytesUsed: 1024 },
+      planSummary: { planName: 'プラス', monthlyPriceJpy: 500, quotaBytes: 100 * 1024 ** 3, syncsUsedThisMonth: 3 },
+    });
+  });
+
+  it.each(['whoami', 'status'])('uses the server quota and omits the unknown price for legacy Plus in %s', async (command) => {
+    const { service } = makeService();
+    const quotaBytes = 500 * 1024 ** 3;
+    const current = await service.getAccount();
+    const account: AccountInfo = {
+      ...current, plan: 'pro', legacyPlan: 'plus', usage: { ...current.usage, quotaBytes },
+    };
+    const legacy = { ...service, getAccount: async () => account };
+    const human = makeHarness(legacy);
+    await expect(runCli([command], human)).resolves.toBe(0);
+    expect(human.stdout).toContain('プラン: プラス');
+    expect(human.stdout).toContain('容量: 500.0 GiB');
+    expect(human.stdout).not.toContain('月額:');
+
+    const json = makeHarness(legacy);
+    await expect(runCli(['--json', command], json)).resolves.toBe(0);
+    const summary = JSON.parse(json.stdout).planSummary;
+    expect(summary).toMatchObject({ plan: 'plus', quotaBytes });
+    expect(summary).not.toHaveProperty('monthlyPriceJpy');
+  });
+
+  it.each(['whoami', 'status'])('shows the AI subscription separately from availability in %s', async (command) => {
+    const { service } = makeService();
+    const current = await service.getAccount();
+    const account: AccountInfo = {
+      ...current, subscriptionStatus: 'past_due', limits: { ...current.limits, aiAddon: true, llmEnabled: false },
+    };
+    const pastDue = { ...service, getAccount: async () => account };
+    const human = makeHarness(pastDue);
+    await expect(runCli([command], human)).resolves.toBe(0);
+    expect(human.stdout).toContain(`AI 分類オプション: 契約中（月 ¥${AI_ADDON_PRICE_JPY}・税込）`);
+    const json = makeHarness(pastDue);
+    await expect(runCli(['--json', command], json)).resolves.toBe(0);
+    expect(JSON.parse(json.stdout).planSummary).toMatchObject({
+      aiAddon: true, aiAddonPriceJpy: AI_ADDON_PRICE_JPY, llmEnabled: false, monthlyPriceJpy: 500,
+    });
+  });
+
+  it.each([
+    ['free', 'フリー', '0 円', '5.0 GiB', '0 / 1 回', 5 * 1024 ** 3, 1, 0],
+    ['plus', 'プラス', '500 円', '100.0 GiB', '3 回（上限なし）', 100 * 1024 ** 3, null, 3],
+    ['pro', 'プロ', '2,480 円', '500.0 GiB', '3 回（上限なし）', 500 * 1024 ** 3, null, 3],
+    ['ultra', 'ウルトラ', '9,800 円', '2.0 TiB', '3 回（上限なし）', 2 * 1024 ** 4, null, 3],
+  ] as const)('shows %s plan values from the contract', async (plan, name, price, quota, syncUsage, quotaBytes, monthlySyncLimit, syncsUsedThisMonth) => {
+    const { service } = makeService();
+    const current = await service.getAccount();
+    const account: AccountInfo = {
+      ...current,
+      plan,
+      usage: { ...current.usage, quotaBytes },
+      limits: { monthlySyncLimit, syncsUsedThisMonth, aiAddon: false, llmEnabled: false },
+    };
+    const planService = { ...service, getAccount: vi.fn(async () => account) } as VaultService;
+    const harness = makeHarness(planService);
+
+    await expect(runCli(['whoami'], harness)).resolves.toBe(0);
+    expect(harness.stdout).toContain(`プラン: ${name}`);
+    expect(harness.stdout).toContain(`月額: ${price}`);
+    expect(harness.stdout).toContain(`容量: ${quota}`);
+    expect(harness.stdout).toContain(`今月の同期: ${syncUsage}`);
+    expect(harness.stdout).toContain(`AI 分類オプション: 未契約（月 ¥${AI_ADDON_PRICE_JPY}・税込）`);
   });
 
   it('logs out through the service', async () => {
@@ -296,8 +370,9 @@ describe('r2vault commands', () => {
     await expect(runCli([...argv], { ...harness, apiUrlOverride })).resolves.toBe(0);
 
     expect(await service.getConfig()).toMatchObject({ apiUrl: 'https://new.example.test' });
-    expect(getSession).not.toHaveBeenCalled();
+    expect(getSession).toHaveBeenCalledOnce();
     expect(await service.getSession()).toBeNull();
+    expect(getSession).toHaveBeenCalledTimes(2);
     expect(await service.hasKey()).toBe(true);
     expect(sequence).toEqual(['signOut', 'updateConfig']);
     expect(updateConfig).toHaveBeenCalledWith({ apiUrl: 'https://new.example.test' });
@@ -310,6 +385,16 @@ describe('r2vault commands', () => {
     ['restore date must be valid', ['restore', 'out', '--as-of', 'yesterday']],
     ['config values must be valid', ['config', 'set', 'retention', '30']],
     ['billing plan must be known', ['billing', 'checkout', 'unknown']],
+    ['basic checkout is retired', ['billing', 'checkout', 'basic']],
+    ['free checkout bypasses Stripe', ['billing', 'checkout', 'free']],
+    ['free cannot add AI at checkout', ['billing', 'checkout', 'free', '--ai']],
+    ['AI state is required', ['billing', 'ai']],
+    ['AI state is on or off', ['billing', 'ai', 'true']],
+    ['AI state is unambiguous', ['billing', 'ai', 'on', 'off']],
+    ['--open is not valid for AI changes', ['billing', 'ai', 'on', '--open']],
+    ['--ai is not valid for AI changes', ['billing', 'ai', 'off', '--ai']],
+    ['--ai is not valid for the portal', ['billing', 'portal', '--ai']],
+    ['--ai is not valid for other commands', ['backup', '--ai']],
     ['account subcommand must be known', ['account', 'remove']],
     ['commands reject extra positionals', ['status', 'extra']],
     ['commands reject unknown options', ['restore', 'out', '--unknown']],
@@ -322,6 +407,8 @@ describe('r2vault commands', () => {
     expect(methods.getConfig).not.toHaveBeenCalled();
     expect(methods.signOut).not.toHaveBeenCalled();
     expect(methods.updateConfig).not.toHaveBeenCalled();
+    expect(methods.getBillingUrl).not.toHaveBeenCalled();
+    expect(methods.setAiAddon).not.toHaveBeenCalled();
   });
 
   it('leaves an existing API URL and session unchanged when no override was explicit', async () => {
@@ -331,7 +418,7 @@ describe('r2vault commands', () => {
     await expect(runCli(['--json', 'status'], harness)).resolves.toBe(0);
 
     expect(methods.getConfig).not.toHaveBeenCalled();
-    expect(methods.getSession).not.toHaveBeenCalled();
+    expect(methods.getSession).toHaveBeenCalledOnce();
     expect(methods.signOut).not.toHaveBeenCalled();
     expect(methods.updateConfig).not.toHaveBeenCalled();
     expect(harness.stderr).toBe('');
@@ -378,6 +465,52 @@ describe('r2vault commands', () => {
     expect(JSON.parse(harness.stdout)).toEqual({ url: 'https://billing.example.test/session' });
   });
 
+  it.each(['plus', 'pro', 'ultra'])('includes AI in %s checkout only when requested', async (plan) => {
+    const { service, methods } = makeService();
+    const openExternal = vi.fn(async () => undefined);
+    await expect(runCli(['billing', 'checkout', plan], makeHarness(service))).resolves.toBe(0);
+    expect(methods.getBillingUrl).toHaveBeenCalledWith('checkout', plan);
+    const harness = makeHarness(service);
+    await expect(runCli(['billing', 'checkout', plan, '--ai', '--open'], { ...harness, openExternal })).resolves.toBe(0);
+    expect(methods.getBillingUrl).toHaveBeenLastCalledWith('checkout', plan, { aiAddon: true });
+    expect(openExternal).toHaveBeenCalledWith('https://billing.example.test/session');
+    expect(methods.setAiAddon).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['on', true, '契約中'], ['off', false, '未契約'],
+  ] as const)('changes AI to %s once and reports the subscription state', async (action, enabled, label) => {
+    const { service, methods } = makeService();
+    const harness = makeHarness(service);
+    await expect(runCli(['billing', 'ai', action], harness)).resolves.toBe(0);
+    expect(methods.setAiAddon).toHaveBeenCalledExactlyOnceWith(enabled);
+    expect(methods.getBillingUrl).not.toHaveBeenCalled();
+    expect(harness.stdout).toContain(`AI 分類オプション: ${label}`);
+  });
+
+  it('prints only the AI change response in JSON mode', async () => {
+    const harness = makeHarness();
+    await expect(runCli(['billing', 'ai', 'off', '--json'], harness)).resolves.toBe(0);
+    expect(JSON.parse(harness.stdout)).toEqual({ aiAddon: false });
+    expect(harness.stderr).toBe('');
+  });
+
+  it.each([
+    ['plan_not_allowed', 4, 'r2vault billing ai on'],
+    ['subscription_inactive', 4, 'サブスクリプション'],
+    ['network', 5, 'r2vault whoami'],
+    ['internal', 1, 'r2vault whoami'],
+  ] as const)('does not resend AI changes after %s', async (code, exit, advice) => {
+    const setAiAddon = vi.fn(async () => { throw new VaultServiceError(code, 'must not be shown'); });
+    const harness = makeHarness(makeService({ setAiAddon }).service);
+    await expect(runCli(['billing', 'ai', 'on'], harness)).resolves.toBe(exit);
+    expect(setAiAddon).toHaveBeenCalledOnce();
+    expect(harness.stdout).toBe('');
+    expect(harness.stderr).toContain(advice);
+    expect(harness.stderr).not.toContain('must not be shown');
+    expect(harness.stderr).not.toContain('再実行');
+  });
+
   it.each([
     ['not_signed_in', 3, 'r2vault login'],
     ['no_key', 3, 'リカバリーフレーズ'],
@@ -406,6 +539,55 @@ describe('r2vault commands', () => {
     await expect(runCli(['status'], harness)).resolves.toBe(0);
     expect(harness.stdout).toContain('最後のバックアップ');
     expect(harness.stdout).toContain('2026-12-12');
+    expect(harness.stdout).toContain('プラン: プラス');
+    expect(harness.stdout).toContain('月額: 500 円');
+    expect(harness.stdout).toContain('容量: 100.0 GiB');
+    expect(harness.stdout).toContain('今月の同期: 3 回（上限なし）');
+    expect(harness.stdout).toContain(`AI 分類オプション: 未契約（月 ¥${AI_ADDON_PRICE_JPY}・税込）`);
+  });
+
+  it.each(['getSession', 'getAccount'] as const)('prints local status when %s fails offline', async (method) => {
+    const offline = vi.fn(async () => { throw new VaultServiceError('network', 'offline'); });
+    const { service } = makeService({ [method]: offline });
+    const human = makeHarness(service);
+    await expect(runCli(['status'], human)).resolves.toBe(0);
+    expect(human.stdout).toContain('最後のバックアップ');
+    expect(human.stdout).toContain('2026-12-12');
+    expect(human.stderr).toBe('');
+
+    const json = makeHarness(service);
+    await expect(runCli(['--json', 'status'], json)).resolves.toBe(0);
+    expect(JSON.parse(json.stdout)).toEqual(status);
+    expect(offline).toHaveBeenCalledTimes(2);
+  });
+
+  it('accepts Ultra checkout and shows the new paid plan list in help', async () => {
+    const harness = makeHarness();
+    await expect(runCli(['billing', 'checkout', 'ultra'], harness)).resolves.toBe(0);
+    expect(harness.service?.getBillingUrl).toHaveBeenCalledWith('checkout', 'ultra');
+
+    const helpHarness = makeHarness();
+    await expect(runCli(['--help'], helpHarness)).resolves.toBe(0);
+    expect(helpHarness.stdout).toContain('billing checkout <plus|pro|ultra> [--ai]');
+    expect(helpHarness.stdout).toContain('billing ai on|off');
+    expect(helpHarness.stdout).toContain(`AI 分類は別オプション（月 ¥${AI_ADDON_PRICE_JPY}、Plus 以上で追加可）。`);
+  });
+
+  it.each(['basic', 'free'])('prints checkout usage when %s is not a paid plan', async (plan) => {
+    const harness = makeHarness();
+    await expect(runCli(['billing', 'checkout', plan], harness)).resolves.toBe(2);
+    expect(harness.stderr).toContain('r2vault billing checkout <plus|pro|ultra>');
+  });
+
+  it.each([
+    ['sync_limit_exceeded', 4, 'Free は月1回まで。プランを上げるか来月まで待ってください。 r2vault billing checkout plus'],
+    ['plan_not_allowed', 4, `AI 分類は別オプション（月 ¥${AI_ADDON_PRICE_JPY}、Plus 以上で追加可）。`],
+  ] as const)('maps %s to the plan guidance and exit code %i', async (code, expected, message) => {
+    const service = makeService({ plan: vi.fn(async () => { throw new VaultServiceError(code, 'must not be shown'); }) }).service;
+    const harness = makeHarness(service);
+    await expect(runCli(['plan'], harness)).resolves.toBe(expected);
+    expect(harness.stderr).toContain(message);
+    expect(harness.stderr).not.toContain('must not be shown');
   });
 });
 
@@ -413,6 +595,6 @@ describe('CLI platform defaults', () => {
   it('uses APPDATA on Windows and Application Support on macOS', () => {
     expect(getDefaultDataDir('win32', { APPDATA: 'C:\\Users\\test\\AppData\\Roaming' }, 'C:\\Users\\test')).toBe('C:\\Users\\test\\AppData\\Roaming\\r2-vault');
     expect(getDefaultDataDir('darwin', {}, '/Users/test')).toBe('/Users/test/Library/Application Support/r2-vault');
-    expect(resolveDataDir({ apiUrl: undefined, dataDir: undefined, json: false, yes: false, help: false, version: false, verbose: false, open: false, remove: false }, { R2VAULT_HOME: 'D:\\vault' }, 'win32', 'C:\\Users\\test')).toBe('D:\\vault');
+    expect(resolveDataDir({ apiUrl: undefined, dataDir: undefined, json: false, yes: false, help: false, version: false, verbose: false, open: false, ai: false, remove: false }, { R2VAULT_HOME: 'D:\\vault' }, 'win32', 'C:\\Users\\test')).toBe('D:\\vault');
   });
 });

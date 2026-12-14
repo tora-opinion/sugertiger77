@@ -327,3 +327,18 @@ textarea { min-height: 120px; resize: vertical; font-family: var(--font-mono); f
 .inline-link { background: none; border: 0; color: var(--accent); cursor: pointer; padding: 0; font-weight: 500; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 @media (max-width: 520px) { .phrase { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* プラン比較 */
+.plan-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.plan-card { position: relative; display: flex; flex-direction: column; gap: 6px; padding: 18px 18px 16px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); }
+.plan-card.featured { border-color: var(--accent); }
+.plan-card.current { background: var(--accent-soft); border-color: var(--accent); }
+.plan-card h3 { font-size: 16px; font-weight: 700; }
+.plan-price { font-size: 22px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.plan-price small { font-size: 13px; color: var(--muted); }
+.plan-cap { color: var(--accent); font-weight: 700; }
+.plan-card ul { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; line-height: 1.6; flex: 1; }
+.plan-action { margin-top: 12px; min-height: 38px; display: flex; align-items: center; }
+.plan-action .btn { width: 100%; }
+.plan-tag { font-size: 13px; font-weight: 700; color: var(--accent); }
+.plan-flag { position: absolute; top: -10px; right: 14px; padding: 2px 10px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 700; }

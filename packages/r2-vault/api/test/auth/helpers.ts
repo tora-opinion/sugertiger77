@@ -1,3 +1,4 @@
+import { DEFAULT_LLM_MODEL } from 'r2-vault-contracts';
 import type { Env } from '../../src/env.js';
 
 export interface FakeUser {
@@ -6,11 +7,14 @@ export interface FakeUser {
   password_hash: string;
   password_salt: string;
   created_at: string;
-  plan: 'basic' | 'plus' | 'pro' | null;
+  plan: 'free' | 'plus' | 'pro' | 'ultra' | null;
+  ai_addon: number;
   subscription_status: 'none' | 'trialing' | 'active' | 'past_due' | 'canceled';
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
   current_period_end: string | null;
+  ai_budget_period_end: string | null;
+  ai_budget_granted_microusd: number;
   bytes_used: number;
   deletion_started_at: string | null;
   storage_commit_id?: string;
@@ -18,9 +22,10 @@ export interface FakeUser {
 }
 
 export const TEST_PLAN_QUOTA_BYTES = {
-  basic: 100 * 1024 ** 3,
-  plus: 500 * 1024 ** 3,
-  pro: 2 * 1024 ** 4,
+  free: 5 * 1024 ** 3,
+  plus: 100 * 1024 ** 3,
+  pro: 500 * 1024 ** 3,
+  ultra: 2 * 1024 ** 4,
 } as const;
 
 interface FakeAttempt {
@@ -33,6 +38,22 @@ interface FakeObjectUsage {
   object_key: string;
   size: number;
   updated_at: string;
+}
+
+interface FakeLlmUsage {
+  monthly_cost_microusd: number;
+  minute_key: string;
+  minute_count: number;
+  updated_at: number;
+}
+
+interface FakeAiBudgetLedgerRow {
+  user_id: string;
+  invoice_id: string;
+  period_end: string;
+  paid_jpy: number;
+  granted_microusd: number;
+  created_at: string;
 }
 
 export interface FakeMultipartUploadRow {
@@ -104,9 +125,12 @@ export class FakeD1 {
   readonly attempts = new Map<string, FakeAttempt>();
   readonly cronLeases = new Map<string, { holder: string; expiresAt: number }>();
   readonly checkoutLeases = new Map<string, { user_id: string; expires_at: number }>();
+  readonly stripeCustomerLocks = new Map<string, { event_id: string; locked_at: number }>();
   readonly objectUsage = new Map<string, FakeObjectUsage>();
   readonly multipartUploads = new Map<string, FakeMultipartUploadRow>();
-  readonly llmUsage = new Map<string, { month_count: number; monthly_input_chars: number }>();
+  readonly llmUsage = new Map<string, FakeLlmUsage>();
+  readonly aiBudgetLedger = new Map<string, FakeAiBudgetLedgerRow>();
+  readonly syncUsage = new Map<string, number>();
   readonly llmCache = new Set<string>();
   lifecycleSweepState = {
     user_cursor: null as string | null,
@@ -126,18 +150,24 @@ export class FakeD1 {
     const users = copy(this.users);
     const attempts = copy(this.attempts);
     const checkoutLeases = copy(this.checkoutLeases);
+    const stripeCustomerLocks = copy(this.stripeCustomerLocks);
     const objectUsage = copy(this.objectUsage);
     const multipartUploads = copy(this.multipartUploads);
     const llmUsage = copy(this.llmUsage);
+    const aiBudgetLedger = copy(this.aiBudgetLedger);
+    const syncUsage = copy(this.syncUsage);
     try {
       return statements.map((statement) => this.execute(statement.boundSql, statement.boundValues));
     } catch (error) {
       this.replaceMap(this.users, users);
       this.replaceMap(this.attempts, attempts);
       this.replaceMap(this.checkoutLeases, checkoutLeases);
+      this.replaceMap(this.stripeCustomerLocks, stripeCustomerLocks);
       this.replaceMap(this.objectUsage, objectUsage);
       this.replaceMap(this.multipartUploads, multipartUploads);
       this.replaceMap(this.llmUsage, llmUsage);
+      this.replaceMap(this.aiBudgetLedger, aiBudgetLedger);
+      this.replaceMap(this.syncUsage, syncUsage);
       throw error;
     }
   }
@@ -149,11 +179,14 @@ export class FakeD1 {
       password_hash: '00'.repeat(32),
       password_salt: '11'.repeat(16),
       created_at: new Date().toISOString(),
-      plan: 'basic',
+      plan: 'plus',
+      ai_addon: 0,
       subscription_status: 'active',
       stripe_customer_id: null,
       stripe_subscription_id: null,
       current_period_end: null,
+      ai_budget_period_end: null,
+      ai_budget_granted_microusd: 0,
       bytes_used: 0,
       deletion_started_at: null,
       tokens_valid_after: null,
@@ -161,6 +194,19 @@ export class FakeD1 {
     };
     this.users.set(user.id, user);
     return user;
+  }
+
+  syncUsageKey(userId: string, monthKey = new Date().toISOString().slice(0, 7)): string {
+    return `${userId}\0${monthKey}`;
+  }
+
+  syncsUsed(userId: string, monthKey = new Date().toISOString().slice(0, 7)): number {
+    return this.syncUsage.get(this.syncUsageKey(userId, monthKey)) ?? 0;
+  }
+
+  recordSync(userId: string, monthKey = new Date().toISOString().slice(0, 7)): void {
+    const key = this.syncUsageKey(userId, monthKey);
+    this.syncUsage.set(key, (this.syncUsage.get(key) ?? 0) + 1);
   }
 
   execute(sql: string, values: unknown[]): FakeResult {
@@ -192,6 +238,13 @@ export class FakeD1 {
       const attempt = this.attempts.get(String(values[0]));
       return result(attempt ? [{ count: attempt.count, window_started_at: attempt.window_started_at }] : []);
     }
+    const countRegistrations = (lower: unknown, upper: unknown, since: unknown) =>
+      [...this.attempts].filter(([key, attempt]) =>
+        key >= String(lower) && key < String(upper) && attempt.window_started_at > Number(since)).length;
+    if (normalized.startsWith('select count(*) as count from login_attempts')) {
+      const [lower, upper, since] = values;
+      return result([{ count: countRegistrations(lower, upper, since) }]);
+    }
     if (normalized.startsWith('select key from login_attempts')) {
       return result([...this.attempts.keys()].map((key) => ({ key })));
     }
@@ -204,27 +257,41 @@ export class FakeD1 {
         tokens_valid_after: user.tokens_valid_after,
       }] : []);
     }
-    if (normalized.startsWith('select id, plan, subscription_status, stripe_customer_id, current_period_end from users')) {
+    if (normalized.startsWith('select id, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end, ai_budget_period_end, ai_budget_granted_microusd, stripe_subscription_id from users')) {
       const user = normalized.includes('where stripe_customer_id')
         ? [...this.users.values()].find((item) => item.stripe_customer_id === values[0])
         : this.users.get(String(values[0]));
       return result(user ? [{
         id: user.id,
         plan: user.plan,
+        ai_addon: user.ai_addon,
         subscription_status: user.subscription_status,
         stripe_customer_id: user.stripe_customer_id,
         current_period_end: user.current_period_end,
+        ai_budget_period_end: user.ai_budget_period_end,
+        ai_budget_granted_microusd: user.ai_budget_granted_microusd,
+        stripe_subscription_id: user.stripe_subscription_id,
       }] : []);
     }
-    if (normalized.startsWith('select id, email, plan, subscription_status, bytes_used from users')) {
+    if (normalized.startsWith('select id, email, plan, ai_addon, subscription_status, stripe_customer_id, current_period_end, ai_budget_period_end, ai_budget_granted_microusd, bytes_used from users')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{
         id: user.id,
         email: user.email,
         plan: user.plan,
+        ai_addon: user.ai_addon,
         subscription_status: user.subscription_status,
+        stripe_customer_id: user.stripe_customer_id,
+        current_period_end: user.current_period_end,
+        ai_budget_period_end: user.ai_budget_period_end,
+        ai_budget_granted_microusd: user.ai_budget_granted_microusd,
         bytes_used: user.bytes_used,
       }] : []);
+    }
+    if (normalized.startsWith('select sync_count from sync_usage where user_id = ?')) {
+      const userId = String(values[0]);
+      const count = this.syncsUsed(userId);
+      return result(count > 0 ? [{ sync_count: count }] : []);
     }
     if (normalized.startsWith('select id, plan, subscription_status, bytes_used, deletion_started_at from users')) {
       const user = this.users.get(String(values[0]));
@@ -267,10 +334,28 @@ export class FakeD1 {
       return result(user ? [{ email: user.email }] : []);
     }
     if (normalized.startsWith('insert into checkout_in_progress')) {
-      const [leaseId, expiresAt, userId] = values;
+      const [leaseId, expiresAt, userId, now] = values;
       const user = this.users.get(String(userId));
       if (!user || user.deletion_started_at !== null) return result();
+      if (normalized.includes('coalesce(stripe_subscription_id') && user.stripe_subscription_id &&
+          ['active', 'trialing', 'past_due'].includes(user.subscription_status)) {
+        return result();
+      }
+      if ([...this.checkoutLeases.values()].some((lease) =>
+        lease.user_id === userId && lease.expires_at > Number(now))) return result();
       this.checkoutLeases.set(String(leaseId), { user_id: user.id, expires_at: Number(expiresAt) });
+      return result([], 1);
+    }
+    if (normalized.startsWith('update checkout_in_progress set expires_at')) {
+      const [expiresAt, userId, leaseId, now] = values;
+      const user = this.users.get(String(userId));
+      const lease = this.checkoutLeases.get(String(leaseId));
+      if (!lease || lease.user_id !== userId || lease.expires_at <= Number(now) ||
+        !user || user.deletion_started_at !== null ||
+        (user.stripe_subscription_id && ['active', 'trialing', 'past_due'].includes(user.subscription_status))) {
+        return result();
+      }
+      lease.expires_at = Number(expiresAt);
       return result([], 1);
     }
     if (normalized.startsWith('select 1 as in_progress from checkout_in_progress')) {
@@ -287,6 +372,32 @@ export class FakeD1 {
       }
       return result([], changes);
     }
+    if (normalized.startsWith('insert into stripe_customer_locks')) {
+      const [customerId, eventId, now, cutoff] = values;
+      const lock = this.stripeCustomerLocks.get(String(customerId));
+      if (lock && lock.event_id !== eventId && lock.locked_at >= Number(cutoff)) return result();
+      this.stripeCustomerLocks.set(String(customerId), { event_id: String(eventId), locked_at: Number(now) });
+      return result([], 1);
+    }
+    if (normalized.startsWith('delete from stripe_customer_locks where event_id')) {
+      let changes = 0;
+      for (const [id, lock] of this.stripeCustomerLocks) {
+        if (lock.event_id === values[0] && this.stripeCustomerLocks.delete(id)) changes++;
+      }
+      return result([], changes);
+    }
+    if (normalized.startsWith('select 1 as ready from users where') ||
+        normalized.startsWith('update users set ai_addon = ?7')) {
+      const [userId, subscriptionId, customerId, plan, leaseId, now, enabled] = values;
+      const user = this.users.get(String(userId));
+      const lease = this.checkoutLeases.get(String(leaseId));
+      if (!user || user.stripe_subscription_id !== subscriptionId || user.stripe_customer_id !== customerId ||
+          user.plan !== plan || user.deletion_started_at !== null || !['active', 'trialing'].includes(user.subscription_status) ||
+          !lease || lease.user_id !== userId || lease.expires_at <= Number(now)) return result();
+      if (normalized.startsWith('select')) return result([{ ready: 1 }]);
+      user.ai_addon = Number(enabled);
+      return result([], 1);
+    }
     if (normalized.startsWith('select stripe_customer_id, stripe_subscription_id from users where id')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{
@@ -297,6 +408,41 @@ export class FakeD1 {
     if (normalized.startsWith('select stripe_subscription_id from users where id')) {
       const user = this.users.get(String(values[0]));
       return result(user ? [{ stripe_subscription_id: user.stripe_subscription_id }] : []);
+    }
+    if (normalized.startsWith('insert into ai_budget_ledger')) {
+      const [lineId, userId, invoiceId, periodEnd, paidJpy, grantedMicroUsd, createdAt] = values.map(String);
+      if (!this.users.has(userId!) || this.aiBudgetLedger.has(lineId!)) return result();
+      this.aiBudgetLedger.set(lineId!, {
+        user_id: userId!,
+        invoice_id: invoiceId!,
+        period_end: periodEnd!,
+        paid_jpy: Number(paidJpy),
+        granted_microusd: Number(grantedMicroUsd),
+        created_at: createdAt!,
+      });
+      return result([], 1);
+    }
+    if (normalized.startsWith('update users set ai_budget_period_end = case')) {
+      const [userId, cap] = values;
+      const user = this.users.get(String(userId));
+      if (!user || user.deletion_started_at !== null) return result();
+      const rows = [...this.aiBudgetLedger.values()].filter((row) =>
+        row.user_id === user.id && row.period_end === user.current_period_end);
+      if (rows.length > 0 && user.current_period_end !== null) {
+        user.ai_budget_period_end = user.current_period_end;
+        user.ai_budget_granted_microusd = Math.min(
+          rows.reduce((sum, row) => sum + row.granted_microusd, 0),
+          Number(cap),
+        );
+      }
+      return result([], 1);
+    }
+    if (normalized.startsWith('delete from ai_budget_ledger where user_id =')) {
+      let changes = 0;
+      for (const [lineId, row] of this.aiBudgetLedger) {
+        if (row.user_id === values[0] && this.aiBudgetLedger.delete(lineId)) changes++;
+      }
+      return result([], changes);
     }
     if (normalized.startsWith('select id from users where id')) {
       const user = this.users.get(String(values[0]));
@@ -432,6 +578,9 @@ export class FakeD1 {
     }
     if (normalized.startsWith('insert into users')) {
       const [id, email, passwordHash, passwordSalt, createdAt] = values.map(String);
+      const [, , , , , lower, upper, since, max] = values;
+      if (normalized.includes('select count(*) as count from login_attempts') &&
+        countRegistrations(lower, upper, since) >= Number(max)) return result();
       if ([...this.users.values()].some((user) => user.email === email)) {
         throw new Error('UNIQUE constraint failed: users.email');
       }
@@ -441,11 +590,14 @@ export class FakeD1 {
         password_hash: passwordHash,
         password_salt: passwordSalt,
         created_at: createdAt,
-        plan: null,
-        subscription_status: 'none',
+        plan: 'free',
+        ai_addon: 0,
+        subscription_status: 'active',
         stripe_customer_id: null,
         stripe_subscription_id: null,
         current_period_end: null,
+        ai_budget_period_end: null,
+        ai_budget_granted_microusd: 0,
         bytes_used: 0,
         deletion_started_at: null,
         tokens_valid_after: null,
@@ -453,6 +605,12 @@ export class FakeD1 {
       return result([], 1);
     }
     if (normalized.startsWith('insert into login_attempts')) {
+      if (normalized.includes('where exists (select 1 from users')) {
+        const [key, now, userId] = values;
+        if (!this.users.has(String(userId))) return result();
+        this.attempts.set(String(key), { count: 1, window_started_at: Number(now) });
+        return result([], 1);
+      }
       const [keyValue, insertedAt, resetAt, windowCheckAt, resetStartedAt] = values;
       const key = String(keyValue);
       const now = Number(insertedAt);
@@ -470,6 +628,9 @@ export class FakeD1 {
       const cutoff = Number(values[0]);
       let changes = 0;
       for (const [key, attempt] of this.attempts) {
+        const isRegistration = key >= 'register:' && key < 'register;';
+        if (normalized.includes("and key >= 'register:'") && !isRegistration) continue;
+        if (values.length > 1 && isRegistration && attempt.window_started_at > Number(values[1])) continue;
         if (attempt.window_started_at <= cutoff) {
           this.attempts.delete(key);
           changes += 1;
@@ -478,7 +639,12 @@ export class FakeD1 {
       return result([], changes);
     }
     if (normalized.startsWith('delete from llm_usage where user_id')) {
-      return result([], Number(this.llmUsage.delete(String(values[0]))));
+      const prefix = `${String(values[0])}\0`;
+      let changes = 0;
+      for (const key of this.llmUsage.keys()) {
+        if (key.startsWith(prefix) && this.llmUsage.delete(key)) changes += 1;
+      }
+      return result([], changes);
     }
     if (normalized.startsWith('delete from llm_cache where cache_key like')) {
       const prefix = String(values[0]).replace(/%$/, '');
@@ -565,6 +731,12 @@ export class FakeD1 {
         for (const [uploadId, upload] of this.multipartUploads) {
           if (upload.user_id === id) this.multipartUploads.delete(uploadId);
         }
+        for (const key of this.syncUsage.keys()) {
+          if (key.startsWith(`${id}\0`)) this.syncUsage.delete(key);
+        }
+        for (const [lineId, row] of this.aiBudgetLedger) {
+          if (row.user_id === id) this.aiBudgetLedger.delete(lineId);
+        }
       }
       return result([], Number(changed));
     }
@@ -592,6 +764,29 @@ export class FakeD1 {
       user.password_salt = passwordSalt;
       return result([], 1);
     }
+    if (normalized.startsWith('update users set plan = coalesce(?1, plan)')) {
+      const [plan, status, subscriptionId, customerId, periodEnd, aiAddon, userId, expectedId, budgetCap] = values;
+      const user = this.users.get(String(userId));
+      if (!user || user.deletion_started_at !== null || user.stripe_subscription_id !== expectedId) return result();
+      if (plan !== null) user.plan = plan as FakeUser['plan'];
+      user.subscription_status = status as FakeUser['subscription_status'];
+      user.stripe_subscription_id = subscriptionId as string | null;
+      if (customerId !== null && (subscriptionId !== null || user.stripe_customer_id === null)) {
+        user.stripe_customer_id = String(customerId);
+      }
+      user.current_period_end = periodEnd as string | null;
+      if (aiAddon !== null) user.ai_addon = Number(aiAddon);
+      const ledgerRows = user.current_period_end === null ? [] : [...this.aiBudgetLedger.values()]
+        .filter((row) => row.user_id === user.id && row.period_end === user.current_period_end);
+      if (ledgerRows.length > 0) {
+        user.ai_budget_period_end = user.current_period_end;
+        user.ai_budget_granted_microusd = Math.min(
+          ledgerRows.reduce((sum, row) => sum + row.granted_microusd, 0),
+          Number(budgetCap),
+        );
+      }
+      return result([], 1);
+    }
     if (normalized.startsWith('update users set ')) {
       const match = normalized.match(/^update users set (.+) where id = \?$/);
       if (!match) throw new Error(`unsupported fake SQL: ${normalized}`);
@@ -601,6 +796,7 @@ export class FakeD1 {
       if (!user) return result();
       const columnMap: Record<string, keyof FakeUser> = {
         plan: 'plan',
+        ai_addon: 'ai_addon',
         subscription_status: 'subscription_status',
         stripe_customer_id: 'stripe_customer_id',
         stripe_subscription_id: 'stripe_subscription_id',
@@ -777,11 +973,10 @@ export function makeEnv(): { env: Env; db: FakeD1; bucket: FakeBucket } {
     R2_ACCOUNT_ID: 'abc123def456',
     R2_BUCKET_NAME: 'test-vault',
     APP_URL: 'https://app.example.test',
-    LLM_MODEL: 'test-model',
-    LLM_MONTHLY_CALL_LIMIT: '100',
-    STRIPE_PRICE_BASIC: 'price-basic',
+    LLM_MODEL: DEFAULT_LLM_MODEL,
     STRIPE_PRICE_PLUS: 'price-plus',
     STRIPE_PRICE_PRO: 'price-pro',
+    STRIPE_PRICE_ULTRA: 'price-ultra',
   };
   return { env: env as unknown as Env, db, bucket };
 }

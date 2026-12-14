@@ -14,10 +14,14 @@ export interface Env {
   // vars
   R2_ACCOUNT_ID: string;
   R2_BUCKET_NAME: string;
+  DOWNLOAD_MODE?: string;
   APP_URL: string;
   LLM_MODEL: string;
-  LLM_MONTHLY_CALL_LIMIT: string;
-  STRIPE_PRICE_BASIC: string;
   STRIPE_PRICE_PLUS: string;
   STRIPE_PRICE_PRO: string;
+  STRIPE_PRICE_ULTRA: string;
+  STRIPE_PRICE_AI?: string;
+  STRIPE_LEGACY_PRICE_MAP?: string;
+  /** 販売を切り替えた後も、既存契約の旧 AI Price を識別するためのカンマ区切り一覧（任意） */
+  STRIPE_LEGACY_PRICE_AI?: string;
 }

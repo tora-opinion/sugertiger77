@@ -71,6 +71,20 @@ describe('createMemoryStateStore', () => {
     output.updatedAt = 'changed';
     expect(await store.load()).toEqual(makeState('b', 'y'));
   });
+
+  it('round-trips an unpublished manifest staging key and pending publication', async () => {
+    const store = createMemoryStateStore();
+    const stagingKey = 'manifest-abcdefghijklmnop.enc';
+    const state: SyncState = {
+      ...makeState(),
+      unpublishedUploads: [[stagingKey, null]],
+      pendingManifest: { stagingKey, baseVersion: 0, deletionEpoch: 0, planFingerprint: '0'.repeat(64) },
+    };
+
+    await store.save(state);
+
+    expect(await store.load()).toEqual(state);
+  });
 });
 
 describe('createFileStateStore', () => {

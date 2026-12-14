@@ -1,10 +1,15 @@
 import {
-  PLAN_QUOTA_BYTES,
+  DEFAULT_LLM_MODEL,
+  PLAN_IDS,
+  effectiveLlmModel,
   isSubscriptionUsable,
+  llmModelPriceUsdPerMillionTokens,
+  llmMonthlyBudgetMicroUsd,
   type ApiErrorCode,
   type AuthedUser,
   type LlmClassifyItem,
   type LlmClassifyResponse,
+  type PlanId,
   type SubscriptionRecord,
   type SubscriptionStore,
 } from 'r2-vault-contracts';
@@ -14,14 +19,23 @@ import type { Env } from '../env.js';
 
 const LLM_PATH = '/v1/llm/classify';
 const OPENAI_RESPONSES_URL = 'https://api.openai.com/v1/responses';
-const DEFAULT_LLM_MODEL = 'gpt-6-luna';
 const UPSTREAM_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_TOKENS = 8_000;
 const REASONING_EFFORT = 'low' as const;
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
+
+function priceTenthsMicroUsdPerToken(model: string): { input: number; output: number } | null {
+  const price = llmModelPriceUsdPerMillionTokens(model);
+  if (!price) return null;
+  return {
+    input: Math.round(price.input * 10),
+    output: Math.round(price.output * 10),
+  };
+}
+/** One UTF-8 byte per estimated token is deliberately conservative; ceil the estimate. */
+const INPUT_BYTES_PER_ESTIMATED_TOKEN = 1;
 export const MAX_REQUEST_BODY_BYTES = 1_024 * 1_024;
 export const MAX_REQUEST_INPUT_CHARS = 60_000;
-export const MONTHLY_INPUT_CHAR_BUDGET = 20_000_000;
 export const LLM_PROMPT_VERSION = 'backup-classifier-v1';
 
 /** Fixed invocation limit because Env has no minute-limit variable. */
@@ -44,20 +58,28 @@ export interface LlmCacheStore {
   put(cacheKey: string, entry: LlmCacheEntry): Promise<void>;
 }
 
-export type UsageReservation = 'ok' | 'monthly' | 'input_budget' | 'minute';
+export type UsageReservation = 'ok' | 'budget' | 'minute' | 'inactive' | 'plan' | 'plan_changed';
 
 export interface LlmUsageStore {
-  /** Reserve one upstream invocation and its input characters atomically at the store boundary. */
+  /** Atomically reserve the maximum request cost and consume one minute-rate slot. */
   reserve(input: {
     userId: string;
     monthKey: string;
     minuteKey: string;
-    monthlyLimit: number;
-    inputChars: number;
-    monthlyInputBudget: number;
+    plan: PlanId;
+    aiAddon: boolean;
+    reservationCostMicroUsd: number;
     minuteLimit: number;
     now: number;
   }): Promise<UsageReservation>;
+  /** Replace this request's reservation with its measured cost in the reserved month. */
+  settle(input: {
+    userId: string;
+    monthKey: string;
+    reservedCostMicroUsd: number;
+    actualCostMicroUsd: number;
+    now: number;
+  }): Promise<void>;
 }
 
 export interface LlmHandlerDeps {
@@ -137,10 +159,24 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
     }
     if (
       !subscription ||
-      !isSubscriptionUsable(subscription.status) ||
-      !isPlanId(subscription.plan)
+      !isSubscriptionUsable(subscription.status)
     ) {
       return errorResponse('subscription_inactive', 'Subscription inactive', 402);
+    }
+    if (!isPlanId(subscription.plan)) {
+      return errorResponse('plan_not_allowed', 'Plan does not allow AI classification', 403);
+    }
+    const monthlyBudgetMicroUsd = llmMonthlyBudgetMicroUsd(subscription.plan, subscription.aiAddon);
+    if (!Number.isSafeInteger(monthlyBudgetMicroUsd) || monthlyBudgetMicroUsd <= 0) {
+      return errorResponse('plan_not_allowed', 'Plan does not allow AI classification', 403);
+    }
+    const model = effectiveLlmModel(env.LLM_MODEL);
+    if (llmModelPriceUsdPerMillionTokens(model) === null) {
+      console.warn('llm_model_unpriced');
+      return errorResponse('internal', 'Classification unavailable', 503);
+    }
+    if (!env.OPENAI_API_KEY?.trim()) {
+      return errorResponse('internal', 'Classification unavailable', 503);
     }
 
     const parsedBody = await readRequestBody(req);
@@ -162,7 +198,11 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
       return jsonResponse({ results: [] }, 200);
     }
 
-    const model = effectiveModel(env.LLM_MODEL);
+    const billingPeriodKey = subscription.currentPeriodEnd;
+    const billingPeriodEndMs = billingPeriodKey === null ? Number.NaN : Date.parse(billingPeriodKey);
+    if (billingPeriodKey === null || !Number.isFinite(billingPeriodEndMs) || billingPeriodEndMs <= now) {
+      return errorResponse('llm_budget_exceeded', 'LLM budget exceeded', 429);
+    }
 
     let cacheHits: CacheHit[];
     let uncachedItems: Array<LlmClassifyItem & { index: number }>;
@@ -196,44 +236,74 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
       return jsonResponse(buildResponse(validation.value.items, cacheHits, []), 200);
     }
 
-    const monthlyLimit = parsePositiveInteger(env.LLM_MONTHLY_CALL_LIMIT);
-    if (monthlyLimit === null || !Number.isSafeInteger(minuteLimit) || minuteLimit <= 0) {
-      return errorResponse('llm_budget_exceeded', 'LLM budget exceeded', 429);
+    const upstreamRequestBody = buildOpenAIRequestBody(model, uncachedItems);
+    const reservationCostMicroUsd = estimateMaximumRequestCostMicroUsd(upstreamRequestBody, model);
+    if (!Number.isSafeInteger(minuteLimit) || minuteLimit <= 0) {
+      return errorResponse('rate_limited', 'Rate limit exceeded', 429);
     }
 
-    const inputChars = inputCharacterCount(uncachedItems);
-
+    const reservedAt = new Date(readClock(deps.clock));
+    if (!Number.isFinite(reservedAt.getTime())) {
+      return errorResponse('internal', 'Internal error', 500);
+    }
+    const reservationIso = reservedAt.toISOString();
+    const monthKey = billingPeriodKey;
     let reservation: UsageReservation;
     try {
-      reservation = await reserveUsage(
-        deps.usageStore,
-        user.userId,
-        now,
-        monthlyLimit,
+      reservation = await deps.usageStore.reserve({
+        userId: user.userId,
+        monthKey,
+        minuteKey: `${reservationIso.slice(0, 16)}Z`,
+        plan: subscription.plan,
+        aiAddon: subscription.aiAddon,
         minuteLimit,
-        inputChars,
-      );
+        reservationCostMicroUsd,
+        now: reservedAt.getTime(),
+      });
     } catch {
       return errorResponse('internal', 'Internal error', 500);
     }
-    if (reservation === 'monthly') {
-      return errorResponse('llm_budget_exceeded', 'LLM budget exceeded', 429);
+    if (reservation === 'inactive') {
+      return errorResponse('subscription_inactive', 'Subscription inactive', 402);
     }
-    if (reservation === 'input_budget') {
+    if (reservation === 'plan' || reservation === 'plan_changed') {
+      const message = reservation === 'plan_changed'
+        ? 'Plan changed during the request. Try again with the current plan.'
+        : 'Plan does not allow AI classification';
+      return errorResponse('plan_not_allowed', message, 403);
+    }
+    if (reservation === 'budget') {
       return errorResponse('llm_budget_exceeded', 'LLM budget exceeded', 429);
     }
     if (reservation === 'minute') {
       return errorResponse('rate_limited', 'Rate limit exceeded', 429);
     }
 
-    const upstreamResults = await classifyWithOpenAI(
+    const upstream = await classifyWithOpenAI(
       deps.fetch,
       env,
+      upstreamRequestBody,
+      uncachedItems.map((item) => item.index),
+      reservationCostMicroUsd,
       model,
-      uncachedItems,
     );
 
-    if (upstreamResults.length > 0) {
+    const actualCostMicroUsd = upstream.actualCostMicroUsd;
+    if (actualCostMicroUsd !== null && actualCostMicroUsd !== reservationCostMicroUsd) {
+      try {
+        await deps.usageStore.settle({
+          userId: user.userId,
+          monthKey,
+          reservedCostMicroUsd: reservationCostMicroUsd,
+          actualCostMicroUsd,
+          now: reservedAt.getTime(),
+        });
+      } catch {
+        console.warn('llm_usage_settlement_failed');
+      }
+    }
+
+    if (upstream.results.length > 0) {
       try {
         await cacheValidatedResults(
           deps.cacheStore,
@@ -242,7 +312,7 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
           model,
           validation.value.items,
           uncachedItems,
-          upstreamResults,
+          upstream.results,
           now,
         );
       } catch {
@@ -252,7 +322,7 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
     }
 
     return jsonResponse(
-      buildResponse(validation.value.items, cacheHits, upstreamResults),
+      buildResponse(validation.value.items, cacheHits, upstream.results),
       200,
     );
   };
@@ -271,7 +341,6 @@ export async function handleLlm(
   if (req.method !== 'POST') {
     return errorResponse('invalid_request', 'Method not allowed', 405);
   }
-
   const handler = createLlmHandler({
     authenticate,
     subscriptionStore: createSubscriptionStore(env),
@@ -347,73 +416,130 @@ export class D1LlmCacheStore implements LlmCacheStore {
 export class D1LlmUsageStore implements LlmUsageStore {
   public constructor(private readonly db: D1Database) {}
 
-  public async reserve(input: {
-    userId: string;
-    monthKey: string;
-    minuteKey: string;
-    monthlyLimit: number;
-    inputChars: number;
-    monthlyInputBudget: number;
-    minuteLimit: number;
-    now: number;
-  }): Promise<UsageReservation> {
-    if (!Number.isSafeInteger(input.inputChars) || input.inputChars < 0) {
-      throw new RangeError('invalid LLM input character count');
-    }
-    if (input.inputChars > input.monthlyInputBudget) return 'input_budget';
-    if (!Number.isSafeInteger(input.monthlyLimit) || input.monthlyLimit < 1) return 'monthly';
+  public async reserve(input: Parameters<LlmUsageStore['reserve']>[0]): Promise<UsageReservation> {
+    const budget = llmMonthlyBudgetMicroUsd(input.plan, input.aiAddon);
+    if (
+      !Number.isSafeInteger(input.reservationCostMicroUsd) ||
+      input.reservationCostMicroUsd < 0
+    ) return 'budget';
     if (!Number.isSafeInteger(input.minuteLimit) || input.minuteLimit < 1) return 'minute';
+    if (!Number.isFinite(input.now)) return 'budget';
+    const nowIso = new Date(input.now).toISOString();
     const row = await this.db
       .prepare(
         `INSERT INTO llm_usage
-           (user_id, month_key, month_count, monthly_input_chars, minute_key, minute_count, updated_at)
-         VALUES (?1, ?2, 1, ?3, ?4, 1, ?5)
+           (user_id, month_key, month_count, monthly_input_chars, minute_key, minute_count, updated_at, monthly_cost_microusd)
+         SELECT users.id, ?2, 0, 0, ?3, 1, ?4, ?5 FROM users
+         WHERE users.id = ?1 AND users.plan = ?8 AND users.ai_addon = ?9
+           AND users.subscription_status IN ('active', 'trialing') AND users.deletion_started_at IS NULL
+           AND users.ai_budget_period_end = ?2 AND users.ai_budget_period_end > ?10
+           AND ?5 <= MIN(users.ai_budget_granted_microusd, ?6)
+           AND NOT EXISTS (SELECT 1 FROM llm_usage WHERE user_id = ?1 AND month_key > ?2)
          ON CONFLICT(user_id, month_key) DO UPDATE SET
-           month_count = llm_usage.month_count + 1,
-           monthly_input_chars = llm_usage.monthly_input_chars + excluded.monthly_input_chars,
+           monthly_cost_microusd = llm_usage.monthly_cost_microusd + excluded.monthly_cost_microusd,
            minute_key = excluded.minute_key,
            minute_count = CASE
              WHEN llm_usage.minute_key = excluded.minute_key
              THEN llm_usage.minute_count + 1
              ELSE 1
            END,
-           updated_at = excluded.updated_at
-         WHERE llm_usage.month_count < ?6
-           AND llm_usage.monthly_input_chars + excluded.monthly_input_chars <= ?7
-           AND (
-             llm_usage.minute_key <> excluded.minute_key
-             OR llm_usage.minute_count < ?8
+           updated_at = MAX(llm_usage.updated_at, excluded.updated_at)
+         WHERE llm_usage.monthly_cost_microusd + excluded.monthly_cost_microusd <= (
+             SELECT MIN(users.ai_budget_granted_microusd, ?6) FROM users
+             WHERE users.id = ?1 AND users.ai_budget_period_end = ?2 AND users.ai_budget_period_end > ?10
            )
-         RETURNING month_count, monthly_input_chars, minute_count`,
+           AND (
+             llm_usage.minute_key < excluded.minute_key
+             OR (llm_usage.minute_key = excluded.minute_key AND llm_usage.minute_count < ?7)
+           )
+         RETURNING monthly_cost_microusd, minute_count`,
       )
       .bind(
         input.userId,
         input.monthKey,
-        input.inputChars,
         input.minuteKey,
         input.now,
-        input.monthlyLimit,
-        input.monthlyInputBudget,
+        input.reservationCostMicroUsd,
+        budget,
         input.minuteLimit,
+        input.plan,
+        input.aiAddon ? 1 : 0,
+        nowIso,
       )
-      .first<{ month_count: number; monthly_input_chars: number; minute_count: number }>();
+      .first<{ monthly_cost_microusd: number; minute_count: number }>();
     if (row) return 'ok';
 
     // The failed reservation did not mutate either counter. This read only
     // classifies the already-rejected request for the contract response.
     const current = await this.db
       .prepare(
-        `SELECT month_count, monthly_input_chars, minute_key, minute_count
-         FROM llm_usage
-         WHERE user_id = ?1 AND month_key = ?2`,
+        `SELECT users.plan, users.subscription_status, users.deletion_started_at, users.ai_addon,
+                users.ai_budget_period_end, users.ai_budget_granted_microusd,
+                COALESCE(llm_usage.monthly_cost_microusd, 0) AS monthly_cost_microusd
+         FROM users
+         LEFT JOIN llm_usage ON llm_usage.user_id = users.id AND llm_usage.month_key = ?2
+         WHERE users.id = ?1`,
       )
       .bind(input.userId, input.monthKey)
-      .first<{ month_count: number; monthly_input_chars: number; minute_key: string; minute_count: number }>();
-    if (current && current.month_count >= input.monthlyLimit) return 'monthly';
-    if (current && current.monthly_input_chars + input.inputChars > input.monthlyInputBudget) {
-      return 'input_budget';
+      .first<{
+        plan: string | null;
+        subscription_status: SubscriptionRecord['status'];
+        deletion_started_at: string | null;
+        ai_addon: number;
+        ai_budget_period_end: string | null;
+        ai_budget_granted_microusd: number;
+        monthly_cost_microusd: number;
+      }>();
+    if (!current || current.deletion_started_at !== null || !isSubscriptionUsable(current.subscription_status)) {
+      return 'inactive';
     }
+    const aiAddon = current.ai_addon === 1;
+    if (!isPlanId(current.plan) || llmMonthlyBudgetMicroUsd(current.plan, aiAddon) <= 0) return 'plan';
+    if (current.plan !== input.plan || aiAddon !== input.aiAddon) return 'plan_changed';
+    const grantedBudget = Number.isSafeInteger(current.ai_budget_granted_microusd)
+      ? Math.min(current.ai_budget_granted_microusd, budget)
+      : 0;
+    if (
+      current.ai_budget_period_end !== input.monthKey ||
+      current.ai_budget_period_end === null ||
+      current.ai_budget_period_end <= nowIso ||
+      current.monthly_cost_microusd + input.reservationCostMicroUsd > grantedBudget
+    ) return 'budget';
     return 'minute';
+  }
+
+  public async settle(input: {
+    userId: string;
+    monthKey: string;
+    reservedCostMicroUsd: number;
+    actualCostMicroUsd: number;
+    now: number;
+  }): Promise<void> {
+    if (
+      !Number.isSafeInteger(input.reservedCostMicroUsd) || input.reservedCostMicroUsd < 0 ||
+      !Number.isSafeInteger(input.actualCostMicroUsd) || input.actualCostMicroUsd <= 0 ||
+      input.actualCostMicroUsd > input.reservedCostMicroUsd
+    ) {
+      throw new RangeError('invalid LLM cost settlement');
+    }
+    const result = await this.db
+      .prepare(
+        `UPDATE llm_usage
+         SET monthly_cost_microusd = monthly_cost_microusd - ?3 + ?4,
+             updated_at = MAX(updated_at, ?5)
+         WHERE user_id = ?1
+           AND month_key = ?2
+           AND monthly_cost_microusd >= ?3`,
+      )
+      .bind(
+        input.userId,
+        input.monthKey,
+        input.reservedCostMicroUsd,
+        input.actualCostMicroUsd,
+        input.now,
+      )
+      .run();
+    if (result.meta.changes !== 1) throw new Error('LLM usage settlement did not update exactly one row');
   }
 }
 
@@ -497,35 +623,76 @@ function validateRequest(
   return { ok: true, value: { items } };
 }
 
-async function reserveUsage(
-  usageStore: LlmUsageStore,
-  userId: string,
-  now: number,
-  monthlyLimit: number,
-  minuteLimit: number,
-  inputChars: number,
-): Promise<UsageReservation> {
-  const date = new Date(now);
-  return usageStore.reserve({
-    userId,
-    monthKey: `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}`,
-    minuteKey: `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(
-      date.getUTCDate(),
-    )}T${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}Z`,
-    monthlyLimit,
-    inputChars,
-    monthlyInputBudget: MONTHLY_INPUT_CHAR_BUDGET,
-    minuteLimit,
-    now,
+function buildOpenAIRequestBody(
+  model: string,
+  items: Array<LlmClassifyItem & { index: number }>,
+): string {
+  return JSON.stringify({
+    model,
+    instructions: SYSTEM_PROMPT,
+    input: JSON.stringify({
+      items: items.map(({ index, ext, size, parentDir }) => ({
+        index,
+        ext,
+        size,
+        parentDir,
+      })),
+    }),
+    reasoning: { effort: REASONING_EFFORT },
+    text: {
+      format: {
+        type: 'json_schema',
+        name: 'classification',
+        schema: CLASSIFICATION_SCHEMA,
+        strict: true,
+      },
+    },
+    max_output_tokens: MAX_OUTPUT_TOKENS,
+    store: false,
   });
+}
+
+/**
+ * The request body includes the prompt, projected metadata, and output schema.
+ * Counting each UTF-8 byte as one input token and rounding up is a deliberately
+ * high estimate. Costs use tenths of a microUSD/token and round up once to a
+ * whole microUSD so fractional microdollars are never undercounted.
+ */
+export function estimateMaximumRequestCostMicroUsd(requestBody: string, model = DEFAULT_LLM_MODEL): number {
+  const inputBytes = new TextEncoder().encode(requestBody).byteLength;
+  const inputTokens = Math.ceil(inputBytes / INPUT_BYTES_PER_ESTIMATED_TOKEN);
+  return calculateCostMicroUsd(inputTokens, MAX_OUTPUT_TOKENS, model);
+}
+
+export function minimumClassifyReservationCostMicroUsd(model = DEFAULT_LLM_MODEL): number {
+  return estimateMaximumRequestCostMicroUsd(buildOpenAIRequestBody(model, [
+    { index: 0, ext: '', size: 0, parentDir: '~' },
+  ]), model);
+}
+
+function costTenthsMicroUsd(inputTokens: number, outputTokens: number, model: string): number {
+  const price = priceTenthsMicroUsdPerToken(model);
+  if (price === null) throw new RangeError('LLM model has no price table entry');
+  return inputTokens * price.input + outputTokens * price.output;
+}
+
+function calculateCostMicroUsd(inputTokens: number, outputTokens: number, model: string): number {
+  return Math.ceil(costTenthsMicroUsd(inputTokens, outputTokens, model) / 10);
+}
+
+interface UpstreamClassification {
+  results: ValidatedModelResult[];
+  actualCostMicroUsd: number | null;
 }
 
 async function classifyWithOpenAI(
   fetchImpl: FetchFunction,
   env: Env,
+  requestBody: string,
+  requestedIndexes: number[],
+  reservationCostMicroUsd: number,
   model: string,
-  items: Array<LlmClassifyItem & { index: number }>,
-): Promise<ValidatedModelResult[]> {
+): Promise<UpstreamClassification> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
   try {
@@ -535,34 +702,12 @@ async function classifyWithOpenAI(
         Authorization: `Bearer ${env.OPENAI_API_KEY}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({
-        model,
-        instructions: SYSTEM_PROMPT,
-        input: JSON.stringify({
-          items: items.map(({ index, ext, size, parentDir }) => ({
-            index,
-            ext,
-            size,
-            parentDir,
-          })),
-        }),
-        reasoning: { effort: REASONING_EFFORT },
-        text: {
-          format: {
-            type: 'json_schema',
-            name: 'classification',
-            schema: CLASSIFICATION_SCHEMA,
-            strict: true,
-          },
-        },
-        max_output_tokens: MAX_OUTPUT_TOKENS,
-        store: false,
-      }),
+      body: requestBody,
       signal: controller.signal,
     });
     if (!response.ok) {
       console.warn('llm_upstream_http_error');
-      return [];
+      return { results: [], actualCostMicroUsd: null };
     }
 
     let upstreamBody: unknown;
@@ -570,21 +715,25 @@ async function classifyWithOpenAI(
       upstreamBody = await response.json() as unknown;
     } catch {
       console.warn('llm_upstream_invalid_response');
-      return [];
+      return { results: [], actualCostMicroUsd: null };
     }
 
+    const actualCostMicroUsd = parseOpenAIUsageCost(upstreamBody, reservationCostMicroUsd, model);
+    if (actualCostMicroUsd === null && isRecord(upstreamBody) && upstreamBody.usage !== undefined) {
+      console.warn('llm_upstream_invalid_usage');
+    }
     const parsed = parseOpenAIResults(
       upstreamBody,
-      new Set(items.map((item) => item.index)),
+      new Set(requestedIndexes),
     );
     if (parsed === null) {
       console.warn('llm_upstream_invalid_response');
-      return [];
+      return { results: [], actualCostMicroUsd };
     }
-    return parsed;
+    return { results: parsed, actualCostMicroUsd };
   } catch {
     console.warn('llm_upstream_request_failed');
-    return [];
+    return { results: [], actualCostMicroUsd: null };
   } finally {
     clearTimeout(timeoutId);
   }
@@ -702,6 +851,24 @@ function parseOpenAIResults(
   return results;
 }
 
+function parseOpenAIUsageCost(value: unknown, reservationCostMicroUsd: number, model: string): number | null {
+  if (!isRecord(value) || !isRecord(value.usage)) return null;
+  const { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens } = value.usage;
+  if (
+    typeof inputTokens !== 'number' || !Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
+    typeof outputTokens !== 'number' || !Number.isSafeInteger(outputTokens) ||
+    outputTokens < 0 || outputTokens > MAX_OUTPUT_TOKENS ||
+    typeof totalTokens !== 'number' || !Number.isSafeInteger(totalTokens) ||
+    totalTokens <= 0 || totalTokens !== inputTokens + outputTokens
+  ) {
+    return null;
+  }
+  const cost = costTenthsMicroUsd(inputTokens, outputTokens, model);
+  if (!Number.isSafeInteger(cost)) return null;
+  const actualCostMicroUsd = Math.ceil(cost / 10);
+  return actualCostMicroUsd <= reservationCostMicroUsd ? actualCostMicroUsd : null;
+}
+
 function buildResponse(
   items: LlmClassifyItem[],
   cacheHits: CacheHit[],
@@ -745,16 +912,6 @@ async function buildCacheKey(
     promptVersion: LLM_PROMPT_VERSION,
   });
   return `u:${userId}:${await hash(material)}`;
-}
-
-function effectiveModel(value: unknown): string {
-  return typeof value === 'string' && value.trim().length > 0
-    ? value.trim()
-    : DEFAULT_LLM_MODEL;
-}
-
-function inputCharacterCount(items: readonly LlmClassifyItem[]): number {
-  return items.reduce((total, item) => total + item.parentDir.length + item.ext.length, 0);
 }
 
 function isAllowedParentDirectory(parentDir: string): boolean {
@@ -816,28 +973,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isPlanId(value: unknown): value is keyof typeof PLAN_QUOTA_BYTES {
-  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(PLAN_QUOTA_BYTES, value);
-}
-
-function parsePositiveInteger(value: unknown): number | null {
-  if (typeof value !== 'string') {
-    return null;
-  }
-  const trimmed = value.trim();
-  if (!/^[1-9][0-9]*$/.test(trimmed)) {
-    return null;
-  }
-  const parsed = Number(trimmed);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+function isPlanId(value: unknown): value is PlanId {
+  return typeof value === 'string' && PLAN_IDS.includes(value as PlanId);
 }
 
 function readClock(clock: Clock): number {
   return typeof clock === 'function' ? clock() : clock.now();
-}
-
-function pad2(value: number): string {
-  return value.toString().padStart(2, '0');
 }
 
 async function sha256Hex(value: string): Promise<string> {

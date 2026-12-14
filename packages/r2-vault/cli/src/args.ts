@@ -9,6 +9,7 @@ const options = {
   version: { type: 'boolean', short: 'v' },
   verbose: { type: 'boolean' },
   open: { type: 'boolean' },
+  ai: { type: 'boolean' },
   'as-of': { type: 'string' },
   prefix: { type: 'string' },
   remove: { type: 'boolean' },
@@ -23,6 +24,7 @@ export interface CliOptions {
   version: boolean;
   verbose: boolean;
   open: boolean;
+  ai: boolean;
   asOf?: string;
   prefix?: string;
   remove: boolean;
@@ -66,7 +68,10 @@ export function parseCliArguments(argv: string[]): ParsedCliArgs {
     commandOptions.add('as-of');
     commandOptions.add('prefix');
   }
-  if (command === 'billing') commandOptions.add('open');
+  if (command === 'billing') {
+    if (rest[0] === 'checkout' || rest[0] === 'portal') commandOptions.add('open');
+    if (rest[0] === 'checkout') commandOptions.add('ai');
+  }
   if (command === 'config') commandOptions.add('remove');
   for (const name of used) {
     if (!global.has(name) && !commandOptions.has(name)) throw new CliArgumentError();
@@ -89,6 +94,7 @@ export function parseCliArguments(argv: string[]): ParsedCliArgs {
       version: values.version === true,
       verbose: values.verbose === true,
       open: values.open === true,
+      ai: values.ai === true,
       asOf: stringOption(values['as-of'], '--as-of'),
       prefix: stringOption(values.prefix, '--prefix'),
       remove: values.remove === true,

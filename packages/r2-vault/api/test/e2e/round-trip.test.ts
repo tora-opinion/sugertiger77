@@ -4,10 +4,17 @@ import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MANIFEST_OBJECT_KEY, type Classification, type FileEntry, type Platform } from 'r2-vault-contracts';
+import {
+  AI_ADDON_MONTHLY_BUDGET_MICROUSD,
+  MANIFEST_OBJECT_KEY,
+  type Classification,
+  type FileEntry,
+  type Platform,
+} from 'r2-vault-contracts';
 import { createClassifier, scan } from '../../../core/src/classify/index.js';
 import { vaultCrypto } from '../../../core/src/crypto/index.js';
 import { createApiClient, createSyncEngine } from '../../../core/src/sync/index.js';
+import { createSubscriptionStore } from '../../src/auth/index.js';
 import {
   activateSubscription,
   apiJson,
@@ -21,7 +28,11 @@ import {
   type RouterHarness,
 } from './helpers.js';
 
-const stripeState = vi.hoisted(() => ({ calls: [] as string[], liveAfterCancel: false }));
+const stripeState = vi.hoisted(() => ({
+  calls: [] as string[],
+  apiVersions: [] as Array<string | undefined>,
+  liveAfterCancel: false,
+}));
 
 vi.mock('stripe', () => ({
   default: class FakeStripe {
@@ -35,6 +46,10 @@ vi.mock('stripe', () => ({
       },
       expire: async (id: string) => { stripeState.calls.push(`expire:${id}`); },
     } };
+
+    readonly invoices = {
+      listLineItems: async () => ({ data: [], has_more: false }),
+    };
 
     readonly subscriptions = {
       retrieve: async (id: string) => {
@@ -54,7 +69,9 @@ vi.mock('stripe', () => ({
       },
     };
 
-    constructor(_secret: string, _options: unknown) {}
+    constructor(_secret: string, options: { apiVersion?: string }) {
+      stripeState.apiVersions.push(options.apiVersion);
+    }
   },
 }));
 
@@ -64,6 +81,7 @@ const API_BASE = 'https://api.example.test';
 
 beforeEach(() => {
   stripeState.calls.length = 0;
+  stripeState.apiVersions.length = 0;
   stripeState.liveAfterCancel = false;
   vi.stubGlobal('fetch', async () => {
     throw new Error('unexpected outbound network request in r2-vault E2E test');
@@ -336,7 +354,14 @@ describe('real router + core end-to-end round trips', () => {
   it('redacts LLM metadata and keeps/syncs unknown files when the upstream fails', async () => {
     const harness = makeRouterHarness();
     const account = await registerAndLogin(harness, 'llm@e2e.invalid');
-    await activateSubscription(harness, account.userId);
+    await createSubscriptionStore(harness.env).update(account.userId, { plan: 'pro', status: 'active', aiAddon: true });
+    // The add-on flag alone is not enough: the budget only exists inside a paid-up billing
+    // period, so grant one explicitly the way a real Stripe-confirmed add-on purchase would.
+    const futurePeriodEnd = '2099-01-15T00:00:00.000Z';
+    const budgetedUser = harness.db.users.get(account.userId)!;
+    budgetedUser.current_period_end = futurePeriodEnd;
+    budgetedUser.ai_budget_period_end = futurePeriodEnd;
+    budgetedUser.ai_budget_granted_microusd = AI_ADDON_MONTHLY_BUDGET_MICROUSD;
     const openAiRequests: Array<{ url: string; body: string }> = [];
     const fakeOpenAi: typeof fetch = async (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
@@ -579,6 +604,7 @@ describe('real router + core end-to-end round trips', () => {
     expect(deletion.status).toBe(204);
     expect(r2KeysForUser(harness, account.userId)).toEqual([]);
     expect(harness.storageManifestStates.has(account.userId)).toBe(false);
+    expect(stripeState.apiVersions).toEqual(['2026-11-18.endive']);
     expect(stripeState.calls).toEqual([
       'list-checkout', 'expire:cs_e2e_fake', 'retrieve:sub_e2e_fake', 'cancel:sub_e2e_fake', 'list', 'list',
     ]);
@@ -662,6 +688,5 @@ async function createSubscriptionStoreForTest(
   userId: string,
   status: 'active' | 'canceled',
 ): Promise<void> {
-  const { createSubscriptionStore } = await import('../../src/auth/index.js');
-  await createSubscriptionStore(harness.env).update(userId, { plan: 'basic', status });
+  await createSubscriptionStore(harness.env).update(userId, { plan: 'plus', status });
 }
