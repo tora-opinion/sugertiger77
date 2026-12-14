@@ -275,19 +275,23 @@
   const vaultLabel = (v) => `${v.path}${v.account ? `（${v.account}）` : ''}${!v.connected ? ' — 見つかりません' : !v.hasKey ? ' — 鍵がありません' : ''}`;
   function viewDiskRestore() {
     const rr = state.diskRestoreResult;
-    const usable = state.diskVaults.filter((v) => v.connected && v.hasKey);
+    const usable = state.diskVaults.filter((v) => v.hasKey);
+    const running = state.busy || (state.status && state.status.running);
     return `<div class="auth-wrap"><div class="card auth-card wide">
       <h1>手元のディスクから取り出す</h1>
       <p class="lead">この端末で使っていたディスクの保管庫から、ログインせずにファイルを取り出せます。プランや通信の状態は関係ありません。</p>
       <form class="form" id="diskRestoreForm">
-        <div class="field"><label for="drVault">保管庫</label><select id="drVault">${state.diskVaults.map((v, i) => `<option value="${i}" ${v.connected && v.hasKey ? '' : 'disabled'}>${esc(vaultLabel(v))}</option>`).join('')}</select>
-          ${usable.length ? '' : '<span class="help">使える保管庫がありません。ディスクをつないでから、もう一度開いてください。</span>'}</div>
+        <div class="field"><label for="drVault">保管庫</label><select id="drVault">${state.diskVaults.map((v, i) => `<option value="${i}" ${v.hasKey ? '' : 'disabled'}>${esc(vaultLabel(v))}</option>`).join('')}</select>
+          ${usable.length ? '' : '<span class="help">使える保管庫がありません。この端末で鍵を設定した保管庫だけを取り出せます。</span>'}</div>
+        <div class="field"><label for="drMoved">ディスクの場所が変わったとき</label>
+          <div class="row"><input id="drMoved" type="text" placeholder="例: F:\\Backups" autocomplete="off"><button class="btn" type="button" data-action="pick-drmoved">選ぶ…</button></div>
+          <span class="help">ドライブ文字が変わった、フォルダーを移したなどで「見つかりません」と出るときは、いまの保存先フォルダーを選んでください。同じ保管庫か確かめてから取り出します。</span></div>
         <div class="field"><label for="drDest">取り出し先フォルダー</label>
           <div class="row"><input id="drDest" type="text" placeholder="例: D:\\restore" autocomplete="off"><button class="btn" type="button" data-action="pick-drdest">選ぶ…</button></div>
           <span class="help">空のフォルダーを推奨します。既存のファイルは上書きしません。</span></div>
         <div class="field"><label for="drAsof">どの時点に戻しますか</label><select id="drAsof"><option value="">最新の状態</option><option value="1">1日前</option><option value="3">3日前</option><option value="7">7日前</option></select><span class="help">過去の時点に戻せるのは、その時点の版が保管庫に残っているファイルだけです（旧版を7日間残す設定のとき）。残っていないファイルは取り出さず、件数を結果に出します。</span></div>
         <div id="progressHost"></div>
-        <div class="row"><button class="btn primary" type="submit" ${state.busy || !usable.length ? 'disabled' : ''}>取り出す</button><a class="btn" href="#/auth">ログイン画面に戻る</a></div>
+        <div class="row"><button class="btn primary" type="submit" ${running || !usable.length ? 'disabled' : ''}>取り出す</button>${running ? '<button class="btn" type="button" data-action="cancel">中断する</button>' : ''}<a class="btn" href="#/auth">ログイン画面に戻る</a></div>
       </form>
       ${rr ? `<p style="margin-top:14px">${fmtNum(rr.restored)} 件を取り出しました。${rr.skipped.length ? `スキップ ${fmtNum(rr.skipped.length)} 件。` : ''}${rr.errors.length ? `失敗 ${fmtNum(rr.errors.length)} 件。` : ''}</p>` : ''}
     </div></div>`;
@@ -656,6 +660,10 @@
       const p = await guard(() => api.pickDirectory());
       if (p.ok && p.value) document.getElementById('drDest').value = p.value;
     }
+    else if (act === 'pick-drmoved') {
+      const p = await guard(() => api.pickDirectory());
+      if (p.ok && p.value) document.getElementById('drMoved').value = p.value;
+    }
     else if (act === 'pick-src') {
       const p = await guard(() => api.pickDirectory());
       if (p.ok && p.value) document.getElementById('srcDisk').value = p.value;
@@ -746,8 +754,10 @@
       const destDir = f.querySelector('#drDest').value.trim();
       if (!v) return toast('保管庫を選んでください。');
       if (!destDir) return toast('取り出し先フォルダーを入力してください。');
+      const moved = f.querySelector('#drMoved').value.trim();
+      if (!v.connected && !moved) return toast('保管庫が見つかりません。ディスクをつなぐか、「ディスクの場所が変わったとき」でいまの保存先フォルダーを選んでください。');
       const days = Number(f.querySelector('#drAsof').value);
-      const req = { destDir, diskPath: v.path, vaultId: v.vaultId, ...(days > 0 ? { asOf: new Date(Date.now() - days * 86400000).toISOString() } : {}) };
+      const req = { destDir, diskPath: moved || v.path, vaultId: v.vaultId, ...(days > 0 ? { asOf: new Date(Date.now() - days * 86400000).toISOString() } : {}) };
       state.diskRestoreResult = null;
       runOp('restore', () => api.restore(req), (res) => { state.diskRestoreResult = res; toast(res.cancelled ? `中断しました（${fmtNum(res.restored)} 件は取り出し済み）` : `${fmtNum(res.restored)} 件を取り出しました`); });
     } else if (f.id === 'deleteForm') {
