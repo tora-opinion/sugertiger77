@@ -1337,7 +1337,8 @@ async function applyInvoicePaymentSignal(
 ): Promise<void> {
   const paidInvoice = await retrieveBudgetInvoice(invoiceId, deps.stripe);
   const { invoice, settled } = paidInvoice;
-  if (invoice.status === 'void' || invoice.status === 'uncollectible') return;
+  // A void invoice is final. An uncollectible one can still be paid, so it retries like an open invoice.
+  if (invoice.status === 'void') return;
 
   let customerId: string | null;
   let subscriptionId: string | null;

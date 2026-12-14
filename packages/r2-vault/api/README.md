@@ -43,7 +43,7 @@ AI 予算は `invoice.paid` または `invoice_payment.paid` を受けて Stripe
 支払い種別や通貨で絞る前に ID を確認するため、先に届いた `invoice.paid` が古い一覧で確定しても、支払いイベントの再送で反映済みの一覧を取り直して増額できます。
 `invoice_payment.paid` の `data.object` と `invoicePayments.list({ invoice })` の `data[]` の各要素は、いずれも InvoicePayment です。
 同じ支払いには同じ `inpay_…` ID が入り、状態は `open`・`paid`・`canceled` のいずれかです。[イベントの型](https://docs.stripe.com/api/events/types#event_types-invoice_payment.paid)・[InvoicePayment オブジェクト](https://docs.stripe.com/api/invoice-payment/object)・[支払い一覧](https://docs.stripe.com/api/invoice-payment/list)
-`invoice_payment.paid` では `void` または `uncollectible` の請求書を付与せずに 200 で受け取ります。
+`invoice_payment.paid` では `void` の請求書を付与せずに 200 で受け取ります。`uncollectible` の請求書は後から支払われて `paid` に移ることがあるため（[請求書の状態遷移](https://docs.stripe.com/invoicing/integration/workflow-transitions)）、`open` と同じく 500 を返して再送を待ちます。
 Stripe SDK 23.3.0 の `Invoice.customer` は `null` を取り得ます。v2 の Account を顧客に使う請求書では `customer_account` に Account ID が入り、`customer` は `null` になります。[Invoice オブジェクト](https://docs.stripe.com/api/invoices/object)
 r2-vault は v1 の Customer を使います。`customer` が `null` の請求書は、`invoice.paid`・`invoice.payment_failed`・`invoice_payment.paid` のいずれでも、Subscription の有無にかかわらず 200 で受け取ります。顧客ロックの取得、契約状態の更新、AI 予算の付与は行いません。
 Stripe API の取得失敗、応答形式の不正（`amount_remaining` の欠落や整数以外の値を含む）、ページ数上限の超過でも同じイベントを再送できます。

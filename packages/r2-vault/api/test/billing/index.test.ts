@@ -1232,6 +1232,7 @@ describe('billing AI add-on', () => {
 
   it.each([
     ['open', { status: 'open' }],
+    ['uncollectible', { status: 'uncollectible', amount_remaining: 300 }],
     ['still has a balance', { amount_remaining: 1 }],
   ])('retries an invoice payment while the invoice is %s and recovers a stale invoice.paid payment list',
     async (_label, overrides) => {
@@ -1372,7 +1373,6 @@ describe('billing AI add-on', () => {
 
   it.each([
     ['void', { status: 'void' }],
-    ['uncollectible', { status: 'uncollectible', amount_remaining: 100 }],
     ['unlinked and open', { status: 'open', amount_remaining: 100, customer: null, parent: null }],
   ] as const)('acknowledges an invoice payment without granting budget when the invoice is %s', async (_label, overrides) => {
     const { sqlite, fixture, toggle, deliverWebhook } = setup();
