@@ -490,6 +490,15 @@ function invoicePaidEvent(
   return webhookEvent('invoice.paid', { id, object, customer, parent }, eventId, created, '2026-11-18.endive');
 }
 
+function invoicePaymentPaidEvent(
+  payment: ReturnType<typeof invoicePayment>,
+  invoice: string | { id: string; object: 'invoice' },
+  eventId: string,
+  created: number,
+): Stripe.Event {
+  return webhookEvent('invoice_payment.paid', { ...payment, invoice }, eventId, created, '2026-11-18.endive');
+}
+
 async function billingResponse(
   handler: ReturnType<typeof createBillingHandler>,
   req: Request,
@@ -1123,6 +1132,158 @@ describe('billing AI add-on', () => {
   });
 
   it.each([
+    { firstCash: 0, invoiceReference: 'in_recovery' },
+    { firstCash: 100, invoiceReference: { id: 'in_recovery', object: 'invoice' } as const },
+  ])('recovers the full AI grant after initially seeing $firstCash yen', async ({ firstCash, invoiceReference }) => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const end = 1_800_000_000;
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_recovery', 'price_ai', 300, end),
+    ], { id: 'in_recovery' });
+    const firstPayment = invoicePayment('inpay_recovery_first', firstCash);
+    const firstPayments = firstCash === 0 ? [] : [firstPayment];
+    const ledgerRows = () => sqlite.prepare(
+      'SELECT line_id, paid_jpy, granted_microusd FROM ai_budget_ledger',
+    ).all();
+    const userBudget = () => sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get();
+    const lineId = `net:${invoice.id}:${new Date(end * 1000).toISOString()}`;
+    fixture.setEvent(invoicePaidEvent(fixture, invoice, 'evt_recovery_invoice', 12, firstPayments));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(ledgerRows()).toEqual(firstCash === 0 ? [] : [
+      { line_id: lineId, paid_jpy: 100, granted_microusd: 333_333 },
+    ]);
+    expect(userBudget()).toEqual({ ai_budget_granted_microusd: firstCash === 0 ? 0 : 333_333 });
+
+    const lastPayment = invoicePayment('inpay_recovery_last', 300 - firstCash);
+    fixture.setInvoice(invoice.id, invoice, [...firstPayments, lastPayment]);
+    fixture.setEvent(invoicePaymentPaidEvent(lastPayment, invoiceReference, 'evt_recovery_payment', 11));
+    const list = vi.spyOn(fixture.stripe.invoicePayments, 'list');
+    expect((await deliverWebhook()).status).toBe(200);
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(list).toHaveBeenCalledExactlyOnceWith({ invoice: invoice.id, status: 'paid', limit: 100 });
+    const fullGrant = { line_id: lineId, paid_jpy: 300, granted_microusd: 1_000_000 };
+    expect(ledgerRows()).toEqual([fullGrant]);
+    expect(userBudget()).toEqual({ ai_budget_granted_microusd: 1_000_000 });
+
+    const smallerPayment = invoicePayment('inpay_recovery_smaller', 30);
+    fixture.setInvoice(invoice.id, invoice, [smallerPayment]);
+    fixture.setEvent(invoicePaymentPaidEvent(smallerPayment, invoice.id, 'evt_recovery_smaller', 13));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(ledgerRows()).toEqual([fullGrant]);
+    expect(userBudget()).toEqual({ ai_budget_granted_microusd: 1_000_000 });
+  });
+
+  it('keeps the period budget capped when a prior grant increases', async () => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const end = 1_800_000_000;
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_cap_recovery', 'price_ai', 240, end),
+    ], { id: 'in_cap_recovery' });
+    const firstPayment = invoicePayment('inpay_cap_first', 120);
+    fixture.setEvent(invoicePaidEvent(fixture, invoice, 'evt_cap_recovery', 14, [firstPayment]));
+    expect((await deliverWebhook()).status).toBe(200);
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_cap_other', 'price_ai', 150, end),
+    ], { id: 'in_cap_other' }), 'evt_cap_other', 15));
+    expect((await deliverWebhook()).status).toBe(200);
+
+    const userBudget = () => sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get();
+    expect(userBudget()).toEqual({ ai_budget_granted_microusd: 900_000 });
+    const lastPayment = invoicePayment('inpay_cap_last', 120);
+    fixture.setInvoice(invoice.id, invoice, [firstPayment, lastPayment]);
+    fixture.setEvent(invoicePaymentPaidEvent(lastPayment, invoice.id, 'evt_cap_payment', 16));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(sqlite.prepare(
+      'SELECT invoice_id, paid_jpy, granted_microusd FROM ai_budget_ledger ORDER BY invoice_id',
+    ).all()).toEqual([
+      { invoice_id: 'in_cap_other', paid_jpy: 150, granted_microusd: 500_000 },
+      { invoice_id: 'in_cap_recovery', paid_jpy: 240, granted_microusd: 800_000 },
+    ]);
+    expect(userBudget()).toEqual({ ai_budget_granted_microusd: 1_000_000 });
+  });
+
+  it('does not increase a ledger row belonging to a different user', async () => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const otherUserId = '00000000-0000-4000-8000-000000000002';
+    const end = 1_800_000_000;
+    const endIso = new Date(end * 1000).toISOString();
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_other_owner', 'price_ai', 300, end),
+    ]);
+    sqlite.prepare(
+      `INSERT INTO users (id, email, password_hash, password_salt, created_at)
+       SELECT ?, 'other@example.test', password_hash, password_salt, created_at FROM users WHERE id = ?`,
+    ).run(otherUserId, TEST_USER_ID);
+    sqlite.prepare(
+      `INSERT INTO ai_budget_ledger (line_id, user_id, invoice_id, period_end, paid_jpy, granted_microusd, created_at)
+       VALUES (?, ?, ?, ?, 30, 100000, '2026-12-01')`,
+    ).run(`net:${invoice.id}:${endIso}`, otherUserId, invoice.id, endIso);
+    fixture.setEvent(invoicePaidEvent(fixture, invoice, 'evt_other_owner', 17));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(sqlite.prepare('SELECT user_id, paid_jpy, granted_microusd FROM ai_budget_ledger').all()).toEqual([
+      { user_id: otherUserId, paid_jpy: 30, granted_microusd: 100_000 },
+    ]);
+    expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users WHERE id = ?').get(TEST_USER_ID))
+      .toEqual({ ai_budget_granted_microusd: 0 });
+  });
+
+  it.each([
+    ['open', { status: 'open' }],
+    ['still has a balance', { amount_remaining: 1 }],
+  ])('acknowledges an invoice payment while the invoice is %s and grants when invoice.paid arrives',
+    async (_label, overrides) => {
+      const { sqlite, fixture, toggle, deliverWebhook } = setup();
+      expect((await toggle(true)).status).toBe(200);
+      const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+        invoiceLine('li_unsettled_payment', 'price_ai', 300, 1_800_000_000),
+      ]);
+      const payment = invoicePayment('inpay_unsettled', 300);
+      const retrieveSubscription = vi.spyOn(fixture.stripe.subscriptions, 'retrieve');
+      const listPayments = vi.spyOn(fixture.stripe.invoicePayments, 'list');
+      fixture.setInvoice(invoice.id, { ...invoice, ...overrides }, [payment]);
+      fixture.setEvent(invoicePaymentPaidEvent(payment, invoice.id, 'evt_unsettled_payment', 18));
+      expect((await deliverWebhook()).status).toBe(200);
+      expect(retrieveSubscription).not.toHaveBeenCalled();
+      expect(listPayments).not.toHaveBeenCalled();
+      expect(sqlite.prepare('SELECT COUNT(*) AS count FROM ai_budget_ledger').get()).toEqual({ count: 0 });
+      expect(sqlite.prepare("SELECT processing_state FROM stripe_events WHERE id = 'evt_unsettled_payment'").get())
+        .toEqual({ processing_state: 'processed' });
+
+      fixture.setEvent(invoicePaidEvent(fixture, invoice, 'evt_settled_invoice', 19, [payment]));
+      expect((await deliverWebhook()).status).toBe(200);
+      expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').all()).toEqual([
+        { paid_jpy: 300, granted_microusd: 1_000_000 },
+      ]);
+    });
+
+  it('retries invoice_payment.paid when another event holds the invoice customer lock', async () => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_payment_lock', 'price_ai', 300, 1_800_000_000),
+    ]);
+    const payment = invoicePayment('inpay_lock', 300);
+    fixture.setInvoice(invoice.id, invoice, [payment]);
+    fixture.setEvent(invoicePaymentPaidEvent(payment, invoice.id, 'evt_payment_lock', 19));
+    sqlite.prepare('INSERT INTO stripe_customer_locks (customer_id, event_id, locked_at) VALUES (?, ?, ?)')
+      .run(TEST_CUSTOMER_ID, 'evt_other_lock', makeClock().now());
+    const listPayments = vi.spyOn(fixture.stripe.invoicePayments, 'list');
+    expect((await deliverWebhook()).status).toBe(500);
+    expect(listPayments).not.toHaveBeenCalled();
+    expect(sqlite.prepare('SELECT event_id FROM stripe_customer_locks').all()).toEqual([{ event_id: 'evt_other_lock' }]);
+
+    sqlite.prepare('DELETE FROM stripe_customer_locks WHERE event_id = ?').run('evt_other_lock');
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(sqlite.prepare('SELECT COUNT(*) AS count FROM stripe_customer_locks').get()).toEqual({ count: 0 });
+    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').all()).toEqual([
+      { paid_jpy: 300, granted_microusd: 1_000_000 },
+    ]);
+  });
+
+  it.each([
     ['an unpaid invoice', { status: 'open', amount_remaining: 0 }],
     ['a paid invoice with an outstanding balance', { amount_remaining: 1 }],
     ['an undefined amount remaining', { amount_remaining: undefined }],
@@ -1275,6 +1436,23 @@ describe('billing AI add-on', () => {
     ]);
   });
 
+  it('nets a negative AI line without deducting its billing credit', async () => {
+    const { sqlite, fixture, toggle, deliverWebhook } = setup();
+    expect((await toggle(true)).status).toBe(200);
+    const end = 1_800_000_000;
+    fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+      invoiceLine('li_ai_charge', 'price_ai', 300, end),
+      {
+        ...invoiceLine('li_ai_proration_credit', 'price_ai', -150, end),
+        pretax_credit_amounts: [{ amount: 30, type: 'credit_balance_transaction' }],
+      },
+    ]), 'evt_negative_line_credit', 25));
+    expect((await deliverWebhook()).status).toBe(200);
+    expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').all()).toEqual([
+      { paid_jpy: 150, granted_microusd: 500_000 },
+    ]);
+  });
+
   it.each([
     ['invoice', 'usd', 'jpy'],
     ['line', 'jpy', 'usd'],
@@ -1375,12 +1553,12 @@ describe('billing AI add-on', () => {
     });
   });
 
-  it('caps the cash fraction at one when qualifying payments exceed the invoice total', async () => {
+  it.each([0, -10])('caps the cash fraction at one with an overpayment and %i yen remaining', async (amountRemaining) => {
     const { sqlite, fixture, toggle, deliverWebhook } = setup();
     expect((await toggle(true)).status).toBe(200);
     fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       invoiceLine('li_ai_overpaid', 'price_ai', 150, 1_800_000_000),
-    ]), 'evt_overpaid', 28, [invoicePayment('inpay_overpaid', 160)]));
+    ], { amount_remaining: amountRemaining }), 'evt_overpaid', 28, [invoicePayment('inpay_overpaid', 160)]));
     expect((await deliverWebhook()).status).toBe(200);
     expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').get()).toEqual({
       paid_jpy: 150,
@@ -1428,6 +1606,7 @@ describe('billing AI add-on', () => {
     'malformed invoice total',
     'malformed payment amount',
     'malformed line period',
+    'unknown pretax credit type',
     'malformed line list',
     'payment list with a repeated item',
     'payment list past the page limit',
@@ -1470,6 +1649,14 @@ describe('billing AI add-on', () => {
       case 'malformed line period':
         retrieve.mockResolvedValueOnce({
           ...invoice, lines: { data: [{ ...aiLine, period: { end: 'invalid' } }], has_more: false },
+        });
+        break;
+      case 'unknown pretax credit type':
+        retrieve.mockResolvedValueOnce({
+          ...invoice,
+          lines: { data: [baseLine, {
+            ...aiLine, pretax_credit_amounts: [{ amount: 30, type: 'future_credit' }],
+          }], has_more: false },
         });
         break;
       case 'malformed line list':
@@ -1555,7 +1742,7 @@ describe('billing AI add-on', () => {
       });
   });
 
-  it('grants only the discounted amount from a modern invoice line', async () => {
+  it('grants only the discounted amount from a modern invoice line with inclusive tax', async () => {
     const { sqlite, env, fixture, handler, toggle } = setup();
     expect((await toggle(true)).status).toBe(200);
     const line = {
@@ -1563,6 +1750,14 @@ describe('billing AI add-on', () => {
       parent: { type: 'subscription_item_details', subscription_item_details: { proration: true } },
       discount_amounts: [{ amount: 60, discount: 'di_test' }],
       pretax_credit_amounts: [{ amount: 60, type: 'discount' }],
+      taxes: [{
+        amount: 22,
+        tax_behavior: 'inclusive',
+        tax_rate_details: { tax_rate: 'txr_test' },
+        taxability_reason: 'standard_rated',
+        taxable_amount: 218,
+        type: 'tax_rate_details',
+      }],
     };
     fixture.setEvent(invoicePaidEvent(fixture, invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
       line,
