@@ -124,10 +124,21 @@ it('keeps a superseded version for seven days, restores it as of an earlier time
     expect(manifestResponse.ok).toBe(true);
     const encryptedManifest = new Uint8Array(await manifestResponse.arrayBuffer());
     const manifest = await vaultCrypto.decryptJson<Manifest>(key, encryptedManifest);
-    expect(manifest.version).toBe(2);
+    expect(manifest.version).toBe(3);
     expect(manifest.entries[sourcePath].objectKey).toBe(v2.objectKey);
     expect(manifest.entries[sourcePath].versions ?? []).toEqual([]);
+    // The pruned version waits out the rescue window before physical deletion.
+    expect(manifest.pendingDeleted?.map(({ key, path: pendingPath }) => [key, pendingPath])).toEqual([[v1.objectKey, sourcePath]]);
+    expect(harness.bucket.objects.has(v1R2Key)).toBe(true);
+
+    currentTime = new Date(currentTime.getTime() + 7 * DAY_MS + 1);
+    const reclaimed = await engine.run(v2Candidates);
+    expect(reclaimed.failed).toEqual([]);
     expect(harness.bucket.objects.has(v1R2Key)).toBe(false);
+    // The acknowledged delete leaves the queue on the next sync, even with no file changes.
+    const folded = await engine.run(v2Candidates);
+    expect(folded.failed).toEqual([]);
+    expect(folded.manifest.pendingDeleted ?? []).toEqual([]);
     expect(harness.objectBytes.has(v1R2Key)).toBe(false);
     expect(harness.bucket.objects.has(v2R2Key)).toBe(true);
     expect(harness.objectBytes.has(v2R2Key)).toBe(true);
