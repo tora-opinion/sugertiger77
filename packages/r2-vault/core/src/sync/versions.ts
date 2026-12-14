@@ -176,6 +176,9 @@ export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionIn
   requireVersionMetadata(replacement, 'replacement');
   const supersededAt = versionEndAt(entry.uploadedAt, now);
   const { versions: history = [], missingSince, missingSinceUnverified, ...currentEntry } = entry;
+  const deletedAt = missingSince !== undefined
+    && requireIso8601TimestampMs(missingSince, 'missingSince') >= requireIso8601TimestampMs(entry.uploadedAt, 'uploadedAt')
+    ? missingSince : undefined;
   const { objectKey, size, mtimeMs, sha256, uploadedAt } = replacement;
   if (objectKey === entry.objectKey || history.some((version) => version.objectKey === objectKey)) {
     throw new Error('Version object key already in use');
@@ -188,7 +191,7 @@ export function supersedeCurrent(entry: ManifestEntry, replacement: NewVersionIn
     sha256: entry.sha256,
     uploadedAt: entry.uploadedAt,
     supersededAt,
-    ...(missingSince !== undefined ? { deletedAt: missingSince } : {}),
+    ...(deletedAt !== undefined ? { deletedAt } : {}),
     ...(timeUnverified ? { supersededAtUnverified: true } : {}),
   };
   return {
@@ -223,8 +226,12 @@ export function selectVersionAsOfDetailed(
   // For overlaps, use the latest upload and break ties by opaque key.
   for (const version of versions) {
     const start = requireIso8601TimestampMs(version.uploadedAt, 'uploadedAt');
-    const end = version.supersededAt === null
-      ? missing : requireIso8601TimestampMs(version.deletedAt ?? version.supersededAt, 'version end');
+    let end = version.supersededAt === null
+      ? missing : requireIso8601TimestampMs(version.supersededAt, 'supersededAt');
+    if (version.deletedAt !== undefined) {
+      const deletedAt = requireIso8601TimestampMs(version.deletedAt, 'deletedAt');
+      if (deletedAt >= start) end = deletedAt;
+    }
     if (!version.current && start <= end && end <= cutoff) endedHistory = true;
     if (start <= cutoff && cutoff < end
       && (start > latestTime || (start === latestTime && latest && version.objectKey < latest.objectKey))) {

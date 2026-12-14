@@ -614,7 +614,7 @@ export interface SyncScope {
 
 export interface SyncOperationOptions {
   scope?: SyncScope;
-  /** Keep the monthly sync available when only manifest maintenance would be published. */
+  /** Defer maintenance-only publication unless a quota-blocked upload needs to queue expired objects. */
   deferMaintenancePublication?: boolean;
 }
 
@@ -1457,7 +1457,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           throw new Error(`${message}; multipart abort failed: ${errorText(abortError)}`);
         }
       }
-      throw new Error(message);
+      throw error instanceof VaultApiError ? error : new Error(message);
     } finally {
       try {
         await closeReadOnlyHandle(sourceHandle);
@@ -1733,6 +1733,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const rescuePaths = new Map<string, Pick<ManifestEntry, 'uploadedAt' | 'sha256'> | undefined>();
     const deferredPaths = new Set<string>();
     const unavailablePaths = new Set<string>();
+    let uploadBlockedByQuota = false;
 
     async function eligiblePendingDeletes(snapshot: LoadedManifest, failedPaths: ReadonlySet<string>): Promise<string[]> {
       const { entries, pendingDeleted } = snapshot.manifest;
@@ -1929,6 +1930,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       // its history has been reserved too.
       removals.sort((a, b) => a.time - b.time || Number(a.current) - Number(b.current));
       const removedHistory = new Map<string, Set<string>>();
+      const enqueuedRemovals = new Set<string>();
       for (const removal of removals) {
         const entry = manifest.entries[removal.filePath];
         if ((removal.current && (entry.versions?.length ?? 0) !== (removedHistory.get(removal.filePath)?.size ?? 0))
@@ -1942,6 +1944,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           sha256: removal.sha256,
           enqueuedAt: publishedAtIso,
         });
+        enqueuedRemovals.add(removal.key);
         changedPaths.add(removal.filePath);
         if (removal.current) {
           delete manifest.entries[removal.filePath];
@@ -2000,7 +2003,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       else delete manifest.pendingDeleted;
       const changed = changedPaths.size > 0 || (snapshot.version > 0 && retention !== (base.retentionDays ?? 0))
         || pendingChanged || nextPending.length !== pending.size || base.version !== MANIFEST_FORMAT_VERSION;
-      if (!changed || (deferMaintenancePublication && !filesChanged && adoptedPaths.size === 0)) {
+      const queuesExpiredObjects = uploadBlockedByQuota && nextPending.some(({ key }) => enqueuedRemovals.has(key));
+      if (!changed || (deferMaintenancePublication && !filesChanged && adoptedPaths.size === 0 && !queuesExpiredObjects)) {
         return { manifest: base, deferred, changed: false };
       }
       manifest.version = MANIFEST_FORMAT_VERSION;
@@ -2030,7 +2034,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
             await saveUnpublished({ ...state, pendingManifest }, journal, resolvedUploads);
             unpublished = journal;
             const result = await opts.api.commit(batch.map(([key]) => key), []);
-            for (const key of result.rejectedObjectKeys ?? []) unavailable.set(key, 'Uploaded object was rejected by the server');
+            for (const key of result.rejectedObjectKeys ?? []) {
+              uploadBlockedByQuota = true;
+              unavailable.set(key, 'Uploaded object was rejected by the server');
+            }
             for (const key of result.missingObjectKeys ?? []) unavailable.set(key, 'Uploaded object is missing on the server');
             for (const [key, upload] of batch) {
               if (unavailable.has(key)) resolveUpload(unpublished, resolvedUploads, key);
@@ -2041,6 +2048,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
               journalLockError = error;
               return;
             }
+            uploadBlockedByQuota ||= error instanceof VaultApiError && error.code === 'quota_exceeded';
             const message = `Commit failed: ${errorText(error)}`;
             for (const [key] of batch) unavailable.set(key, message);
           }
@@ -2097,6 +2105,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
             size: file.hash.cipherSize,
           })));
         } catch (error) {
+          uploadBlockedByQuota ||= error instanceof VaultApiError && error.code === 'quota_exceeded';
           uploadUrlsError = errorText(error);
         }
       }
@@ -2168,6 +2177,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
             await uploadMultipartFile(file.entry, objectKey, file.hash);
             return { file, objectKey, hash: file.hash, error: undefined } as const;
           } catch (error) {
+            uploadBlockedByQuota ||= error instanceof VaultApiError && error.code === 'quota_exceeded';
             return { file, objectKey, error: errorText(error) } as const;
           }
         }),

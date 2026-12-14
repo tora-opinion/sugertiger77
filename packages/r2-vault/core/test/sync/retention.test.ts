@@ -212,6 +212,55 @@ describe('sync retention', () => {
     expect((await stateStore.load()).acknowledgedDeletes).toBeUndefined();
   });
 
+  it('publishes expired history for a quota-blocked Free backup and reclaims it after grace', async () => {
+    const f = await fixture();
+    const first = await f.file('history.txt', 'original contents '.repeat(20));
+    const options = { ...f.completeScan, deferMaintenancePublication: true };
+    const sync = f.engine({ api: { ...f.api, async uploadUrls(request) {
+      const requestedBytes = request.filter(({ objectKey }) => !objectKey.endsWith('.enc'))
+        .reduce((sum, { size }) => sum + size, 0);
+      if (requestedBytes > 0 && bytesUsed() + requestedBytes > quotaBytes) {
+        throw new VaultApiError('quota_exceeded', 'storage quota exceeded', 413);
+      }
+      return f.api.uploadUrls(request);
+    } } });
+    const bytesUsed = () => [...f.objects].reduce((sum, [key, bytes]) => key.endsWith('.enc') ? sum : sum + bytes.length, 0);
+    let quotaBytes = Infinity;
+    const original = (await sync.run([first], undefined, options)).manifest.entries[first.entry.path];
+    f.clock.date = new Date(start + dayMs);
+    const current = await f.file('history.txt', 'current contents');
+    expect((await sync.run([current], undefined, options)).uploaded).toBe(1);
+    quotaBytes = bytesUsed();
+    const expiredAt = start + 3 * dayMs;
+    f.clock.date = new Date(expiredAt);
+    const before = f.storage.version;
+    await sync.run([current], undefined, options);
+    expect(f.storage.version).toBe(before);
+
+    const newFiles = [await f.file('new-a.txt', 'new a'), await f.file('new-b.txt', 'new b')];
+    const candidates = [current, ...newFiles];
+    const blocked = await sync.run(candidates, undefined, options);
+    expect(blocked.uploaded).toBe(0);
+    expect(blocked.failed).toEqual(newFiles.map(({ entry }) => ({ path: entry.path, error: 'storage quota exceeded' })));
+    expect(f.storage.version).toBe(before + 1);
+    expect(blocked.manifest.entries[current.entry.path].versions).toBeUndefined();
+    expect(blocked.manifest.pendingDeleted).toEqual([removedVersion(original, f.clock.date.toISOString())]);
+    expect(bytesUsed()).toBe(quotaBytes);
+
+    f.clock.date = new Date(expiredAt + 7 * dayMs - 1);
+    await sync.run(candidates, undefined, options);
+    expect(f.storage.version).toBe(before + 1);
+    expect(f.objects.has(original.objectKey)).toBe(true);
+    f.clock.date = new Date(expiredAt + 7 * dayMs);
+    const freed = await sync.run(candidates, undefined, options);
+    expect(freed.uploaded).toBe(0);
+    expect(f.commits.at(-1)?.deleted).toEqual([original.objectKey]);
+    expect(f.objects.has(original.objectKey)).toBe(false);
+    expect(bytesUsed()).toBeLessThan(quotaBytes);
+
+    expect(await sync.run(candidates, undefined, options)).toMatchObject({ uploaded: 2, failed: [] });
+  });
+
   it('leaves the initial manifest absent when every read fails', async () => {
     const f = await fixture();
     const file = await f.file('disappeared.txt', 'local contents');
@@ -1230,6 +1279,30 @@ describe('sync retention', () => {
     expect((await sync.restore(dest, { asOf: new Date(start - 8 * dayMs) })).skipped).toEqual([
       { path: file.entry.path, reason: 'outside-retention' },
     ]);
+  });
+
+  it('restores the former contents after reappearance with a skewed legacy missing timestamp', async () => {
+    const f = await fixture();
+    const sync = f.engine({ retentionDays: 7 });
+    const file = await f.file('legacy-reappearance.txt', 'original contents');
+    const filePath = file.entry.path;
+    const { manifest } = await sync.run([file]);
+    const original = manifest.entries[filePath];
+    const legacy: Manifest = {
+      ...manifest,
+      version: 2,
+      entries: { [filePath]: { ...original, missingSince: new Date(start - 5 * 60_000).toISOString() } },
+    };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, legacy)));
+
+    f.clock.date = new Date(start + dayMs);
+    const replacement = await f.file('legacy-reappearance.txt', 'replacement contents');
+    const result = await sync.run([replacement]);
+    expect(result).toMatchObject({ uploaded: 1, failed: [] });
+    const dest = path.join(f.root, 'restored-legacy');
+    expect(await sync.restore(dest, { asOf: original.uploadedAt })).toEqual({ restored: 1 });
+    expect(await readFile(f.restoredPath(dest, filePath), 'utf8')).toBe('original contents');
+    expect(result.manifest.entries[filePath].versions?.[0]).not.toHaveProperty('deletedAt');
   });
 
   it.each(['same content', 'replacement content'])('keeps the former version for 24 hours when a file reappears with %s at zero retention', async (contents) => {

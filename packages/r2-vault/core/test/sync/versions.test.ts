@@ -262,6 +262,13 @@ describe('selectVersionAsOf', () => {
     expect(selectVersionAsOf(input, new Date(current.uploadedAt))?.objectKey).toBe(current.objectKey);
   });
 
+  it('uses supersededAt when a recorded deletion predates the upload', () => {
+    const history = { ...oldest, deletedAt: '2026-01-01T20:59:59.999+09:00' };
+    const input = { ...current, versions: [history] };
+    expect(selectVersionAsOf(input, new Date(history.uploadedAt))?.objectKey).toBe(history.objectKey);
+    expect(selectVersionAsOfDetailed(input, history.supersededAt)).toEqual({ status: 'deleted-at-that-time' });
+  });
+
   it('reports pre-current requests as outside retention at zero days', () => {
     const retention = { days: 0, now: updateAt } as const;
     expect(selectVersionAsOfDetailed(current, '2026-01-03T11:59:59.999Z', retention))
