@@ -126,7 +126,7 @@ export interface ManifestEntry {
   missingSinceUnverified?: true;
   /**
    * 過去版を新しい順に並べる。各版は不変の objectKey（版ごとにランダム生成）で保存する。
-   * 検証済みの `supersededAt` から保持期間（最低24時間）が過ぎた版は、マニフェスト確定後にR2から削除する。
+   * 検証済みの `supersededAt` から保持期間（最低24時間）が過ぎた版は、削除待ちに移す。
    */
   versions?: ManifestVersion[];
 }
@@ -148,20 +148,29 @@ export interface ManifestVersion {
   supersededAtUnverified?: true;
 }
 
+export interface PendingDelete {
+  key: string;
+  /** v1/v2 から移行したキーではパスと内容が不明。 */
+  path?: string;
+  sha256?: string;
+  enqueuedAt: string; // ISO8601
+  /** 時刻を信頼できなかった印。信頼できる次の同期で起点を付け直す。 */
+  enqueuedAtUnverified?: true;
+}
+
 export interface Manifest {
-  /** 暗号化マニフェストの形式。1 と 2 を読み込み、書き込みは 2 を使う。 */
-  version: 1 | 2;
+  /** 暗号化マニフェストの形式。1・2・3 を読み込み、書き込みは 3 を使う。 */
+  version: 1 | 2 | 3;
   generatedAt: string; // ISO8601
   /** 端末間で共有する世代保持の設定。省略時は 0（置き換えた版は24時間保持）。 */
   retentionDays?: RetentionDays;
   entries: Record<string, ManifestEntry>; // key = path
   /**
-   * マニフェストから外れたが、R2側の削除（commit の `deleted`）がまだ確認できていない objectKey。
-   * **世代の確定（マニフェストのCAS）と同じ書き込みで記録する**ので、クライアントがCAS直後に落ちても、
-   * 次回の同期（どの端末でも）がここから削除を再送できる。`entries`/`versions` から参照されているキーは送らない。
-   * 削除の commit が成功したら、次のマニフェスト更新でこのリストから外す。サーバー側の削除は冪等。
+   * 参照を外す CAS と同時に記録し、救済猶予の後で物理削除する。
+   * v1/v2 の文字列配列は読み込み時にこの形式へ正規化する。
+   * 削除成功を確認したキーは、次のマニフェスト公開で外す。
    */
-  pendingDeleted?: string[];
+  pendingDeleted?: PendingDelete[];
 }
 
 /** マニフェストはこのオブジェクトキーに暗号化(encryptJson)して保存する */

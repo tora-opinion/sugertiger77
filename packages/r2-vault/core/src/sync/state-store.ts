@@ -26,8 +26,8 @@ export interface SyncState {
   updatedAt: string; // ISO8601
   unpublishedUploads?: Array<[objectKey: string, state: UnpublishedUploadState]>;
   pendingManifest?: PendingManifest;
-  /** Successful deletes that can be dropped on the next update of this manifest version. */
-  acknowledgedDeletes?: { manifestVersion: number; keys: string[] };
+  /** Successful deletes, keyed by immutable object key across manifest versions. */
+  acknowledgedDeletes?: { keys: string[] };
   recovered?: true;
   recoveryReason?: StateRecoveryReason;
 }
@@ -125,11 +125,11 @@ function normalizeSyncState(state: unknown): SyncState {
   // An invalid receipt can be discarded because deletes are idempotent.
   let acknowledgedDeletes: SyncState['acknowledgedDeletes'];
   if (typeof receipt === 'object' && receipt !== null && !Array.isArray(receipt)) {
-    const { manifestVersion, keys } = receipt as Partial<Record<'manifestVersion' | 'keys', unknown>>;
-    if (typeof manifestVersion === 'number' && Number.isSafeInteger(manifestVersion) && manifestVersion >= 0
-      && Array.isArray(keys) && keys.length > 0 && keys.every((key: unknown) =>
+    // Older state also recorded manifestVersion. The keys remain valid across versions.
+    const { keys } = receipt as { keys?: unknown };
+    if (Array.isArray(keys) && keys.length > 0 && keys.every((key: unknown) =>
         typeof key === 'string' && /^[A-Za-z0-9_-]{1,128}(\.enc)?$/.test(key))) {
-      acknowledgedDeletes = { manifestVersion, keys: [...new Set<string>(keys)] };
+      acknowledgedDeletes = { keys: [...new Set<string>(keys)] };
     }
   }
   return { version, knownPaths: [...paths].sort(), updatedAt,

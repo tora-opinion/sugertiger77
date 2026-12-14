@@ -88,6 +88,21 @@ describe('createMemoryStateStore', () => {
 });
 
 describe('createFileStateStore', () => {
+  it('loads a legacy delete receipt and saves the keys independently of its manifest version', async () => {
+    const filePath = join(await makeTempDir(), 'sync.json');
+    const keys = ['deleted-a', 'deleted-b'];
+    await writeFile(filePath, JSON.stringify({
+      ...makeState('known/path'),
+      acknowledgedDeletes: { manifestVersion: 42, keys: [...keys, keys[0]] },
+    }));
+    const store = createFileStateStore(filePath);
+    const state = await store.load();
+    const expected = { ...makeState('known/path'), acknowledgedDeletes: { keys } };
+    expect(state).toEqual(expected);
+    await store.save(state);
+    expect(JSON.parse(await readFile(filePath, 'utf8'))).toEqual(expected);
+  });
+
   it('creates missing parents and round-trips state in lexicographic order without duplicates', async () => {
     const filePath = join(await makeTempDir(), 'nested', 'state', 'sync.json');
     const store = createFileStateStore(filePath);

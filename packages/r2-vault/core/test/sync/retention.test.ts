@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, open, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MANIFEST_OBJECT_KEY, type Classification, type CommitRequest, type Manifest, type RetentionDays } from 'r2-vault-contracts';
+import { MANIFEST_OBJECT_KEY, type Classification, type CommitRequest, type Manifest, type ManifestEntry, type PendingDelete, type RetentionDays } from 'r2-vault-contracts';
 import { vaultCrypto } from '../../src/crypto/index.js';
 import { createApiClient, createSyncEngine, listVersions, VaultApiError, type SyncEngineOptions, type VaultApiClient } from '../../src/sync/index.js';
 import { createFileStateStore, createMemoryStateStore } from '../../src/sync/state-store.js';
@@ -16,6 +16,18 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 const tempDirs: string[] = [];
 const dayMs = 86_400_000;
 const start = Date.UTC(2026, 0, 1);
+
+function tombstone(key: string, enqueuedAt = new Date(start).toISOString()): PendingDelete {
+  return { key, enqueuedAt };
+}
+
+function removedVersion(entry: Pick<ManifestEntry, 'path' | 'objectKey' | 'sha256'>, enqueuedAt?: string): PendingDelete {
+  return { ...tombstone(entry.objectKey, enqueuedAt), path: entry.path, sha256: entry.sha256 };
+}
+
+function opaqueKey(index: number): string {
+  return Buffer.from(index.toString().padStart(32, '0')).toString('base64url');
+}
 
 afterEach(async () => {
   vi.mocked(open).mockReset();
@@ -230,6 +242,18 @@ describe('sync retention', () => {
     const pruned = await sync.run([after]);
     expect(pruned.manifest.entries[filePath].versions).toBeUndefined();
     expect(pruned.retainedVersionBytes).toBe(0);
+    expect(pruned.manifest.pendingDeleted).toEqual([removedVersion(original, pruned.manifest.generatedAt)]);
+    expect(f.objects.has(original.objectKey)).toBe(true);
+    expect(f.events.at(-1)).toBe('manifest-applied');
+    f.clock.date = new Date(start + 15 * dayMs);
+    await sync.run([after]);
+    expect(f.objects.has(original.objectKey)).toBe(true);
+    f.clock.date = new Date(start + 15 * dayMs + 1);
+    f.storage.serverTimeMs = null;
+    expect((await sync.run([after])).warnings).toContain('deletion-paused-untrusted-clock');
+    expect(f.objects.has(original.objectKey)).toBe(true);
+    f.storage.serverTimeMs = undefined;
+    await sync.run([after]);
     expect(f.objects.has(original.objectKey)).toBe(false);
     expect(f.events.slice(-2)).toEqual(['manifest-applied', 'deleted']);
     expect(f.commits.at(-1)?.deleted).toEqual([original.objectKey]);
@@ -266,8 +290,8 @@ describe('sync retention', () => {
     const before = f.commits.length;
     f.clock.date = new Date(start + dayMs + 1);
     const resumed = await restarted.run([next]);
-    expect(resumed.manifest.pendingDeleted).toEqual([key]);
-    expect(f.objects.has(key)).toBe(false);
+    expect(resumed.manifest.pendingDeleted).toEqual([removedVersion(initial.manifest.entries[first.entry.path], resumed.manifest.generatedAt)]);
+    expect(f.objects.has(key)).toBe(true);
     expect(f.objects.has(adoptedKey)).toBe(true);
     expect((await stateStore.load()).unpublishedUploads).toBeUndefined();
     expect(f.commits.slice(before)).toEqual([
@@ -276,16 +300,20 @@ describe('sync retention', () => {
       // since the 24h zero-retention grace had not yet elapsed when it was originally adopted.
       { uploaded: [], deleted: [], manifest: expect.objectContaining({ baseVersion: 1, deletionEpoch: 0 }) },
       { uploaded: [], deleted: [], manifest: expect.objectContaining({ baseVersion: 2, deletionEpoch: 0 }) },
-      { uploaded: [], deleted: [key] },
     ]);
     expect(f.storage.version).toBe(3);
     const dest = path.join(f.root, 'restore-after-lost-response');
     expect(await restarted.restore(dest)).toEqual({ restored: 1 });
     expect(await readFile(f.restoredPath(dest, next.entry.path), 'utf8')).toBe('replacement');
 
-    const changed = await f.file('new.txt', 'new backup');
-    expect((await f.engine({ stateStore }).run([next, changed])).manifest.pendingDeleted).toBeUndefined();
+    f.clock.date = new Date(start + 8 * dayMs + 1);
+    await restarted.run([next]);
+    expect(f.commits.at(-1)?.deleted).toEqual([key]);
+    expect(f.objects.has(key)).toBe(false);
+    expect((await stateStore.load()).acknowledgedDeletes).toEqual({ keys: [key] });
+    expect((await f.engine({ stateStore }).run([next])).manifest.pendingDeleted).toBeUndefined();
     expect(f.storage.version).toBe(4);
+    expect((await stateStore.load()).acknowledgedDeletes).toBeUndefined();
   });
 
   it('replays other devices’ pending deletes in batches and protects current and historical references', async () => {
@@ -294,9 +322,12 @@ describe('sync retention', () => {
     const initial = await f.engine({ retentionDays: 7 }).run([file]);
     const entry = initial.manifest.entries[file.entry.path]!;
     const historicalKey = 'peer-history';
+    f.clock.date = new Date(start + 7 * dayMs);
     entry.versions = [{ ...entry, objectKey: historicalKey, supersededAt: f.clock.date.toISOString() }];
+    f.objects.set(historicalKey, Buffer.alloc(1));
     const keys = Array.from({ length: 501 }, (_, index) => `unused-${index}`);
-    initial.manifest.pendingDeleted = [...keys, entry.objectKey, historicalKey];
+    const pending = keys.map((key) => tombstone(key));
+    initial.manifest.pendingDeleted = [...pending, tombstone(entry.objectKey), tombstone(historicalKey)];
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, initial.manifest)));
 
     const peer = f.engine({ api: { ...f.api, async commit(uploaded, deleted, manifest, deleteBaseVersion) {
@@ -306,12 +337,14 @@ describe('sync retention', () => {
     } } });
     const before = f.commits.length;
     const partial = await peer.run([file]);
-    expect(partial.manifest.pendingDeleted).toEqual(initial.manifest.pendingDeleted);
+    expect(partial.manifest.pendingDeleted).toEqual(pending);
     expect(partial.failed).toHaveLength(1);
     expect(f.commits.slice(before).filter(({ deleted }) => deleted.length).map(({ deleted }) => deleted))
       .toEqual([keys.slice(0, 500), keys.slice(500)]);
-    expect((await f.engine().run([file])).manifest.pendingDeleted).toEqual(initial.manifest.pendingDeleted);
+    expect((await f.engine().run([file])).manifest.pendingDeleted).toEqual(pending);
     expect(f.commits.filter(({ deleted }) => deleted.includes(keys[500]!))).toHaveLength(2);
+    expect(f.objects.has(entry.objectKey)).toBe(true);
+    expect(f.objects.has(historicalKey)).toBe(true);
   });
 
   it.each(['PUT', 'data commit', 'manifest commit'] as const)(
@@ -320,10 +353,12 @@ describe('sync retention', () => {
       const local = await f.file('pending-rescue.txt', 'still on this device');
       const stateStore = createMemoryStateStore();
       const baseline = (await f.engine({ stateStore }).run([local])).manifest;
-      const oldKey = baseline.entries[local.entry.path]!.objectKey;
-      const remote = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
+      const original = baseline.entries[local.entry.path]!;
+      const oldKey = original.objectKey;
+      const remote = { ...baseline, entries: {}, pendingDeleted: [removedVersion(original)] };
       f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
       f.storage.version += 1;
+      f.clock.date = new Date(start + 7 * dayMs);
 
       let failing = true;
       const sync = f.engine({
@@ -373,9 +408,10 @@ describe('sync retention', () => {
     const { [obsolete.entry.path]: removed, ...entries } = baseline.entries;
     const oldKey = removed!.objectKey;
     const current = entries[original.entry.path];
-    const remote = { ...baseline, entries, pendingDeleted: [oldKey] };
+    const remote = { ...baseline, entries, pendingDeleted: [removedVersion(removed!)] };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
     f.storage.version += 1;
+    f.clock.date = new Date(start + 7 * dayMs);
 
     const locked = await f.file('locked.txt', 'updated contents');
     await lockSource(locked.entry.path);
@@ -400,10 +436,12 @@ describe('sync retention', () => {
     const f = await fixture();
     const local = await f.file('partial-rescue.txt', 'still on this device');
     const baseline = (await f.engine().run([local])).manifest;
-    const oldKey = baseline.entries[local.entry.path]!.objectKey;
-    const peer = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
+    const original = baseline.entries[local.entry.path]!;
+    const oldKey = original.objectKey;
+    const peer = { ...baseline, entries: {}, pendingDeleted: [removedVersion(original)] };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, peer)));
     f.storage.version += 1;
+    f.clock.date = new Date(start + 7 * dayMs);
     const stateStore = createMemoryStateStore({
       version: 1, knownPaths: [local.entry.path], updatedAt: f.clock.date.toISOString(), unpublishedUploads: [[oldKey, null]],
     });
@@ -414,7 +452,7 @@ describe('sync retention', () => {
     expect(result.uploaded).toBe(1);
     expect(result.failed).toEqual([{ path: local.entry.path, error: 'Source is a symlink' }]);
     expect(result.manifest.entries[other.entry.path]).toBeDefined();
-    expect(result.manifest.pendingDeleted).toEqual([oldKey]);
+    expect(result.manifest.pendingDeleted).toEqual(peer.pendingDeleted);
     expect(f.commits.flatMap(({ deleted }) => deleted)).not.toContain(oldKey);
     expect(f.objects.has(oldKey)).toBe(true);
     expect((await stateStore.load()).unpublishedUploads).toBeUndefined();
@@ -424,14 +462,16 @@ describe('sync retention', () => {
     const f = await fixture();
     const original = await f.file('locked-during-rebase.txt', 'old backup');
     const baseline = (await f.engine().run([original])).manifest;
-    const oldKey = baseline.entries[original.entry.path]!.objectKey;
+    const pending = removedVersion(baseline.entries[original.entry.path]!);
+    const oldKey = pending.key;
+    f.clock.date = new Date(start + 7 * dayMs);
     const locked = await f.file('locked-during-rebase.txt', 'updated contents');
     const trigger = await f.file('trigger-rebase.txt', 'independent upload');
     await lockSource(locked.entry.path);
     const stateStore = createMemoryStateStore();
     f.storage.conflicts = 1;
     f.storage.onConflict = async () => {
-      const remote = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
+      const remote = { ...baseline, entries: {}, pendingDeleted: [pending] };
       f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
       f.storage.version += 1;
     };
@@ -440,19 +480,158 @@ describe('sync retention', () => {
     expect(result.failed).toEqual([{ path: locked.entry.path, error: 'Source is locked' }]);
     expect(result.uploaded).toBe(1);
     expect(result.manifest.entries[locked.entry.path]).toBeUndefined();
-    expect(result.manifest.pendingDeleted).toEqual([oldKey]);
+    expect(result.manifest.pendingDeleted).toEqual([pending]);
     expect(f.commits.flatMap(({ deleted }) => deleted)).not.toContain(oldKey);
     expect(f.objects.has(oldKey)).toBe(true);
+  });
+
+  it.each(['locked file', 'unreadable directory'] as const)(
+    'protects a pending backup on a fresh device with a %s while deleting an unrelated backup', async (visibility) => {
+      const f = await fixture();
+      const folder = path.join(f.root, 'blocked');
+      await mkdir(folder);
+      const local = await f.file(path.join('blocked', 'fresh-device.txt'), 'local backup');
+      const other = await f.file('obsolete-on-peer.txt', 'unrelated backup');
+      const baseline = (await f.engine().run([local, other])).manifest;
+      const [protectedDelete, unrelatedDelete] = [local, other].map(({ entry }) => removedVersion(baseline.entries[entry.path]));
+      const remote = { ...baseline, entries: {}, pendingDeleted: [protectedDelete, unrelatedDelete] };
+      f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
+      f.storage.version += 1;
+      f.clock.date = new Date(start + 7 * dayMs);
+      const stateStore = createMemoryStateStore();
+      expect((await stateStore.load()).knownPaths).toEqual([]);
+      const sync = f.engine({ stateStore });
+      const before = f.commits.length;
+      if (visibility === 'locked file') {
+        await lockSource(local.entry.path);
+        const result = await sync.run([local]);
+        expect(result.failed).toEqual([{ path: local.entry.path, error: 'Source is locked' }]);
+      } else {
+        const unreadablePath = process.platform === 'win32' ? folder.toUpperCase() : folder;
+        const result = await sync.run([], undefined, { scope: { scannedRoots: [f.root], unreadable: [unreadablePath] } });
+        expect(result.failed).toEqual([]);
+      }
+      expect(f.commits.slice(before).flatMap(({ deleted }) => deleted)).toEqual([unrelatedDelete.key]);
+      expect(f.objects.has(protectedDelete.key)).toBe(true);
+      expect(f.objects.has(unrelatedDelete.key)).toBe(false);
+
+      vi.mocked(open).mockReset();
+      const rescued = await sync.run([local]);
+      expect(rescued.failed).toEqual([]);
+      expect(rescued.uploaded).toBe(1);
+      expect(rescued.manifest.entries[local.entry.path].sha256).toBe(protectedDelete.sha256);
+      expect(f.commits.at(-1)?.deleted).toEqual([protectedDelete.key]);
+      expect(f.objects.has(protectedDelete.key)).toBe(false);
+    },
+  );
+
+  it.each(['keep', 'non-user skip', 'user exclusion'] as const)(
+    'checks the current bytes for a %s candidate even when size and mtime match the published version', async (selection) => {
+      const f = await fixture();
+      const stateStore = createMemoryStateStore();
+      const sync = f.engine({ stateStore });
+      const local = await f.file('current-bytes.txt', 'B');
+      const fixedMtime = new Date(start - dayMs);
+      await utimes(local.entry.path, fixedMtime, fixedMtime);
+      local.entry.mtimeMs = (await stat(local.entry.path)).mtimeMs;
+      const baseline = (await sync.run([local])).manifest;
+      const oldKey = opaqueKey(11);
+      baseline.pendingDeleted = [{ ...tombstone(oldKey), path: local.entry.path, sha256: '0'.repeat(64) }];
+      f.objects.set(oldKey, Buffer.alloc(1));
+      f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, baseline)));
+      await writeFile(local.entry.path, 'A');
+      await utimes(local.entry.path, fixedMtime, fixedMtime);
+      f.clock.date = new Date(start + 7 * dayMs);
+
+      const selected = selection === 'keep' ? local : {
+        ...local, classification: {
+          ...local.classification,
+          verdict: 'skip' as const,
+          reason: selection === 'user exclusion' ? 'user-rule' as const : 'llm' as const,
+        },
+      };
+      if (selection === 'keep') expect(await sync.plan([selected])).toMatchObject([{ action: 'unchanged' }]);
+      const result = await sync.run([selected]);
+      expect(result.uploaded).toBe(0);
+      expect(result.failed).toEqual([]);
+      expect(f.objects.has(oldKey)).toBe(selection !== 'user exclusion');
+      if (selection === 'keep') {
+        expect(await sync.plan([selected])).toMatchObject([{ action: 'upload' }]);
+        expect((await sync.run([selected])).uploaded).toBe(1);
+        expect(f.objects.has(oldKey)).toBe(false);
+      }
+    },
+  );
+
+  it('retains a pathless pending key when a fresh device cannot save its target', async () => {
+    const f = await fixture();
+    const file = await f.file('legacy-locked.txt', 'still local');
+    const key = opaqueKey(1);
+    f.objects.set(key, Buffer.alloc(1));
+    const manifest: Manifest = { version: 3, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted: [tombstone(key)] };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, manifest)));
+    f.storage.version = 1;
+    f.clock.date = new Date(start + 7 * dayMs);
+    await lockSource(file.entry.path);
+    const sync = f.engine();
+    expect((await sync.run([file])).failed).toEqual([{ path: file.entry.path, error: 'Source is locked' }]);
+    expect(f.commits).toEqual([]);
+    expect(f.objects.has(key)).toBe(true);
+    vi.mocked(open).mockReset();
+    expect((await sync.run([file])).failed).toEqual([]);
+    expect(f.commits.at(-1)?.deleted).toEqual([key]);
+  });
+
+  it('publishes delete acknowledgements after another device advances the manifest', async () => {
+    const f = await fixture();
+    const stateA = createMemoryStateStore();
+    const stateB = createMemoryStateStore();
+    const syncA = f.engine({ stateStore: stateA });
+    const syncB = f.engine({ stateStore: stateB });
+    const key = opaqueKey(1);
+    const laterKey = opaqueKey(2);
+    const pendingDeleted = [tombstone(key), tombstone(laterKey, new Date(start + dayMs).toISOString())];
+    const baseline: Manifest = { version: 3, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, baseline)));
+    f.objects.set(key, Buffer.alloc(1));
+    f.objects.set(laterKey, Buffer.alloc(1));
+    f.storage.version = 1;
+    f.clock.date = new Date(start + 7 * dayMs);
+
+    expect((await syncA.run([])).manifest.pendingDeleted).toEqual(pendingDeleted);
+    expect((await stateA.load()).acknowledgedDeletes).toEqual({ keys: [key] });
+    f.storage.serverTimeMs = null;
+    const peerFile = await f.file('peer-advanced.txt', 'peer publication');
+    expect((await syncB.run([peerFile])).uploaded).toBe(1);
+    expect(f.storage.version).toBe(2);
+    f.storage.serverTimeMs = undefined;
+    expect((await syncA.run([])).manifest.pendingDeleted).toEqual([pendingDeleted[1]]);
+    expect((await stateA.load()).acknowledgedDeletes).toBeUndefined();
+    expect(f.storage.version).toBe(3);
+
+    f.clock.date = new Date(start + 8 * dayMs);
+    expect((await syncB.run([peerFile])).failed).toEqual([]);
+    expect((await stateB.load()).acknowledgedDeletes).toEqual({ keys: [laterKey] });
+    f.storage.serverTimeMs = null;
+    expect((await syncA.run([await f.file('owner-advanced.txt', 'owner publication')])).uploaded).toBe(1);
+    expect(f.storage.version).toBe(4);
+    f.storage.serverTimeMs = undefined;
+    expect((await syncB.run([peerFile])).manifest.pendingDeleted).toBeUndefined();
+    expect((await stateB.load()).acknowledgedDeletes).toBeUndefined();
+    expect(f.storage.version).toBe(5);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([key, laterKey]);
   });
 
   it('keeps pending backups until the server can fence the delete against the published version', async () => {
     const f = await fixture();
     const file = await f.file('unfenced-rescue.txt', 'local backup');
     const baseline = (await f.engine().run([file])).manifest;
-    const oldKey = baseline.entries[file.entry.path]!.objectKey;
-    const remote = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
+    const pending = removedVersion(baseline.entries[file.entry.path]!);
+    const oldKey = pending.key;
+    const remote = { ...baseline, entries: {}, pendingDeleted: [pending] };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
     f.storage.version += 1;
+    f.clock.date = new Date(start + 7 * dayMs);
     const unfenced = f.engine({ api: { ...f.api,
       async downloadUrls(keys) {
         const urls = await f.api.downloadUrls(keys);
@@ -468,7 +647,7 @@ describe('sync retention', () => {
     const result = await unfenced.run([file]);
     expect(result.uploaded).toBe(1);
     expect(result.failed).toEqual([]);
-    expect(result.manifest.pendingDeleted).toEqual([oldKey]);
+    expect(result.manifest.pendingDeleted).toEqual([pending]);
     expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
     expect(f.objects.has(oldKey)).toBe(true);
 
@@ -478,12 +657,13 @@ describe('sync retention', () => {
     expect(f.objects.has(oldKey)).toBe(false);
   });
 
-  it('flushes an existing pending key as soon as the applied manifest drops its last reference', async () => {
+  it('starts a fresh rescue window when the applied manifest drops the last reference to a previously pending key', async () => {
     const f = await fixture();
     const file = await f.file('pending-reference.txt', 'older');
     const initial = await f.engine({ retentionDays: 7 }).run([file]);
-    const key = initial.manifest.entries[file.entry.path].objectKey;
-    initial.manifest.pendingDeleted = [key];
+    const original = initial.manifest.entries[file.entry.path];
+    const key = original.objectKey;
+    initial.manifest.pendingDeleted = [removedVersion(original)];
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, initial.manifest)));
     const replacement = await f.file('pending-reference.txt', 'newer content');
 
@@ -498,7 +678,10 @@ describe('sync retention', () => {
     f.clock.date = new Date(start + dayMs + 1);
     const flushed = await sync.run([replacement]);
     expect(flushed.failed).toEqual([]);
-    expect(flushed.manifest.pendingDeleted).toEqual([key]);
+    expect(flushed.manifest.pendingDeleted).toEqual([removedVersion(original, flushed.manifest.generatedAt)]);
+    expect(f.objects.has(key)).toBe(true);
+    f.clock.date = new Date(start + 8 * dayMs + 1);
+    await sync.run([replacement]);
     expect(f.events.slice(-2)).toEqual(['manifest-applied', 'deleted']);
     expect(f.commits.filter(({ deleted }) => deleted.length).map(({ deleted }) => deleted)).toEqual([[key]]);
     expect(f.objects.has(key)).toBe(false);
@@ -517,13 +700,21 @@ describe('sync retention', () => {
     }
     const manifest: Manifest = { version: 1, generatedAt: f.clock.date.toISOString(), entries };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, manifest)));
-    const first = await f.engine().run([]);
+    const sync = f.engine();
+    const first = await sync.run([]);
     expect(first.warnings).toEqual(['pending-delete-limit']);
     expect(first.manifest.pendingDeleted).toHaveLength(5000);
     expect(Object.keys(first.manifest.entries)).toEqual(['/expired/5000']);
-    const next = await f.engine().run([]);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    f.clock.date = new Date(start + 7 * dayMs);
+    const flushed = await sync.run([]);
+    expect(Object.keys(flushed.manifest.entries)).toEqual(['/expired/5000']);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual(first.manifest.pendingDeleted?.map(({ key }) => key));
+    const next = await sync.run([]);
     expect(next.manifest.entries).toEqual({});
-    expect(next.manifest.pendingDeleted).toEqual(['expired-5000']);
+    expect(next.manifest.pendingDeleted).toEqual([removedVersion(entries['/expired/5000'], next.manifest.generatedAt)]);
+    f.clock.date = new Date(start + 14 * dayMs);
+    await sync.run([]);
     expect(f.commits.at(-1)?.deleted).toEqual(['expired-5000']);
   });
 
@@ -538,32 +729,41 @@ describe('sync retention', () => {
     firstEntry.missingSince = new Date(start + dayMs).toISOString();
     nextEntry.missingSince = new Date(start + 2 * dayMs).toISOString();
     f.clock.date = new Date(start + 10 * dayMs);
-    const pendingDeleted = Array.from({ length: 4999 }, (_, index) =>
-      Buffer.from(index.toString().padStart(32, '0')).toString('base64url'));
-    for (const key of pendingDeleted) f.objects.set(key, Buffer.alloc(1));
+    const younger = new Date(start + 4 * dayMs).toISOString();
+    const pendingDeleted = Array.from({ length: 5000 }, (_, index) => {
+      const key = opaqueKey(index);
+      return { ...tombstone(key, index < 4999 ? undefined : younger), path: path.join(f.root, key), sha256: firstEntry.sha256 };
+    });
+    for (const { key } of pendingDeleted) f.objects.set(key, Buffer.alloc(1));
     const remote = { ...baseline, pendingDeleted };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
     f.storage.version += 1;
 
     const locked = await f.file('locked-overflow.txt', 'unreadable');
+    const newFile = await f.file('upload-at-limit.txt', 'independent upload');
     await lockSource(locked.entry.path);
     const before = f.commits.length;
-    const full = await sync.run([locked]);
+    const full = await sync.run([locked, newFile]);
     expect(full.failed).toEqual([{ path: locked.entry.path, error: 'Source is locked' }]);
+    expect(full.uploaded).toBe(1);
     expect(full.warnings).toEqual(['pending-delete-limit']);
-    expect(full.manifest.pendingDeleted).toEqual([...pendingDeleted, firstEntry.objectKey]);
+    expect(full.manifest.pendingDeleted).toEqual(pendingDeleted);
+    expect(full.manifest.entries[firstExpired.entry.path]).toEqual(firstEntry);
     expect(full.manifest.entries[nextExpired.entry.path]).toEqual(nextEntry);
-    expect(f.commits[before]?.manifest).toBeDefined();
-    expect(f.commits.slice(before).flatMap(({ deleted }) => deleted)).toEqual(full.manifest.pendingDeleted);
-    expect([...f.objects.keys()].sort()).toEqual([MANIFEST_OBJECT_KEY, nextEntry.objectKey].sort());
+    expect(f.commits[before + 1]?.manifest).toBeDefined();
+    expect(f.commits.slice(before).flatMap(({ deleted }) => deleted)).toEqual(pendingDeleted.slice(0, 4999).map(({ key }) => key));
+    expect(f.objects.has(pendingDeleted[4999].key)).toBe(true);
 
-    const next = await sync.run([locked]);
+    const next = await sync.run([locked, newFile]);
     expect(next.failed).toEqual(full.failed);
     expect(next.warnings).toBeUndefined();
-    expect(next.manifest.entries).toEqual({});
-    expect(next.manifest.pendingDeleted).toEqual([nextEntry.objectKey]);
-    expect(f.events.slice(-2)).toEqual(['manifest-applied', 'deleted']);
-    expect([...f.objects.keys()]).toEqual([MANIFEST_OBJECT_KEY]);
+    expect(Object.keys(next.manifest.entries)).toEqual([newFile.entry.path]);
+    expect(next.manifest.pendingDeleted).toEqual([pendingDeleted[4999],
+      removedVersion(firstEntry, next.manifest.generatedAt), removedVersion(nextEntry, next.manifest.generatedAt)]);
+    f.clock.date = new Date(start + 17 * dayMs);
+    await sync.run([locked, newFile]);
+    expect(f.commits.at(-1)?.deleted).toEqual([pendingDeleted[4999].key, firstEntry.objectKey, nextEntry.objectKey]);
+    expect([...f.objects.keys()].sort()).toEqual([MANIFEST_OBJECT_KEY, next.manifest.entries[newFile.entry.path].objectKey].sort());
   });
 
   it('uses a seven-day default grace and respects a missing marker after losing local state', async () => {
@@ -581,11 +781,14 @@ describe('sync retention', () => {
     expect((await restarted.run([])).manifest.entries[file.entry.path]).toBeUndefined();
   });
 
-  it('runs only backlog recovery while the received manifest is still above 5000 pending deletes', async () => {
+  it('publishes uploads above 5000 pending deletes even when the delete request fails', async () => {
     const f = await fixture();
-    const pendingDeleted = Array.from({ length: 5001 }, (_, index) => `pending-${index}`);
-    const remote: Manifest = { version: 1, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted };
+    const pendingDeleted = Array.from({ length: 5001 }, (_, index) => tombstone(opaqueKey(index)));
+    const keys = pendingDeleted.map(({ key }) => key);
+    f.clock.date = new Date(start + 7 * dayMs);
+    const remote: Manifest = { version: 3, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
+    f.storage.version = 1;
     const attemptedDeletes: string[] = [];
     let failRecovery = true;
     const sync = f.engine({ api: { ...f.api, async commit(uploaded, deleted, manifest, deleteBaseVersion) {
@@ -595,74 +798,76 @@ describe('sync retention', () => {
     } } });
     const file = await f.file('backlog-recovery.txt', 'local upload');
 
-    const blocked = await sync.run([file]);
-    expect(blocked.uploaded).toBe(0);
-    expect(blocked.warnings).toEqual(['pending-delete-limit']);
-    expect(blocked.failed.at(-1)).toEqual({ path: MANIFEST_OBJECT_KEY, error: expect.stringContaining('backlog still exceeds 5000') });
-    expect(blocked.manifest.pendingDeleted).toEqual(pendingDeleted);
-    expect(attemptedDeletes).toEqual(pendingDeleted);
-    expect(f.putKeys).toEqual([]);
-    expect(f.commits).toEqual([]);
-    expect(f.storage.version).toBe(0);
+    const published = await sync.run([file]);
+    expect(published.uploaded).toBe(1);
+    expect(published.warnings).toEqual(['pending-delete-limit']);
+    expect(published.failed).toHaveLength(keys.length);
+    expect(published.failed.at(-1)).toEqual({ path: keys.at(-1), error: 'Delete commit failed: Delete temporarily unavailable' });
+    expect(published.manifest.pendingDeleted).toEqual(pendingDeleted);
+    expect(attemptedDeletes).toEqual(keys);
+    expect(f.storage.version).toBe(2);
 
     failRecovery = false;
     const recovered = await sync.run([file]);
     expect(recovered.failed).toEqual([]);
-    expect(recovered.manifest.pendingDeleted).toBeUndefined();
-    expect(recovered.manifest.entries[file.entry.path]).toBeDefined();
-    expect(attemptedDeletes.slice(pendingDeleted.length)).toEqual(pendingDeleted);
-    expect(f.storage.version).toBe(1);
+    expect(recovered.manifest.pendingDeleted).toEqual(pendingDeleted);
+    expect(recovered.manifest.entries[file.entry.path]).toEqual(published.manifest.entries[file.entry.path]);
+    expect(attemptedDeletes.slice(keys.length)).toEqual(keys);
+    expect((await sync.run([file])).manifest.pendingDeleted).toBeUndefined();
+    expect(f.storage.version).toBe(3);
   });
 
-  it.each([5000, 5001])('protects a rescue target during early recovery of %i pending deletes', async (size) => {
+  it.each([5000, 5001])('waits for rescue publication before recovering %i pending deletes', async (size) => {
     const f = await fixture();
     const file = await f.file('backlogged-rescue.txt', 'old backup still local');
     const baseline = (await f.engine().run([file])).manifest;
-    const oldKey = baseline.entries[file.entry.path]!.objectKey;
-    const unrelated = Array.from({ length: size - 1 }, (_, index) => `backlog-${index}`);
-    const remote = { ...baseline, entries: {}, pendingDeleted: [oldKey, ...unrelated] };
+    const pending = removedVersion(baseline.entries[file.entry.path]!);
+    const oldKey = pending.key;
+    const unrelated = Array.from({ length: size - 1 }, (_, index) => opaqueKey(index));
+    const remote = { ...baseline, entries: {}, pendingDeleted: [pending, ...unrelated.map((key) => tombstone(key))] };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
     f.storage.version += 1;
+    f.clock.date = new Date(start + 7 * dayMs);
 
     f.storage.failManifest = true;
     const sync = f.engine();
     const failed = await sync.run([file]);
     expect(failed.uploaded).toBe(0);
     expect(failed.failed).toEqual([{ path: MANIFEST_OBJECT_KEY, error: 'Manifest save failed: Manifest commit unavailable' }]);
-    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual(unrelated);
+    const pendingKeys = [oldKey, ...unrelated];
+    expect(f.commits.flatMap(({ deleted }) => deleted).filter((key) => pendingKeys.includes(key))).toEqual([]);
     expect(f.objects.has(oldKey)).toBe(true);
 
     f.storage.failManifest = false;
     const recovered = await sync.run([file]);
     expect(recovered.failed).toEqual([]);
     expect(recovered.uploaded).toBe(1);
-    expect(recovered.manifest.pendingDeleted).toEqual([oldKey]);
-    expect(f.events.slice(-2)).toEqual(['manifest-applied', 'deleted']);
-    expect(f.commits.at(-1)?.deleted).toEqual([oldKey]);
+    expect(recovered.manifest.pendingDeleted).toEqual(remote.pendingDeleted);
+    expect(f.events.lastIndexOf('manifest-applied')).toBeLessThan(f.events.lastIndexOf('deleted'));
+    expect(f.commits.flatMap(({ deleted }) => deleted).filter((key) => pendingKeys.includes(key))).toEqual(pendingKeys);
     expect(f.objects.has(oldKey)).toBe(false);
   });
 
-  it('keeps the oversized backlog intact when opaque keys could belong to a rescue target', async () => {
+  it('migrates an oversized legacy backlog of opaque keys while publishing new files', async () => {
     const f = await fixture();
     const file = await f.file('opaque-backlog.txt', 'could be in the backlog');
-    const pendingDeleted = Array.from({ length: 5001 }, (_, index) =>
-      Buffer.from(index.toString().padStart(32, '0')).toString('base64url'));
-    const remote: Manifest = { version: 2, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted };
+    const pendingDeleted = Array.from({ length: 5001 }, (_, index) => opaqueKey(index));
+    const remote = { version: 2, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
     f.storage.version = 1;
 
-    const blocked = await f.engine().run([file]);
-    expect(blocked.warnings).toEqual(['pending-delete-limit']);
-    expect(blocked.manifest.pendingDeleted).toEqual(pendingDeleted);
-    expect(blocked.uploaded).toBe(0);
-    expect(f.putKeys).toEqual([]);
-    expect(f.commits).toEqual([]);
+    const migrated = await f.engine().run([file]);
+    expect(migrated.warnings).toEqual(['pending-delete-limit']);
+    expect(migrated.manifest.version).toBe(3);
+    expect(migrated.manifest.pendingDeleted).toEqual(pendingDeleted.map((key) => tombstone(key)));
+    expect(migrated.uploaded).toBe(1);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
   });
 
-  it('stops CAS retries when the competing manifest adds more than 5000 pending deletes', async () => {
+  it('retries CAS and preserves uploads when the competing manifest adds more than 5000 pending deletes', async () => {
     const f = await fixture();
-    const pendingDeleted = Array.from({ length: 5001 }, (_, index) => `peer-pending-${index}`);
-    const remote: Manifest = { version: 1, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted };
+    const pendingDeleted = Array.from({ length: 5001 }, (_, index) => tombstone(opaqueKey(index)));
+    const remote: Manifest = { version: 3, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted };
     f.storage.conflicts = 1;
     f.storage.onConflict = async () => {
       f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
@@ -671,23 +876,25 @@ describe('sync retention', () => {
     const file = await f.file('peer-backlog.txt', 'local upload');
     const sync = f.engine();
 
-    const blocked = await sync.run([file]);
-    expect(blocked.warnings).toEqual(['pending-delete-limit']);
-    expect(blocked.failed).toEqual([{ path: MANIFEST_OBJECT_KEY, error: expect.stringContaining('backlog still exceeds 5000') }]);
-    expect(blocked.manifest.pendingDeleted).toEqual(pendingDeleted);
-    expect(f.commits.filter(({ manifest }) => manifest)).toHaveLength(1);
-    expect(f.storage.version).toBe(1);
-    expect(await vaultCrypto.decryptJson<Manifest>(f.key, f.objects.get(MANIFEST_OBJECT_KEY)!)).toEqual(remote);
+    const published = await sync.run([file]);
+    expect(published.warnings).toEqual(['pending-delete-limit']);
+    expect(published.failed).toEqual([]);
+    expect(published.uploaded).toBe(1);
+    expect(published.manifest.pendingDeleted).toEqual(pendingDeleted);
+    expect(f.commits.filter(({ manifest }) => manifest)).toHaveLength(2);
+    expect(f.storage.version).toBe(2);
+    expect(await vaultCrypto.decryptJson<Manifest>(f.key, f.objects.get(MANIFEST_OBJECT_KEY)!)).toEqual(published.manifest);
     const key = f.commits[0]!.uploaded[0]!;
-    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([key]);
-    expect(f.objects.has(key)).toBe(false);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    expect(f.objects.has(key)).toBe(true);
 
+    f.clock.date = new Date(start + 7 * dayMs);
     const recovered = await sync.run([file]);
     expect(recovered.failed).toEqual([]);
-    expect(f.commits.flatMap(({ deleted }) => deleted)).toContain(key);
-    expect(f.objects.has(key)).toBe(false);
-    expect(recovered.manifest.pendingDeleted).toBeUndefined();
-    expect(recovered.manifest.entries[file.entry.path]?.objectKey).not.toBe(key);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual(pendingDeleted.map(({ key }) => key));
+    expect(f.objects.has(key)).toBe(true);
+    expect((await sync.run([file])).manifest.pendingDeleted).toBeUndefined();
+    expect(recovered.manifest.entries[file.entry.path]?.objectKey).toBe(key);
   });
 
   it.each([0, 3_600_000, dayMs])('keeps history past current grace when superseded %i ms after missingSince', async (offset) => {
@@ -710,7 +917,8 @@ describe('sync retention', () => {
     const graceExpired = await sync.run([]);
     expect(graceExpired.failed).toEqual([]);
     expect(graceExpired.manifest.entries[filePath]).toEqual({ ...entry, versions: [retained] });
-    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([older.objectKey]);
+    expect(graceExpired.manifest.pendingDeleted).toEqual([removedVersion({ ...older, path: filePath }, graceExpired.manifest.generatedAt)]);
+    expect(f.objects.has(older.objectKey)).toBe(true);
     expect(f.objects.has(retained.objectKey)).toBe(true);
     expect(f.objects.has(entry.objectKey)).toBe(true);
 
@@ -720,7 +928,11 @@ describe('sync retention', () => {
     const expired = await sync.run([]);
     expect(expired.failed).toEqual([]);
     expect(expired.manifest.entries[filePath]).toBeUndefined();
-    expect(f.commits.at(-1)?.deleted).toEqual([retained.objectKey, entry.objectKey]);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    expect(expired.manifest.pendingDeleted?.map(({ key }) => key)).toEqual([older.objectKey, retained.objectKey, entry.objectKey]);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await sync.run([]);
+    expect(f.commits.at(-1)?.deleted).toEqual([older.objectKey, retained.objectKey, entry.objectKey]);
   });
 
   it('restores the former version during the past deletion interval after the same contents reappear', async () => {
@@ -782,6 +994,9 @@ describe('sync retention', () => {
     const pruned = await sync.run([replacement]);
     expect(pruned.failed).toEqual([]);
     expect(pruned.manifest.entries[file.entry.path].versions).toBeUndefined();
+    expect(f.objects.has(original.objectKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await sync.run([replacement]);
     expect(f.objects.has(original.objectKey)).toBe(false);
   });
 
@@ -815,6 +1030,9 @@ describe('sync retention', () => {
     const switched = await f.engine({ retentionDays: 0 }).run([second]);
     expect(switched.manifest.retentionDays).toBe(0);
     expect(switched.manifest.entries[first.entry.path].versions).toBeUndefined();
+    expect(f.objects.has(previousKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await nextDevice.run([second]);
     expect(f.objects.has(previousKey)).toBe(false);
     expect(f.commits.at(-1)?.deleted).toEqual([previousKey]);
     expect(() => f.engine({ retentionDays: 1 as RetentionDays })).toThrow(RangeError);
@@ -858,6 +1076,9 @@ describe('sync retention', () => {
     f.clock.date = new Date(start + 8 * dayMs + 1);
     expect((await sync.run([])).manifest.entries[filePath]).toBeUndefined();
     const deleted = [initial.objectKey, initial.versions![0].objectKey];
+    expect(deleted.every((key) => f.objects.has(key))).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await sync.run([]);
     expect(f.commits.at(-1)?.deleted).toEqual(expect.arrayContaining(deleted));
     expect(deleted.every((key) => !f.objects.has(key))).toBe(true);
   });
@@ -877,6 +1098,9 @@ describe('sync retention', () => {
     f.clock.date = new Date(start + dayMs + 1);
     const pruned = await sync.run([after]);
     expect(pruned.manifest.entries[first.entry.path].versions).toBeUndefined();
+    expect(f.objects.has(previous.objectKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await sync.run([after]);
     expect(f.events.at(-1)).toBe('deleted');
     expect(f.objects.has(previous.objectKey)).toBe(false);
   });
@@ -917,6 +1141,9 @@ describe('sync retention', () => {
     f.clock.date = new Date(f.clock.date.getTime() + dayMs + 1);
     const afterAdvance = await sync.run([replacement]);
     expect(afterAdvance.failed).toEqual([]);
+    expect(f.objects.has(old.objectKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await sync.run([replacement]);
     expect(f.commits.at(-1)?.deleted).toEqual([old.objectKey]);
     expect(f.objects.has(old.objectKey)).toBe(false);
     expect(f.commits.flatMap(({ deleted }) => deleted).filter((key) => key !== old.objectKey)).toEqual([attemptedKey, abandonedStagingKey]);
@@ -930,11 +1157,12 @@ describe('sync retention', () => {
     const first = await f.file('conflict.txt', 'initial');
     const baseline = (await sync.run([first])).manifest;
     const old = baseline.entries[first.entry.path];
+    f.clock.date = new Date(start + 7 * dayMs);
     f.storage.conflicts = 1;
     f.storage.onConflict = async () => {
       const other = '/other-device/moved.txt';
       const latest: Manifest = {
-        ...baseline, retentionDays: 7, pendingDeleted: [old.objectKey],
+        ...baseline, retentionDays: 7, pendingDeleted: [removedVersion(old)],
         entries: { [other]: { ...old, path: other } },
       };
       f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, latest)));
@@ -969,6 +1197,9 @@ describe('sync retention', () => {
 
     f.storage.failManifest = false;
     expect((await sync.run([second])).retainedVersionBytes).toBe(0);
+    expect(f.objects.has(old.objectKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await sync.run([second]);
     expect(f.commits.at(-1)?.deleted).toEqual([old.objectKey]);
     expect(f.objects.has(old.objectKey)).toBe(false);
   });
@@ -1062,6 +1293,9 @@ describe('sync retention', () => {
     expect(removed.manifest.entries[aPath].missingSince).toBeUndefined();
     expect(removed.manifest.entries[bPath]).toBeUndefined();
     expect(f.objects.has(removed.manifest.entries[aPath].objectKey)).toBe(true);
+    expect(f.objects.has(missing.manifest.entries[bPath].objectKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await syncB.run([]);
     expect(f.objects.has(missing.manifest.entries[bPath].objectKey)).toBe(false);
   });
 
@@ -1253,7 +1487,8 @@ describe('sync retention', () => {
     f.storage.onConflict = async () => {
       // Publish the peer's snapshots of the same logical path without touching the local source.
       const entries = f.storage.conflicts === 1 ? {} : { [filePath]: remoteEntry };
-      const manifest = { ...baseline, entries, pendingDeleted: [original.objectKey] };
+      const enqueuedAt = existingHistory ? undefined : new Date(publicationTime).toISOString();
+      const manifest = { ...baseline, entries, pendingDeleted: [removedVersion(original, enqueuedAt)] };
       f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, manifest)));
       f.storage.version += 1;
     };
@@ -1281,7 +1516,7 @@ describe('sync retention', () => {
       }]);
     } else {
       expect(saved).toEqual(remoteEntry);
-      expect(commits.flatMap(({ deleted }) => deleted)).toEqual([rescueKey]);
+      expect(commits.flatMap(({ deleted }) => deleted)).toEqual(existingHistory ? [original.objectKey, rescueKey] : [rescueKey]);
     }
     expect([...f.objects.keys()].filter((key) => /^manifest-/.test(key))).toEqual([]);
     const dest = path.join(f.root, 'restore-adopted');
@@ -1307,12 +1542,12 @@ describe('sync retention', () => {
       const recovered = await restarted.run([], undefined, remoteScan);
       expect(recovered.failed).toEqual([]);
       expect(recovered.uploaded).toBe(loseReply ? 1 : 0);
-      expect(f.objects.has(original.objectKey)).toBe(false);
+      expect(f.objects.has(original.objectKey)).toBe(!existingHistory);
     }
     expect((await state.load()).unpublishedUploads).toBeUndefined();
     expect((await state.load()).pendingManifest).toBeUndefined();
     if (retained) {
-      expect(f.objects.has(original.objectKey)).toBe(false);
+      expect(f.objects.has(original.objectKey)).toBe(true);
       const historyDest = path.join(f.root, 'restore-rescued-history');
       expect(await restarted.restore(historyDest, { filter: (candidatePath) => candidatePath === filePath, asOf: original.uploadedAt }))
         .toEqual({ restored: 1 });
@@ -1326,10 +1561,124 @@ describe('sync retention', () => {
       const pruned = await otherDevice.run([]);
       expect(pruned.failed).toEqual([]);
       expect(pruned.manifest.entries[filePath]).toEqual(remoteEntry);
+      expect(f.objects.has(rescueKey)).toBe(true);
+      f.clock.date = new Date(publicationTime + 8 * dayMs + 1);
+      await otherDevice.run([]);
       expect(f.objects.has(rescueKey)).toBe(false);
       expect(f.objects.has(remoteEntry.objectKey)).toBe(true);
     }
+    f.clock.date = new Date(publicationTime + 8 * dayMs + 1);
+    await restarted.run([], undefined, remoteScan);
+    expect(f.objects.has(original.objectKey)).toBe(false);
   });
+
+  it('keeps the old A backup if rescue fails and the competing manifest publishes B', async () => {
+    const f = await fixture();
+    const local = await f.file('failed-rescue.txt', 'A');
+    const unrelated = await f.file('unrelated-pending.txt', 'obsolete backup');
+    const baseline = (await f.engine().run([local, unrelated])).manifest;
+    const removedA = removedVersion(baseline.entries[local.entry.path]);
+    const removedOther = removedVersion(baseline.entries[unrelated.entry.path]);
+    const peer = await fixture();
+    const peerFile = await peer.file('failed-rescue.txt', 'B');
+    const peerBackup = await peer.engine({ key: f.key }).run([peerFile]);
+    const remoteB = { ...peerBackup.manifest.entries[peerFile.entry.path], path: local.entry.path };
+    f.objects.set(remoteB.objectKey, peer.objects.get(remoteB.objectKey)!);
+    f.clock.date = new Date(start + 7 * dayMs);
+    f.storage.conflicts = 2;
+    f.storage.onConflict = async () => {
+      const entries = f.storage.conflicts === 1 ? {} : { [local.entry.path]: remoteB };
+      const manifest = { ...baseline, entries, pendingDeleted: [removedA, removedOther] };
+      f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, manifest)));
+      f.storage.version += 1;
+    };
+    const sync = f.engine({ api: { ...f.api, async commit(uploaded, deleted, manifest, deleteBaseVersion) {
+      const result = await f.api.commit(uploaded, deleted, manifest, deleteBaseVersion);
+      return uploaded.length > 0 && f.storage.conflicts === 1 ? { ...result, rejectedObjectKeys: uploaded } : result;
+    } } });
+    const trigger = await f.file('failed-rescue-trigger.txt', 'independent upload');
+
+    const result = await sync.run([local, trigger]);
+    expect(result.failed).toEqual([{ path: local.entry.path, error: 'Uploaded object was rejected by the server' }]);
+    expect(result.uploaded).toBe(1);
+    expect(result.manifest.entries[local.entry.path]).toEqual(remoteB);
+    const deleted = f.commits.flatMap((commit) => commit.deleted);
+    expect(deleted).not.toContain(removedA.key);
+    expect(deleted).toContain(removedOther.key);
+    expect(f.objects.has(removedA.key)).toBe(true);
+    expect(f.objects.has(removedOther.key)).toBe(false);
+    expect(f.objects.has(remoteB.objectKey)).toBe(true);
+  });
+
+  it.each([false, true])(
+    'uses a new publication time or defers a metadata-identical rescue with different bytes (peer current: %s)', async (hasPeer) => {
+      const f = await fixture();
+      const stateStore = createMemoryStateStore();
+      const sync = f.engine({ stateStore });
+      const local = await f.file('changed-during-rescue.txt', 'A');
+      const filePath = local.entry.path;
+      const fixedMtime = new Date(start - dayMs);
+      await utimes(filePath, fixedMtime, fixedMtime);
+      local.entry.mtimeMs = (await stat(filePath)).mtimeMs;
+      const baseline = (await sync.run([local])).manifest;
+      const original = baseline.entries[filePath];
+      const pending = removedVersion(original);
+      const peer = await fixture();
+      const peerFile = await peer.file('changed-during-rescue.txt', 'B');
+      await utimes(peerFile.entry.path, fixedMtime, fixedMtime);
+      peerFile.entry.mtimeMs = (await stat(peerFile.entry.path)).mtimeMs;
+      const peerBackup = await peer.engine({ key: f.key }).run([peerFile]);
+      const remote = { ...peerBackup.manifest.entries[peerFile.entry.path], path: filePath };
+      f.objects.set(remote.objectKey, peer.objects.get(remote.objectKey)!);
+      f.clock.date = new Date(start + 7 * dayMs);
+      const trigger = await f.file('changed-during-rescue-trigger.txt', 'independent upload');
+      f.storage.conflicts = hasPeer ? 2 : 1;
+      let conflict = 0;
+      f.storage.onConflict = async () => {
+        conflict += 1;
+        if (conflict === 1) {
+          await writeFile(filePath, 'C');
+          await utimes(filePath, fixedMtime, fixedMtime);
+          expect(await stat(filePath)).toMatchObject({ size: original.size, mtimeMs: original.mtimeMs });
+        }
+        const entries = conflict === 1 ? {} : { [filePath]: remote };
+        const manifest = { ...baseline, entries, pendingDeleted: [pending] };
+        f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, manifest)));
+        f.storage.version += 1;
+      };
+      const before = f.commits.length;
+
+      const result = await sync.run([local, trigger]);
+      const entry = result.manifest.entries[filePath];
+      const attempted = f.commits.slice(before).flatMap(({ uploaded }) => uploaded).at(-1)!;
+      if (hasPeer) {
+        expect(result.uploaded).toBe(1);
+        expect(result.failed).toEqual([{ path: filePath, error: 'Rescue history deferred: original upload time is unavailable' }]);
+        expect(entry).toEqual(remote);
+        expect(f.objects.has(pending.key)).toBe(true);
+        expect(f.objects.has(attempted)).toBe(true);
+        const rescueStage = f.commits.slice(before).filter(({ manifest }) => manifest)[1]!.manifest!;
+        expect((await stateStore.load()).unpublishedUploads).toEqual([[attempted, rescueStage.baseVersion]]);
+        expect(await sync.plan([local, trigger])).toContainEqual(expect.objectContaining({ path: filePath, action: 'upload' }));
+        const retry = await sync.run([local, trigger]);
+        expect(retry.failed).toEqual([]);
+        expect(retry.uploaded).toBe(1);
+        expect(retry.manifest.entries[filePath].sha256).not.toBe(remote.sha256);
+        expect(retry.manifest.entries[filePath].versions?.[0].objectKey).toBe(remote.objectKey);
+        expect(f.objects.has(pending.key)).toBe(false);
+      } else {
+        expect(result.uploaded).toBe(2);
+        expect(result.failed).toEqual([]);
+        expect(entry.objectKey).toBe(attempted);
+        expect(entry.sha256).not.toBe(original.sha256);
+        expect(entry.uploadedAt).toBe(result.manifest.generatedAt);
+        expect(entry.uploadedAt).not.toBe(original.uploadedAt);
+        const dest = path.join(f.root, 'restore-changed-rescue');
+        expect(await sync.restore(dest, (candidatePath) => candidatePath === filePath)).toEqual({ restored: 1 });
+        expect(await readFile(f.restoredPath(dest, filePath), 'utf8')).toBe('C');
+      }
+    },
+  );
 
   it('keeps a peer publication and journals a rescue with no original upload time', async () => {
     const f = await fixture();
@@ -1339,7 +1688,8 @@ describe('sync retention', () => {
     const peer = (await f.engine().run([newer])).manifest;
     const remoteEntry = peer.entries[filePath]!;
     const pendingKey = 'pending-during-deferred-rescue';
-    peer.pendingDeleted = [pendingKey];
+    peer.pendingDeleted = [tombstone(pendingKey)];
+    f.clock.date = new Date(start + 7 * dayMs);
     f.objects.set(pendingKey, Buffer.alloc(1));
     const missing = { ...peer, entries: {} };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, missing)));
@@ -1392,7 +1742,7 @@ describe('sync retention', () => {
     f.storage.conflicts = 2;
     f.storage.onConflict = async () => {
       if (f.storage.conflicts !== 1) return;
-      const withoutLocal: Manifest = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
+      const withoutLocal: Manifest = { ...baseline, entries: {}, pendingDeleted: [removedVersion(baseline.entries[filePath])] };
       f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, withoutLocal)));
       f.storage.version += 1;
       if (sourceDisappears) await rm(filePath);
@@ -1556,6 +1906,9 @@ describe('sync retention', () => {
     const expired = await otherDevice.run([]);
     expect(expired.failed).toEqual([]);
     expect(expired.manifest.entries[filePath]).toBeUndefined();
+    expect(f.objects.has(objectKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await otherDevice.run([]);
     expect(f.objects.has(objectKey)).toBe(false);
   });
 
@@ -1594,6 +1947,9 @@ describe('sync retention', () => {
     const expired = await otherDevice.run([replacement]);
     expect(expired.failed).toEqual([]);
     expect(expired.manifest.entries[filePath]).not.toHaveProperty('versions');
+    expect(f.objects.has(objectKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await otherDevice.run([replacement]);
     expect(f.objects.has(objectKey)).toBe(false);
   });
 
@@ -1728,6 +2084,10 @@ describe('sync retention', () => {
     expect(expired.failed).toEqual([]);
     expect(expired.manifest.entries[missing.entry.path]).toBeUndefined();
     expect(expired.manifest.entries[changed.entry.path]!.versions).toBeUndefined();
+    expect(f.objects.has(missingKey)).toBe(true);
+    expect(f.objects.has(historyKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await sync.run([changed]);
     expect(f.objects.has(missingKey)).toBe(false);
     expect(f.objects.has(historyKey)).toBe(false);
   });
@@ -1781,18 +2141,23 @@ describe('sync retention', () => {
     f.clock.date = new Date(start + 25 * 60 * 60 * 1000 + 1);
     const pruned = await deviceB.run([replacement]);
     expect(pruned.manifest.entries[filePath]!.versions).toBeUndefined();
+    expect(f.objects.has(oldKey)).toBe(true);
+    f.clock.date = new Date(f.clock.date.getTime() + 7 * dayMs);
+    await deviceB.run([replacement]);
     expect(f.objects.has(oldKey)).toBe(false);
   });
 });
 
 describe('strict remote manifest loading', () => {
-  it('reads a version 1 manifest and upgrades it exactly once on a sync with no other changes', async () => {
+  it.each([1, 2])('upgrades a v%i manifest and its legacy pending keys exactly once with no other changes', async (version) => {
     const f = await fixture();
     const sync = f.engine();
     const local = await f.file('legacy.txt', 'legacy backup');
     const original = await sync.run([local]);
-    expect(original.manifest.version).toBe(2);
-    const legacy = { version: 1, generatedAt: original.manifest.generatedAt, entries: original.manifest.entries };
+    expect(original.manifest.version).toBe(3);
+    const pendingKey = opaqueKey(1);
+    f.objects.set(pendingKey, Buffer.alloc(1));
+    const legacy = { ...original.manifest, version, pendingDeleted: [pendingKey, pendingKey] };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, legacy)));
 
     expect(await sync.plan([local])).toMatchObject([{ path: local.entry.path, action: 'unchanged' }]);
@@ -1803,12 +2168,66 @@ describe('strict remote manifest loading', () => {
     const updated = await sync.run([local]);
     expect(updated.failed).toEqual([]);
     expect(updated.uploaded).toBe(0);
-    expect(updated.manifest).toEqual({ ...legacy, version: 2 });
+    expect(updated.manifest).toEqual({ ...legacy, version: 3, generatedAt: f.clock.date.toISOString(),
+      pendingDeleted: [tombstone(pendingKey, f.clock.date.toISOString())] });
     expect(await vaultCrypto.decryptJson<Manifest>(f.key, f.objects.get(MANIFEST_OBJECT_KEY)!)).toEqual(updated.manifest);
     expect(f.storage.version).toBe(2);
     expect((await sync.run([local])).manifest).toEqual(updated.manifest);
     expect(f.storage.version).toBe(2);
     expect(f.commits.slice(commitStart)).toEqual([{ uploaded: [], deleted: [], manifest: expect.objectContaining({ baseVersion: 1 }) }]);
+    expect(f.objects.has(pendingKey)).toBe(true);
+  });
+
+  it('starts the full rescue window at the first trusted publication after migrating with an untrusted clock', async () => {
+    const f = await fixture();
+    const key = opaqueKey(1);
+    const legacy = { version: 2, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted: [key] };
+    f.objects.set(key, Buffer.alloc(1));
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, legacy)));
+    f.storage.version = 1;
+    f.storage.serverTimeMs = start - 8 * dayMs;
+
+    const migrated = await f.engine().run([]);
+    expect(migrated.manifest.version).toBe(3);
+    expect(migrated.warnings).toEqual(['deletion-paused-untrusted-clock']);
+    expect(migrated.manifest.pendingDeleted).toEqual([
+      { ...tombstone(key, new Date(start - 8 * dayMs).toISOString()), enqueuedAtUnverified: true },
+    ]);
+    expect(f.objects.has(key)).toBe(true);
+
+    f.storage.serverTimeMs = undefined;
+    const verifiedAt = start + 8 * dayMs;
+    f.clock.date = new Date(verifiedAt);
+    const peer = f.engine();
+    const verified = await peer.run([]);
+    expect(verified.manifest.pendingDeleted).toEqual([tombstone(key, f.clock.date.toISOString())]);
+    expect(f.commits.at(-1)?.manifest).toBeDefined();
+    expect(f.objects.has(key)).toBe(true);
+    f.clock.date = new Date(verifiedAt + 7 * dayMs - 1);
+    await peer.run([]);
+    expect(f.objects.has(key)).toBe(true);
+    f.clock.date = new Date(verifiedAt + 7 * dayMs);
+    await peer.run([]);
+    expect(f.commits.at(-1)?.deleted).toEqual([key]);
+    expect(f.objects.has(key)).toBe(false);
+  });
+
+  it.each([
+    ['legacy string in v3', [opaqueKey(1)]],
+    ['reserved key', [tombstone(MANIFEST_OBJECT_KEY)]],
+    ['bad hash', [{ ...tombstone(opaqueKey(1)), sha256: 'invalid' }]],
+    ['bad path', [{ ...tombstone(opaqueKey(1)), path: '/bad\0path' }]],
+    ['bad time', [{ ...tombstone(opaqueKey(1)), enqueuedAt: '2026-02-29T00:00:00Z' }]],
+    ['bad flag', [{ ...tombstone(opaqueKey(1)), enqueuedAtUnverified: 'true' }]],
+    ['duplicate keys', [tombstone(opaqueKey(1)), tombstone(opaqueKey(1))]],
+  ])('rejects a malformed tombstone list (%s) before writing', async (_, pendingDeleted) => {
+    const f = await fixture();
+    const manifest = { version: 3, generatedAt: f.clock.date.toISOString(), entries: {}, pendingDeleted };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, manifest)));
+    f.storage.version = 1;
+    await expect(f.engine().run([await f.file('malformed-tombstone.txt', 'local file')])).rejects.toThrow(/invalid pending deletes/);
+    expect(f.commits).toEqual([]);
+    expect(f.putKeys).toEqual([]);
   });
 
   it('reads false and orphaned timestamp flags and omits them when writing the manifest', async () => {
@@ -1872,7 +2291,7 @@ describe('strict remote manifest loading', () => {
     const metadata = { size: 1, mtimeMs: 0, sha256: 'a'.repeat(64), uploadedAt: timestamp };
     const historical = { ...metadata, objectKey: 'history-key', supersededAt: timestamp };
     const entry = { ...metadata, path: '/first', objectKey: 'current-key', versions: [historical], missingSince: timestamp };
-    const manifest: Manifest = {
+    const manifest: Omit<Manifest, 'pendingDeleted'> & { pendingDeleted: string[] } = {
       version: 1, generatedAt: timestamp, entries: { [entry.path]: entry }, pendingDeleted: ['unreferenced-key'],
     };
     switch (field) {
@@ -1911,7 +2330,7 @@ describe('strict remote manifest loading', () => {
     ['decryption', /JSON|ciphertext/i],
     ['JSON', SyntaxError],
     ['schema', /invalid shape/],
-    ['version 3', /invalid shape/],
+    ['version 4', /invalid shape/],
     ['retention', /invalid shape/],
     ['version metadata', /invalid version metadata/],
     ['invalid date', /invalid shape/],
@@ -1940,7 +2359,7 @@ describe('strict remote manifest loading', () => {
       versions: [{ objectKey: 'bad/key', size: 1, mtimeMs: 0, sha256: 'a'.repeat(64), uploadedAt: generatedAt, supersededAt: generatedAt }],
     } } : {};
     const payload = mode === 'decryption' ? Buffer.from('invalid ciphertext') : await vaultCrypto.encryptJson(f.key, {
-      version: mode === 'schema' ? 99 : mode === 'version 3' ? 3 : 1, generatedAt, retentionDays: mode === 'retention' ? 1 : 7, entries,
+      version: mode === 'schema' ? 99 : mode === 'version 4' ? 4 : 1, generatedAt, retentionDays: mode === 'retention' ? 1 : 7, entries,
     });
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(payload));
     const sync = f.engine({

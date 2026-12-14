@@ -1490,6 +1490,12 @@ describe('createSyncEngine', () => {
     expect((await sync.plan([])).find((item) => item.path === filePath)?.action).toBe('delete-expired');
     const deleted = await sync.run([]);
     expect(deleted.manifest.entries[filePath]).toBeUndefined();
+    const key = reappeared.manifest.entries[filePath]!.objectKey;
+    expect(deleted.manifest.pendingDeleted).toContainEqual(expect.objectContaining({ key, path: filePath }));
+    expect(storage.objects.has(key)).toBe(true);
+    currentTime = new Date('2026-02-09T00:00:00.000Z');
+    storage.state.serverTimeMs = currentTime.getTime();
+    await sync.run([]);
     expect(storage.commits.at(-1)?.deleted).toContain(reappeared.manifest.entries[filePath]!.objectKey);
   });
 
@@ -2119,7 +2125,7 @@ describe('createSyncEngine', () => {
       });
 
       const result = await restart().run([local], undefined, options(a));
-      expect(result).toMatchObject({ failed: [], uploaded: 1, manifest: { version: 2 } });
+      expect(result).toMatchObject({ failed: [], uploaded: 1, manifest: { version: 3 } });
       expect(result.manifest.entries[a].sha256).toBe(staged.entries[a].sha256);
       expect(storage.commits.at(-1)?.manifest?.stagingKey).not.toBe(original.stagingKey);
       expect(storage.objects.has(original.stagingKey)).toBe(false);
@@ -2477,16 +2483,25 @@ describe('createSyncEngine', () => {
       entries: { ...baseManifest.entries, [remoteOnlyPath]: entry(remoteOnlyPath) },
     };
 
-    const result = await engine(storage, crypto, {
+    let currentTime = new Date('2026-01-01T00:00:00.000Z');
+    const sync = engine(storage, crypto, {
       stateStore: createMemoryStateStore({ version: 1, knownPaths: Object.keys(baseManifest.entries), updatedAt: '2025-01-01T00:00:00.000Z' }),
-      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      now: () => currentTime,
       graceDays: 30,
-    }).run([]);
+    });
+    const result = await sync.run([]);
 
     expect(result.failed).toEqual([]);
     expect(result.manifest.entries[expiredPath]).toBeUndefined();
     expect(result.manifest.entries[missingPath]?.missingSince).toBe('2026-01-01T00:00:00.000Z');
     expect(result.manifest.entries[remoteOnlyPath]).toBeDefined();
+    expect(result.manifest.pendingDeleted).toEqual([
+      expect.objectContaining({ key: baseManifest.entries[expiredPath].objectKey, path: expiredPath }),
+    ]);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    currentTime = new Date('2026-01-08T00:00:00.000Z');
+    storage.state.serverTimeMs = currentTime.getTime();
+    await sync.run([]);
     expect(storage.commits.at(-1)?.deleted).toContain(baseManifest.entries[expiredPath]?.objectKey);
     expect(storage.commits.filter(({ manifest }) => manifest !== undefined).map(({ manifest }) => manifest?.baseVersion)).toEqual([1, 2]);
   });
@@ -2632,14 +2647,21 @@ describe('createSyncEngine', () => {
     const manifest: Manifest = { version: 1, generatedAt: '2025-01-01T00:00:00.000Z', entries };
     storage.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await crypto.encryptJson(new Uint8Array([1]), manifest)));
 
-    const result = await engine(storage, crypto, {
+    let currentTime = new Date('2026-01-01T00:00:00.000Z');
+    const sync = engine(storage, crypto, {
       stateStore: createMemoryStateStore({ version: 1, knownPaths: Object.keys(entries), updatedAt: '2025-01-01T00:00:00.000Z' }),
       concurrency: 25,
-      now: () => new Date('2026-01-01T00:00:00.000Z'),
+      now: () => currentTime,
       graceDays: 30,
-    }).run(candidates);
+    });
+    const result = await sync.run(candidates);
 
     expect(result.failed).toEqual([]);
+    expect(result.manifest.pendingDeleted).toHaveLength(501);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    currentTime = new Date('2026-01-08T00:00:00.000Z');
+    storage.state.serverTimeMs = currentTime.getTime();
+    expect((await sync.run(candidates)).failed).toEqual([]);
     expect(storage.commits.map(({ uploaded, manifest, deleted }) => [uploaded.length, Boolean(manifest), deleted.length])).toEqual([
       [500, false, 0], [1, false, 0], [0, true, 0], [0, false, 500], [0, false, 1],
     ]);
@@ -2718,9 +2740,19 @@ describe('createSyncEngine', () => {
     const manifest: Manifest = { version: 1, generatedAt: '2025-01-01T00:00:00.000Z', entries };
     storage.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await crypto.encryptJson(new Uint8Array([1]), manifest)));
 
-    const result = await engine(storage, crypto, { stateStore: createMemoryStateStore({ version: 1, knownPaths: Object.keys(entries), updatedAt: '2025-01-01T00:00:00.000Z' }) }).run([]);
+    let currentTime = new Date('2026-01-01T00:00:00.000Z');
+    const sync = engine(storage, crypto, {
+      now: () => currentTime,
+      stateStore: createMemoryStateStore({ version: 1, knownPaths: Object.keys(entries), updatedAt: '2025-01-01T00:00:00.000Z' }),
+    });
+    const result = await sync.run([]);
 
     expect(result.failed).toEqual([]);
+    expect(result.manifest.pendingDeleted).toHaveLength(1001);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    currentTime = new Date('2026-01-08T00:00:00.000Z');
+    storage.state.serverTimeMs = currentTime.getTime();
+    expect((await sync.run([])).failed).toEqual([]);
     expect(storage.commits.map(({ deleted }) => deleted.length)).toEqual([0, 500, 500, 1]);
     expect(storage.commits.at(-1)?.uploaded).toEqual([]);
     expect(storage.commits[0]?.manifest?.stagingKey).toMatch(/^manifest-[A-Za-z0-9_-]{16,64}\.enc$/);
@@ -2733,15 +2765,20 @@ describe('createSyncEngine', () => {
     const filePath = path.join(dir, 'commit-state.txt');
     await writeFile(filePath, 'state transitions');
     const storage = makeFakeStorage(fakeCipher());
-    const sync = engine(storage, fakeCipher(), { graceDays: 0 });
+    let currentTime = new Date('2026-01-01T00:00:00.000Z');
+    const sync = engine(storage, fakeCipher(), { graceDays: 0, now: () => currentTime });
 
     const first = await sync.run([await candidate(filePath)]);
     const oldKey = first.manifest.entries[filePath]!.objectKey;
     await sync.run([]);
-    storage.state.failCommitCalls.add(storage.state.commitCallCount + 2);
-    const deleted = await sync.run([]);
-    expect(deleted.manifest.entries[filePath]).toBeUndefined();
-    expect(deleted.failed.map((failure) => failure.path)).toEqual([oldKey]);
+    const pending = await sync.run([]);
+    expect(pending.manifest.entries[filePath]).toBeUndefined();
+    expect(pending.failed).toEqual([]);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    currentTime = new Date('2026-01-08T00:00:00.000Z');
+    storage.state.serverTimeMs = currentTime.getTime();
+    storage.state.failCommitCalls.add(storage.state.commitCallCount + 1);
+    expect((await sync.run([])).failed.map((failure) => failure.path)).toEqual([oldKey]);
     expect(storage.objects.has(oldKey)).toBe(true);
 
     const beforeRetry = storage.commits.length;
