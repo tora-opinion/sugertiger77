@@ -1,20 +1,34 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MANIFEST_OBJECT_KEY, type Classification, type CommitRequest, type Manifest, type RetentionDays } from 'r2-vault-contracts';
 import { vaultCrypto } from '../../src/crypto/index.js';
 import { createApiClient, createSyncEngine, listVersions, VaultApiError, type SyncEngineOptions, type VaultApiClient } from '../../src/sync/index.js';
 import { createFileStateStore, createMemoryStateStore } from '../../src/sync/state-store.js';
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, open: vi.fn(actual.open) };
+});
 
 const tempDirs: string[] = [];
 const dayMs = 86_400_000;
 const start = Date.UTC(2026, 0, 1);
 
 afterEach(async () => {
+  vi.mocked(open).mockReset();
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
+
+async function lockSource(filePath: string): Promise<void> {
+  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  vi.mocked(open).mockImplementation(async (source, flags, mode) => {
+    if (source === filePath) throw Object.assign(new Error('Source is locked'), { code: 'EBUSY' });
+    return actual.open(source, flags, mode);
+  });
+}
 
 async function fixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), 'r2-vault-retention-'));
@@ -304,14 +318,14 @@ describe('sync retention', () => {
     'preserves the pending backup when rescue fails at %s and deletes it after a successful retry', async (step) => {
       const f = await fixture();
       const local = await f.file('pending-rescue.txt', 'still on this device');
-      const baseline = (await f.engine().run([local])).manifest;
+      const stateStore = createMemoryStateStore();
+      const baseline = (await f.engine({ stateStore }).run([local])).manifest;
       const oldKey = baseline.entries[local.entry.path]!.objectKey;
       const remote = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
       f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
       f.storage.version += 1;
 
       let failing = true;
-      const stateStore = createMemoryStateStore();
       const sync = f.engine({
         stateStore,
         fetch: async (input, init) => {
@@ -331,6 +345,7 @@ describe('sync retention', () => {
       expect(await vaultCrypto.decryptJson(f.key, f.objects.get(MANIFEST_OBJECT_KEY)!)).toEqual(remote);
       expect(f.objects.has(oldKey)).toBe(true);
       expect(f.commits.flatMap(({ deleted }) => deleted)).not.toContain(oldKey);
+      expect((await stateStore.load()).knownPaths).toContain(local.entry.path);
 
       failing = false;
       const recovered = await f.engine({ stateStore }).run([local]);
@@ -346,6 +361,40 @@ describe('sync retention', () => {
       expect(await readFile(f.restoredPath(dest, local.entry.path), 'utf8')).toBe('still on this device');
     },
   );
+
+  it.each(['new', 'previously backed up'] as const)('flushes pending deletes while a %s file stays locked', async (status) => {
+    const f = await fixture();
+    const obsolete = await f.file('obsolete.txt', 'old backup');
+    const original = await f.file('locked.txt', 'original');
+    const stateStore = createMemoryStateStore();
+    const sync = f.engine({ stateStore });
+    const backedUp = status === 'previously backed up';
+    const baseline = (await sync.run(backedUp ? [obsolete, original] : [obsolete])).manifest;
+    const { [obsolete.entry.path]: removed, ...entries } = baseline.entries;
+    const oldKey = removed!.objectKey;
+    const current = entries[original.entry.path];
+    const remote = { ...baseline, entries, pendingDeleted: [oldKey] };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
+    f.storage.version += 1;
+
+    const locked = await f.file('locked.txt', 'updated contents');
+    await lockSource(locked.entry.path);
+    const trigger = await f.file('trigger.txt', 'independent upload');
+    const first = await sync.run([locked, trigger]);
+    expect(first.failed).toEqual([{ path: locked.entry.path, error: 'Source is locked' }]);
+    expect(first.manifest.entries[locked.entry.path]).toEqual(current);
+    expect(first.uploaded).toBe(1);
+    expect(f.events.slice(-2)).toEqual(['manifest-applied', 'deleted']);
+    expect(f.commits.at(-1)?.deleted).toEqual([oldKey]);
+    expect(f.objects.has(oldKey)).toBe(false);
+
+    const changedTrigger = await f.file('trigger.txt', 'another independent upload');
+    const next = await sync.run([locked, changedTrigger]);
+    expect(next.failed).toEqual(first.failed);
+    expect(next.manifest.entries[locked.entry.path]).toEqual(current);
+    expect(next.manifest.pendingDeleted).toBeUndefined();
+    if (current) expect(f.objects.has(current.objectKey)).toBe(true);
+  });
 
   it('keeps a pending backup even when journal cleanup and an unrelated publication succeed', async () => {
     const f = await fixture();
@@ -369,6 +418,31 @@ describe('sync retention', () => {
     expect(f.commits.flatMap(({ deleted }) => deleted)).not.toContain(oldKey);
     expect(f.objects.has(oldKey)).toBe(true);
     expect((await stateStore.load()).unpublishedUploads).toBeUndefined();
+  });
+
+  it('protects a locked target whose current backup moves to pending deletes during a conflict', async () => {
+    const f = await fixture();
+    const original = await f.file('locked-during-rebase.txt', 'old backup');
+    const baseline = (await f.engine().run([original])).manifest;
+    const oldKey = baseline.entries[original.entry.path]!.objectKey;
+    const locked = await f.file('locked-during-rebase.txt', 'updated contents');
+    const trigger = await f.file('trigger-rebase.txt', 'independent upload');
+    await lockSource(locked.entry.path);
+    const stateStore = createMemoryStateStore();
+    f.storage.conflicts = 1;
+    f.storage.onConflict = async () => {
+      const remote = { ...baseline, entries: {}, pendingDeleted: [oldKey] };
+      f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
+      f.storage.version += 1;
+    };
+
+    const result = await f.engine({ stateStore }).run([locked, trigger]);
+    expect(result.failed).toEqual([{ path: locked.entry.path, error: 'Source is locked' }]);
+    expect(result.uploaded).toBe(1);
+    expect(result.manifest.entries[locked.entry.path]).toBeUndefined();
+    expect(result.manifest.pendingDeleted).toEqual([oldKey]);
+    expect(f.commits.flatMap(({ deleted }) => deleted)).not.toContain(oldKey);
+    expect(f.objects.has(oldKey)).toBe(true);
   });
 
   it('keeps pending backups until the server can fence the delete against the published version', async () => {
@@ -451,6 +525,45 @@ describe('sync retention', () => {
     expect(next.manifest.entries).toEqual({});
     expect(next.manifest.pendingDeleted).toEqual(['expired-5000']);
     expect(f.commits.at(-1)?.deleted).toEqual(['expired-5000']);
+  });
+
+  it('clears a full pending delete queue and processes the overflow while a new file stays locked', async () => {
+    const f = await fixture();
+    const firstExpired = await f.file('first-expired.txt', 'older backup');
+    const nextExpired = await f.file('next-expired.txt', 'another old backup');
+    const sync = f.engine({ retentionDays: 7 });
+    const baseline = (await sync.run([firstExpired, nextExpired])).manifest;
+    const firstEntry = baseline.entries[firstExpired.entry.path]!;
+    const nextEntry = baseline.entries[nextExpired.entry.path]!;
+    firstEntry.missingSince = new Date(start + dayMs).toISOString();
+    nextEntry.missingSince = new Date(start + 2 * dayMs).toISOString();
+    f.clock.date = new Date(start + 10 * dayMs);
+    const pendingDeleted = Array.from({ length: 4999 }, (_, index) =>
+      Buffer.from(index.toString().padStart(32, '0')).toString('base64url'));
+    for (const key of pendingDeleted) f.objects.set(key, Buffer.alloc(1));
+    const remote = { ...baseline, pendingDeleted };
+    f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, remote)));
+    f.storage.version += 1;
+
+    const locked = await f.file('locked-overflow.txt', 'unreadable');
+    await lockSource(locked.entry.path);
+    const before = f.commits.length;
+    const full = await sync.run([locked]);
+    expect(full.failed).toEqual([{ path: locked.entry.path, error: 'Source is locked' }]);
+    expect(full.warnings).toEqual(['pending-delete-limit']);
+    expect(full.manifest.pendingDeleted).toEqual([...pendingDeleted, firstEntry.objectKey]);
+    expect(full.manifest.entries[nextExpired.entry.path]).toEqual(nextEntry);
+    expect(f.commits[before]?.manifest).toBeDefined();
+    expect(f.commits.slice(before).flatMap(({ deleted }) => deleted)).toEqual(full.manifest.pendingDeleted);
+    expect([...f.objects.keys()].sort()).toEqual([MANIFEST_OBJECT_KEY, nextEntry.objectKey].sort());
+
+    const next = await sync.run([locked]);
+    expect(next.failed).toEqual(full.failed);
+    expect(next.warnings).toBeUndefined();
+    expect(next.manifest.entries).toEqual({});
+    expect(next.manifest.pendingDeleted).toEqual([nextEntry.objectKey]);
+    expect(f.events.slice(-2)).toEqual(['manifest-applied', 'deleted']);
+    expect([...f.objects.keys()]).toEqual([MANIFEST_OBJECT_KEY]);
   });
 
   it('uses a seven-day default grace and respects a missing marker after losing local state', async () => {
@@ -1225,6 +1338,9 @@ describe('sync retention', () => {
     const filePath = newer.entry.path;
     const peer = (await f.engine().run([newer])).manifest;
     const remoteEntry = peer.entries[filePath]!;
+    const pendingKey = 'pending-during-deferred-rescue';
+    peer.pendingDeleted = [pendingKey];
+    f.objects.set(pendingKey, Buffer.alloc(1));
     const missing = { ...peer, entries: {} };
     f.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await vaultCrypto.encryptJson(f.key, missing)));
     const local = await f.file('no-rescue-origin.txt', 'older local version');
@@ -1250,6 +1366,7 @@ describe('sync retention', () => {
     const published = await vaultCrypto.decryptJson<Manifest>(f.key, f.objects.get(MANIFEST_OBJECT_KEY)!);
     expect(published.entries[filePath]).toEqual(remoteEntry);
     expect(commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    expect(f.objects.has(pendingKey)).toBe(true);
     expect(f.objects.has(rescueKey!)).toBe(true);
     expect((await stateStore.load()).unpublishedUploads).toEqual([[rescueKey, 1]]);
 

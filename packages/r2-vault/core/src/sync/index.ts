@@ -1928,7 +1928,6 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       const error = unavailable.get(replacement.objectKey);
       if (!error) continue;
       replacements.delete(filePath);
-      knownPaths.delete(filePath);
       unavailablePaths.add(filePath);
       failures.push({ path: filePath, error });
     }
@@ -1953,15 +1952,15 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
         unpublished = journal;
       }, async (latest) => {
         // Keep this run's target selection, including LLM skips for backed-up files.
-        // Promote unchanged targets only when the latest manifest is missing them.
+        // Treat a dropped target without a replacement as a rescue, even if reading it already failed.
         const droppedTargets = new Map<string, FileEntry>();
         for (const item of internal.items) {
           const local = targets.get(item.path);
           const original = baseManifest.entries[item.path];
           const remote = latest.manifest.entries[item.path];
-          if (local && item.action === 'unchanged' && remote === undefined) {
-            droppedTargets.set(item.path, local);
-            rescuePaths.set(item.path, original?.uploadedAt);
+          if (local && original && remote === undefined && !replacements.has(item.path)) {
+            rescuePaths.set(item.path, original.uploadedAt);
+            if (item.action === 'unchanged') droppedTargets.set(item.path, local);
           } else if (!original && remote && replacements.has(item.path)) {
             // The initial scan may already have seen the removal. Keep a peer's
             // intervening publication and avoid inventing a history start time.
@@ -1984,18 +1983,22 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       if (outcome.update.deferred) warnings.push('pending-delete-limit');
       if (outcome.update.backlogBlocked) throw new Error(backlogError);
       const failedPaths = new Set(failures.map(({ path }) => path));
+      let deferPendingDeletes = false;
       for (const filePath of targets.keys()) {
-        if (manifest.entries[filePath] === undefined && !failedPaths.has(filePath)) {
-          failures.push({ path: filePath, error: 'Target file is missing from the published manifest' });
-          failedPaths.add(filePath);
+        const entry = manifest.entries[filePath];
+        if (entry === undefined) {
+          if (!failedPaths.has(filePath)) {
+            failures.push({ path: filePath, error: 'Target file is missing from the published manifest' });
+          }
+          if (knownPaths.has(filePath) || rescuePaths.has(filePath)) deferPendingDeletes = true;
         } else if (rescuePaths.has(filePath) && rescuePaths.get(filePath) === undefined
-          && replacements.get(filePath)?.sha256 !== manifest.entries[filePath]?.sha256) {
+          && replacements.get(filePath)?.sha256 !== entry.sha256) {
           failures.push({ path: filePath, error: 'Rescue history deferred: original upload time is unavailable' });
-          failedPaths.add(filePath);
+          deferPendingDeletes = true;
         }
       }
       if ((!publicationAttempted || outcome.appliedVersion !== undefined) && clock.expiryEnabled && loaded.clock.expiryEnabled
-        && ![...targets.keys()].some((filePath) => failedPaths.has(filePath))) {
+        && !deferPendingDeletes) {
         const flushSnapshot = { ...loaded, manifest, version: outcome.appliedVersion ?? loaded.version };
         await flushPending(flushSnapshot, pendingAfterFlush(flushSnapshot));
       }
@@ -2015,6 +2018,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       }
     } catch (error) {
       failures.push({ path: MANIFEST_OBJECT_KEY, error: `Manifest save failed: ${errorText(error)}` });
+    }
+    for (const filePath of unavailablePaths) {
+      // Recheck the current file next time, but keep evidence of a backup still awaiting rescue.
+      if (manifest.entries[filePath] !== undefined) knownPaths.delete(filePath);
     }
     const deferredRescues = new Set<string>();
     for (const [filePath, uploadedAt] of rescuePaths) {
