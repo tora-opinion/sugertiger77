@@ -1,7 +1,7 @@
 import { isAbsolute, relative, resolve, sep, win32, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isCheckoutOptions, VaultServiceError } from 'r2-vault-client';
-import { PAID_PLAN_IDS, type PaidPlanId } from 'r2-vault-contracts';
+import { PAID_PLAN_IDS, type PaidPlanId, type UploadLimitScope } from 'r2-vault-contracts';
 import type {
   BackupResult,
   DesktopEvent,
@@ -9,15 +9,16 @@ import type {
   RestoreRequest,
   RunStatus,
   VaultConfig,
+  VaultErrorCode,
   VaultService,
 } from 'r2-vault-client';
 
 export const IPC_EVENT_CHANNEL = 'r2-vault:event';
 const IPC_CHANNEL_PREFIX = 'r2-vault:invoke:';
 
-const ERROR_CODES = new Set([
+const ERROR_CODES = new Set<VaultErrorCode>([
   'not_signed_in', 'no_key', 'bad_credentials', 'subscription_inactive', 'quota_exceeded',
-  'sync_limit_exceeded', 'plan_not_allowed', 'billing_unavailable', 'payment_method_required', 'ai_addon_period_ending',
+  'sync_limit_exceeded', 'upload_limit_exceeded', 'plan_not_allowed', 'billing_unavailable', 'payment_method_required', 'ai_addon_period_ending',
   'network', 'cancelled', 'busy', 'invalid_input', 'internal',
 ]);
 
@@ -59,7 +60,8 @@ export interface RegisterIpcDeps {
 
 interface IpcError {
   name: 'VaultServiceError';
-  code: string;
+  limitScope?: UploadLimitScope;
+  code: VaultErrorCode;
   message: string;
 }
 
@@ -209,7 +211,10 @@ function validateSender(event: unknown, deps: RegisterIpcDeps): boolean {
 
 function serializedError(error: unknown): IpcError {
   if (error instanceof VaultServiceError && ERROR_CODES.has(error.code)) {
-    return { name: 'VaultServiceError', code: error.code, message: error.message.slice(0, 1_000) || 'Request failed.' };
+    return {
+      name: 'VaultServiceError', code: error.code, message: error.message.slice(0, 1_000) || 'Request failed.',
+      ...(error.limitScope ? { limitScope: error.limitScope } : {}),
+    };
   }
   return { name: 'VaultServiceError', code: 'internal', message: 'An internal error occurred.' };
 }
@@ -304,7 +309,8 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
     } catch (error) {
       if (reportFailure && started) {
         const failure = serializedError(error);
-        emit({ type: 'backup-failed', message: failure.message, code: failure.code, trigger });
+        const { message, code, limitScope } = failure;
+        emit({ type: 'backup-failed', message, code, trigger, ...(limitScope ? { limitScope } : {}) });
       }
       throw error;
     }

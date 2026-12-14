@@ -10,9 +10,10 @@ import {
   multipartPartCount,
   multipartPartSize,
 } from 'r2-vault-contracts';
-import type { PlanId, UploadUrlsRequest } from 'r2-vault-contracts';
+import type { ApiError, CommitResponse, DownloadUrlsResponse, PlanId, UploadUrlsRequest } from 'r2-vault-contracts';
 import { authenticate } from '../auth/index.js';
 import type { Env } from '../env.js';
+import { reserveUploadOps, UploadLimitError } from './upload-ops.js';
 
 const MAX_BATCH_SIZE = 500;
 const URL_TTL_SECONDS = 900;
@@ -47,6 +48,10 @@ const OBJECT_PATH = '/v1/storage/object';
 const OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}(?:\.enc)?$/;
 const VERSION_OBJECT_KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const MANIFEST_STAGING_KEY_PATTERN = /^manifest-[A-Za-z0-9_-]{16,64}\.enc$/;
+function uploadOpsKind(objectKey: string): 'data' | 'manifest' {
+  return MANIFEST_STAGING_KEY_PATTERN.test(objectKey) ? 'manifest' : 'data';
+}
+
 function manifestStagingKeySql(key: string): string {
   return `(${key} GLOB 'manifest-*.enc' AND LENGTH(${key}) BETWEEN 29 AND 77
     AND SUBSTR(${key}, 10, LENGTH(${key}) - 13) NOT GLOB '*[^A-Za-z0-9_-]*')`;
@@ -206,6 +211,14 @@ function jsonError(status: number, code: StorageErrorCode, message: string): Res
 }
 
 function errorResponse(error: unknown): Response {
+  if (error instanceof UploadLimitError) {
+    return Response.json({
+      error: { code: 'upload_limit_exceeded', message: error.message },
+      limitScope: error.limitScope,
+      uploadOps: error.uploadOps,
+      manifestUploadOps: error.manifestUploadOps,
+    } satisfies ApiError, { status: 403 });
+  }
   if (error instanceof StorageError) {
     return jsonError(error.status, error.code, error.message);
   }
@@ -530,7 +543,7 @@ async function handleDownloadUrls(req: Request, env: Env): Promise<Response> {
     manifestVersion: manifestState.version,
     manifestDeletionEpoch: manifestState.manifest_deletion_epoch,
     serverTime: new Date().toISOString(),
-  });
+  } satisfies DownloadUrlsResponse);
 }
 
 interface CommitRequest {
@@ -596,7 +609,7 @@ const PLAN_QUOTA_SQL = `CASE plan ${Object.entries(PLAN_QUOTA_BYTES)
   .map(([plan, bytes]) => `WHEN '${plan}' THEN ${bytes}`).join(' ')} ELSE 0 END`;
 
 type ManifestCommit = NonNullable<CommitRequest['manifest']>;
-type ManifestResult = { status: 'applied' | 'conflict'; version: number };
+type ManifestResult = NonNullable<CommitResponse['manifest']>;
 type ManifestAdoption = Pick<ManifestStateRow, 'version' | 'object_key'>;
 
 const syncCountSql = `COALESCE((SELECT sync_count FROM sync_usage
@@ -1041,13 +1054,13 @@ async function handleCommit(req: Request, env: Env): Promise<Response> {
       usage: { bytesUsed: finalUser.bytes_used, quotaBytes: quotaFor(finalUser.plan) },
       ...missingResponse,
       ...manifestResponse,
-    }, { status: 413 });
+    } satisfies CommitResponse & ApiError, { status: 413 });
   }
   return Response.json({
     usage: { bytesUsed: finalUser.bytes_used, quotaBytes: quotaFor(finalUser.plan) },
     missingObjectKeys,
     ...manifestResponse,
-  });
+  } satisfies CommitResponse);
 }
 
 function requireUploadId(value: unknown): string {
@@ -1155,16 +1168,20 @@ async function handleMultipartCreate(req: Request, env: Env): Promise<Response> 
   checkMultipartCapacity(user, reservation, objectKey, size);
 
   const r2Key = `u/${userId}/${objectKey}`;
+  const created = new Date();
+  const createdAt = created.toISOString();
+  await reserveUploadOps(env, userId, user.plan, uploadOpsKind(objectKey), partCount + 2, {
+    createdAt: created, pendingWindowMs: MULTIPART_PENDING_WINDOW_MS,
+  });
   const multipart = await env.BUCKET.createMultipartUpload(r2Key);
-  const createdAt = new Date().toISOString();
   try {
     const inserted = await env.DB.prepare(
       `WITH outstanding AS (
          ${outstandingUploads('?2', '?7', '?8', 'reservation.object_key <> ?3')}
        )
        INSERT INTO multipart_uploads
-         (upload_id, user_id, object_key, size, part_size, part_count, status, created_at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7
+         (upload_id, user_id, object_key, size, part_size, part_count, status, created_at, upload_ops_reserved)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, 1
        WHERE EXISTS (
          SELECT 1 FROM users
          WHERE id = ?2 AND deletion_started_at IS NULL AND plan = ?11
@@ -1389,6 +1406,7 @@ async function handleObjectPut(req: Request, env: Env): Promise<Response> {
 
   let stored: R2Object | null;
   try {
+    await reserveUploadOps(env, userId, user.plan, uploadOpsKind(objectKey), 1);
     stored = await env.BUCKET.put(r2Key, exactLengthBody(req.body, size));
     if (!stored) throw new Error('object write failed');
   } catch (error) {
@@ -1490,7 +1508,7 @@ async function requireOwnedPendingUpload(
   return upload;
 }
 
-async function requireMultipartAccess(env: Env, userId: string, upload: MultipartUploadRow): Promise<void> {
+async function requireMultipartAccess(env: Env, userId: string, upload: MultipartUploadRow): Promise<PlanId> {
   const user = await getStorageUser(env, userId);
   requireStorageAccount(user);
   if (!isSubscriptionUsable(user.subscription_status)) {
@@ -1501,6 +1519,19 @@ async function requireMultipartAccess(env: Env, userId: string, upload: Multipar
   if (!Number.isFinite(createdAt) || Date.now() - createdAt > MULTIPART_PENDING_WINDOW_MS) {
     throw new StorageError(400, 'invalid_request', 'multipart upload has expired');
   }
+  return user.plan;
+}
+
+async function claimReservedMultipartOp(env: Env, upload: MultipartUploadRow, operation: number): Promise<boolean> {
+  // A unique slot pays for the first attempt at each part and for completion (slot 0).
+  // Replays and uploads created before the migration need their own reservation.
+  const result = await env.DB.prepare(
+    `INSERT INTO multipart_upload_ops (upload_id, operation, attempted_at)
+     SELECT upload_id, ?, ? FROM multipart_uploads
+     WHERE upload_id = ? AND status = 'pending' AND upload_ops_reserved = 1
+     ON CONFLICT(upload_id, operation) DO NOTHING`,
+  ).bind(operation, new Date().toISOString(), upload.upload_id).run();
+  return result.meta.changes === 1;
 }
 
 async function handleMultipartPartUrls(req: Request, env: Env): Promise<Response> {
@@ -1576,7 +1607,7 @@ async function handleMultipartPart(req: Request, env: Env): Promise<Response> {
     throw new StorageError(403, 'unauthorized', 'invalid upload token');
   }
 
-  await requireMultipartAccess(env, userId, upload);
+  const plan = await requireMultipartAccess(env, userId, upload);
 
   const contentLength = req.headers.get('Content-Length');
   if (
@@ -1584,6 +1615,9 @@ async function handleMultipartPart(req: Request, env: Env): Promise<Response> {
     Number(contentLength) !== length || req.headers.has('Transfer-Encoding') || !req.body
   ) {
     throw new StorageError(400, 'invalid_request', 'invalid content length');
+  }
+  if (!await claimReservedMultipartOp(env, upload, partNumber)) {
+    await reserveUploadOps(env, userId, plan, uploadOpsKind(objectKey), 1);
   }
   const part = await env.BUCKET.resumeMultipartUpload(`u/${userId}/${objectKey}`, uploadId)
     .uploadPart(partNumber, req.body);
@@ -1625,7 +1659,7 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
     return Response.json({ size: completedObject.size });
   }
 
-  await requireMultipartAccess(env, userId, upload);
+  const plan = await requireMultipartAccess(env, userId, upload);
   const currentManifest = await getManifestState(env, userId);
   if (objectKey === MANIFEST_OBJECT_KEY || currentManifest?.object_key === objectKey) {
     throw new StorageError(400, 'invalid_request', 'active manifest cannot be completed as a data object');
@@ -1634,14 +1668,29 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
   const parts = parseMultipartCompleteParts(value.parts, upload.part_count);
 
   let object: { size: number } | null | undefined;
-  try {
-    await env.BUCKET.resumeMultipartUpload(r2Key, uploadId).complete(parts);
-  } catch (error) {
-    if (!isMissingR2MultipartUpload(error)) {
-      throw new StorageError(400, 'invalid_request', 'multipart upload could not be completed');
+  if (!await claimReservedMultipartOp(env, upload, 0)) {
+    // Recover a completion whose R2 write succeeded before D1 recorded it.
+    const attempt = await env.DB.prepare(
+      'SELECT attempted_at FROM multipart_upload_ops WHERE upload_id = ? AND operation = 0',
+    ).bind(uploadId).first<{ attempted_at: string }>();
+    if (attempt) {
+      const existing = await env.BUCKET.head(r2Key);
+      if (existing?.size === upload.size && existing.uploaded.getTime() >= Date.parse(attempt.attempted_at)) {
+        object = existing;
+      }
     }
-    object = await env.BUCKET.head(r2Key);
-    if (!object) throw new StorageError(400, 'invalid_request', 'multipart upload could not be completed');
+    if (!object) await reserveUploadOps(env, userId, plan, uploadOpsKind(objectKey), 1);
+  }
+  if (!object) {
+    try {
+      await env.BUCKET.resumeMultipartUpload(r2Key, uploadId).complete(parts);
+    } catch (error) {
+      if (!isMissingR2MultipartUpload(error)) {
+        throw new StorageError(400, 'invalid_request', 'multipart upload could not be completed');
+      }
+      object = await env.BUCKET.head(r2Key);
+      if (!object) throw new StorageError(400, 'invalid_request', 'multipart upload could not be completed');
+    }
   }
 
   object ??= await env.BUCKET.head(r2Key);
@@ -1694,7 +1743,8 @@ async function handleMultipartComplete(req: Request, env: Env): Promise<Response
            AND object_key = multipart_uploads.object_key)`,
     ).bind(uploadId, userId),
   ]);
-  if (finalized[1]?.meta.changes !== 1) {
+  // D1 includes the terminal-state trigger's deletion of multipart operation claims.
+  if (!finalized[1]?.meta.changes) {
     const current = await findOwnedMultipartUpload(env, userId, objectKey, uploadId);
     if (current?.status === 'completed') {
       const completedObject = await env.BUCKET.head(r2Key);

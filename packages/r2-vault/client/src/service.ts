@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { access, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
+import { Readable } from 'node:stream';
 import {
   PAID_PLAN_IDS,
   PLAN_IDS,
@@ -26,6 +27,8 @@ import type {
   Classification,
   FileEntry,
   MeResponse,
+  UploadLimitScope,
+  UploadOpsUsage,
   PlanId,
   SyncPlanItem,
   Verdict,
@@ -57,7 +60,10 @@ const MASTER_KEY_PREFIX = 'master-key-';
 const MAX_USER_ID_LENGTH = 64 - MASTER_KEY_PREFIX.length;
 const SCAN_BATCH_SIZE = 128;
 const REQUEST_TIMEOUT_MS = 30_000;
+const UPLOAD_CHUNK_BYTES = 64 * 1024;
 const REQUEST_RETRIES = 3;
+const UPLOAD_LIMIT_MESSAGE = '今月のアップロード回数の上限に達しました。残りのファイルは来月のバックアップで保存します。';
+const MANIFEST_LIMIT_MESSAGE = '今月のマニフェスト書き込み回数の上限に達しました。残りのファイルは枠が更新された後のバックアップで保存します。';
 const SUBSCRIPTION_STATUSES = ['none', 'trialing', 'active', 'past_due', 'canceled'] as const;
 const DEFAULT_ACCOUNT_LIMITS: MeResponse['limits'] = {
   monthlySyncLimit: null,
@@ -225,10 +231,17 @@ function masterKeyName(userId: string): `master-key-${string}` {
   return `${MASTER_KEY_PREFIX}${userId}`;
 }
 
-type AccountResponse = Omit<MeResponse, 'plan' | 'limits'> & {
+type AccountResponse = Omit<AccountInfo, 'plan' | 'limits'> & {
   plan: PlanId | 'basic' | null;
   limits?: Omit<MeResponse['limits'], 'aiAddon'> & { aiAddon?: boolean };
 };
+
+function isUploadOpsUsage(value: unknown): value is UploadOpsUsage {
+  return isRecord(value)
+    && typeof value.used === 'number' && Number.isSafeInteger(value.used) && value.used >= 0
+    && typeof value.limit === 'number' && Number.isSafeInteger(value.limit) && value.limit >= 0
+    && typeof value.resetsAt === 'string' && isIsoTimestamp(value.resetsAt);
+}
 
 function isValidMe(value: unknown): value is AccountResponse {
   if (!isRecord(value) || !isValidUserId(value.userId)
@@ -240,6 +253,8 @@ function isValidMe(value: unknown): value is AccountResponse {
     || !isRecord(value.usage)) return false;
   const validUsage = Number.isSafeInteger(value.usage.bytesUsed) && (value.usage.bytesUsed as number) >= 0
     && Number.isSafeInteger(value.usage.quotaBytes) && (value.usage.quotaBytes as number) >= 0;
+  if (value.uploadOps !== undefined && !isUploadOpsUsage(value.uploadOps)) return false;
+  if (value.manifestUploadOps !== undefined && !isUploadOpsUsage(value.manifestUploadOps)) return false;
   if (!validUsage || value.limits === undefined) return validUsage;
   if (!isRecord(value.limits)) return false;
   const validSyncLimit = value.limits.monthlySyncLimit === null
@@ -254,16 +269,23 @@ function isValidMe(value: unknown): value is AccountResponse {
 
 function normalizeMe(value: unknown): AccountInfo | undefined {
   if (!isValidMe(value)) return undefined;
-  const { plan, limits, userId, email, subscriptionStatus, usage } = value;
+  const { plan, limits, userId, email, subscriptionStatus, usage, uploadOps, manifestUploadOps } = value;
+  const account = {
+    userId, email, subscriptionStatus, usage,
+    ...(uploadOps ? { uploadOps: { used: uploadOps.used, limit: uploadOps.limit, resetsAt: uploadOps.resetsAt } } : {}),
+    ...(manifestUploadOps ? { manifestUploadOps: {
+      used: manifestUploadOps.used, limit: manifestUploadOps.limit, resetsAt: manifestUploadOps.resetsAt,
+    } } : {}),
+  };
   if (limits !== undefined && plan !== 'basic') {
     const billing = value.billing === undefined ? undefined : { portalAvailable: value.billing.portalAvailable };
     return {
-      userId, email, plan, subscriptionStatus, usage, limits: { ...limits, aiAddon: limits.aiAddon ?? false },
+      ...account, plan, limits: { ...limits, aiAddon: limits.aiAddon ?? false },
       ...(billing ? { billing } : {}),
     };
   }
   const normalizedPlan = plan === 'basic' ? 'plus' : plan === 'plus' ? 'pro' : plan === 'pro' ? 'ultra' : plan;
-  return { userId, email, plan: normalizedPlan, subscriptionStatus, usage, limits: { ...DEFAULT_ACCOUNT_LIMITS }, legacyPlan: plan };
+  return { ...account, plan: normalizedPlan, limits: { ...DEFAULT_ACCOUNT_LIMITS }, legacyPlan: plan };
 }
 
 function isIsoTimestamp(value: string): boolean {
@@ -297,6 +319,9 @@ function isBackupResult(value: unknown): value is BackupResult {
     || !Number.isSafeInteger(value.retainedVersionBytes) || (value.retainedVersionBytes as number) < 0) return false;
   if (!value.failed.every((item: unknown) => isRecord(item) && typeof item.path === 'string' && typeof item.error === 'string')) return false;
   if (!value.warnings.every((item: unknown) => typeof item === 'string')) return false;
+  if (value.deferredUploads !== undefined && (typeof value.deferredUploads !== 'number'
+    || !Number.isSafeInteger(value.deferredUploads) || value.deferredUploads < 1)) return false;
+  if (value.limitScope !== undefined && value.limitScope !== 'data' && value.limitScope !== 'manifest') return false;
   if (value.usage !== undefined && (!isRecord(value.usage)
     || !Number.isSafeInteger(value.usage.bytesUsed) || (value.usage.bytesUsed as number) < 0
     || !Number.isSafeInteger(value.usage.quotaBytes) || (value.usage.quotaBytes as number) < 0)) return false;
@@ -306,8 +331,12 @@ function isBackupResult(value: unknown): value is BackupResult {
 function decodeApiErrorCode(value: unknown): ApiErrorCode | undefined {
   if (!isRecord(value) || !isRecord(value.error) || typeof value.error.code !== 'string') return undefined;
   const code = value.error.code;
-  const valid: readonly string[] = ['unauthorized', 'invalid_request', 'subscription_inactive', 'quota_exceeded', 'sync_limit_exceeded', 'plan_not_allowed', 'rate_limited', 'llm_budget_exceeded', 'billing_unavailable', 'payment_method_required', 'ai_addon_period_ending', 'not_found', 'internal'];
+  const valid: readonly string[] = ['unauthorized', 'invalid_request', 'subscription_inactive', 'quota_exceeded', 'sync_limit_exceeded', 'upload_limit_exceeded', 'plan_not_allowed', 'rate_limited', 'llm_budget_exceeded', 'billing_unavailable', 'payment_method_required', 'ai_addon_period_ending', 'not_found', 'internal'];
   return valid.includes(code) ? code as ApiErrorCode : undefined;
+}
+
+function uploadLimitMessage(scope?: UploadLimitScope): string {
+  return scope === 'manifest' ? MANIFEST_LIMIT_MESSAGE : UPLOAD_LIMIT_MESSAGE;
 }
 
 function apiErrorToService(error: unknown): VaultServiceError {
@@ -317,6 +346,8 @@ function apiErrorToService(error: unknown): VaultServiceError {
     case 'subscription_inactive': return new VaultServiceError('subscription_inactive', '有効なプランが必要です。');
     case 'quota_exceeded': return new VaultServiceError('quota_exceeded', '保存容量を超えました。');
     case 'sync_limit_exceeded': return new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
+    case 'upload_limit_exceeded':
+      return new VaultServiceError(error.code, uploadLimitMessage(error.limitScope), error.limitScope);
     case 'plan_not_allowed': return new VaultServiceError('plan_not_allowed', 'この機能は現在のプランでは利用できません。');
     case 'billing_unavailable':
       return new VaultServiceError('billing_unavailable', '支払いの受付を準備中です。しばらくしてからお試しください。');
@@ -347,6 +378,11 @@ function errorFromHttp(status: number, body: unknown, authEndpoint = false, acco
   if (apiCode === 'subscription_inactive') return new VaultServiceError('subscription_inactive', '有効なプランが必要です。');
   if (apiCode === 'quota_exceeded') return new VaultServiceError('quota_exceeded', '保存容量を超えました。');
   if (apiCode === 'sync_limit_exceeded') return new VaultServiceError('sync_limit_exceeded', '今月の同期上限に達しました。');
+  if (apiCode === 'upload_limit_exceeded') {
+    const scope = isRecord(body) ? body.limitScope : undefined;
+    const limitScope = scope === 'manifest' || scope === 'data' ? scope : undefined;
+    return new VaultServiceError(apiCode, uploadLimitMessage(limitScope), limitScope);
+  }
   if (apiCode === 'plan_not_allowed') return new VaultServiceError('plan_not_allowed', 'この機能は現在のプランでは利用できません。');
   if (apiCode === 'billing_unavailable') {
     return new VaultServiceError('billing_unavailable', '支払いの受付を準備中です。しばらくしてからお試しください。');
@@ -361,7 +397,8 @@ function errorFromHttp(status: number, body: unknown, authEndpoint = false, acco
 }
 
 async function parseJsonResponse(response: Response): Promise<unknown> {
-  const text = await response.text().catch(() => {
+  const text = await response.text().catch((error: unknown) => {
+    if (isAbortError(error)) throw cancelledError();
     throw new VaultServiceError('network', 'サーバーに接続できませんでした。');
   });
   if (text.trim() === '') return undefined;
@@ -393,30 +430,153 @@ function sleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function createTimedFetch(fetchImpl: typeof fetch, signal?: AbortSignal): typeof fetch {
+function trackUploadProgress(body: BodyInit | null | undefined, onProgress: () => void) {
+  const source = body instanceof Readable
+    ? Readable.toWeb(body, { strategy: { highWaterMark: 0 } }) as ReadableStream<Uint8Array>
+    : body instanceof ReadableStream ? body as ReadableStream<Uint8Array> : undefined;
+  let chunk: Uint8Array | undefined = body instanceof Uint8Array ? body : undefined;
+  if (!source && !chunk) return undefined;
+
+  const reader = source?.getReader();
+  let stopped = false;
+  let streamController: ReadableStreamDefaultController<Uint8Array>;
+  const release = (cancel: boolean, reason?: unknown): void => {
+    stopped = true;
+    chunk = undefined;
+    if (cancel) void reader?.cancel(reason).catch(() => undefined);
+    reader?.releaseLock();
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { streamController = controller; },
+    async pull(controller) {
+      try {
+        while (!chunk?.byteLength && reader) {
+          const next = await reader.read();
+          if (stopped) return;
+          if (next.done) break;
+          chunk = next.value;
+        }
+      } catch (error) {
+        if (stopped) return;
+        release(false);
+        throw error;
+      }
+      if (!chunk?.byteLength) {
+        release(false);
+        controller.close();
+        return;
+      }
+      const next = chunk.subarray(0, UPLOAD_CHUNK_BYTES);
+      chunk = chunk.subarray(next.byteLength);
+      onProgress();
+      controller.enqueue(next);
+    },
+    cancel(reason) {
+      if (!stopped) release(true, reason);
+    },
+  }, { highWaterMark: 0 });
+  return {
+    body: stream,
+    stop(reason?: unknown): void {
+      if (stopped) return;
+      release(true, reason);
+      if (reason === undefined) streamController.close();
+      else streamController.error(reason);
+    },
+  };
+}
+
+export function createTimedFetch(fetchImpl: typeof fetch, signal?: AbortSignal): typeof fetch {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    if (signal?.aborted || init?.signal?.aborted) throw abortException();
+    const requestSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    if (signal?.aborted || requestSignal?.aborted) throw abortException();
     const controller = new AbortController();
-    let timedOut = false;
-    const abortFromParent = (): void => controller.abort();
-    signal?.addEventListener('abort', abortFromParent, { once: true });
-    init?.signal?.addEventListener('abort', abortFromParent, { once: true });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, REQUEST_TIMEOUT_MS);
-    try {
-      return await fetchImpl(input, { ...init, signal: controller.signal });
-    } catch {
-      if (signal?.aborted || init?.signal?.aborted) throw abortException();
-      const error = new Error(timedOut ? 'Request timed out' : 'Network request failed');
-      error.name = 'TypeError';
-      throw error;
-    } finally {
+    let timer: ReturnType<typeof setTimeout>;
+    let abortBody: (() => void) | undefined;
+    let finished = false;
+    const abortFromParent = (): void => controller.abort(abortException());
+    const finish = (): void => {
+      finished = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', abortFromParent);
-      init?.signal?.removeEventListener('abort', abortFromParent);
+      if (requestSignal !== signal) requestSignal?.removeEventListener('abort', abortFromParent);
+      if (abortBody) controller.signal.removeEventListener('abort', abortBody);
+    };
+    const resetTimeout = (): void => {
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(new TypeError('Request timed out')), REQUEST_TIMEOUT_MS);
+    };
+    signal?.addEventListener('abort', abortFromParent, { once: true });
+    if (requestSignal !== signal) requestSignal?.addEventListener('abort', abortFromParent, { once: true });
+    resetTimeout();
+
+    let response: Response;
+    let upload: ReturnType<typeof trackUploadProgress>;
+    const abortUpload = (): void => upload?.stop(controller.signal.reason);
+    try {
+      if (init?.method === 'PUT') upload = trackUploadProgress(init.body, resetTimeout);
+      if (upload) controller.signal.addEventListener('abort', abortUpload, { once: true });
+      // Keep the original Content-Length and let fetch pull chunks with backpressure.
+      const streamingBody = upload && { body: upload.body, duplex: 'half' };
+      response = await fetchImpl(input, { ...init, ...streamingBody, signal: controller.signal });
+      if (controller.signal.aborted) {
+        void response.body?.cancel().catch(() => undefined);
+        controller.signal.throwIfAborted();
+      }
+    } catch {
+      finish();
+      controller.signal.throwIfAborted();
+      throw new TypeError('Network request failed');
+    } finally {
+      if (upload) {
+        controller.signal.removeEventListener('abort', abortUpload);
+        upload.stop();
+      }
     }
+    if (!response.body) {
+      finish();
+      return response;
+    }
+
+    const reader = response.body.getReader();
+    const release = (): void => {
+      finish();
+      reader.releaseLock();
+    };
+    const cancel = (reason: unknown): void => {
+      // Cancellation must settle even if the upstream transport stalls.
+      const cancellation = reader.cancel(reason);
+      release();
+      void cancellation.catch(() => undefined);
+    };
+    resetTimeout();
+    const body = new ReadableStream<Uint8Array>({
+      start(stream) {
+        abortBody = () => {
+          stream.error(controller.signal.reason);
+          cancel(controller.signal.reason);
+        };
+        controller.signal.addEventListener('abort', abortBody, { once: true });
+        void reader.closed.catch((error: unknown) => {
+          if (finished) return;
+          release();
+          stream.error(error);
+        });
+      },
+      async pull(stream) {
+        const chunk = await reader.read();
+        if (finished) return;
+        if (chunk.done) {
+          release();
+          stream.close();
+        } else {
+          if (chunk.value.byteLength > 0) resetTimeout();
+          stream.enqueue(chunk.value);
+        }
+      },
+      cancel,
+    }, { highWaterMark: 0 });
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   };
 }
 
@@ -659,7 +819,10 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
     // Checkout 作成・契約変更は、応答を失ってもサーバー側で完了している可能性がある。
     const retry = method === 'GET' || path === '/v1/billing/portal';
     const response = await request(config.apiUrl, path, method, body, token, retry, signal);
-    if (response.status === 401) throw new VaultServiceError('not_signed_in', 'ログインし直してください。');
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new VaultServiceError('not_signed_in', 'ログインし直してください。');
+    }
     if (!response.ok) throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined));
     return parseJsonResponse(response);
   }
@@ -906,6 +1069,12 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         }
       }
       const response = await fetchForOperation(input, init);
+      // Successful object PUTs are consumed only through status and headers (including multipart ETags).
+      // A rejected PUT keeps its body: the engine reads a 403 body to tell upload_limit_exceeded from an expired URL.
+      // Failed object downloads are consumed only through status.
+      if ((init?.method === 'PUT' && response.ok) || (init?.method === 'GET' && !response.ok)) {
+        await response.body?.cancel().catch(() => undefined);
+      }
       if (syncLimitGuard && init?.method === 'POST' && response.status === 403) {
         // The engine can record a storage API error as a per-file failure.
         // Report the monthly limit at backup level and stop later sync requests.
@@ -1169,8 +1338,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         if (response.status === 401) {
           throw errorFromHttp(response.status, await parseJsonResponse(response).catch(() => undefined), false, true);
         }
+        await response.body?.cancel().catch(() => undefined);
         if (!response.ok) {
-          await response.body?.cancel().catch(() => undefined);
           throw new VaultServiceError('network', '退会が完了したか確認できません。もう一度ログインして、もう一度退会をお試しください。');
         }
         pendingRecoveryPhrase = undefined;
@@ -1223,7 +1392,14 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
         if (opts?.signal?.aborted) throw cancelledError();
         report({ phase: 'commit', done: 1, total: 1 }, true);
         const finishedAt = new Date().toISOString();
-        const warnings = (coreResult.warnings ?? []).map((warning) => String(warning));
+        let deferredUploads: number | undefined;
+        let limitScope: UploadLimitScope | undefined;
+        const warnings = (coreResult.warnings ?? []).map((warning) => {
+          if (typeof warning === 'string') return warning;
+          deferredUploads = warning.deferredFiles;
+          limitScope = warning.limitScope;
+          return `${uploadLimitMessage(limitScope)}（持ち越し ${warning.deferredFiles} 件）`;
+        });
         const result: BackupResult = {
           startedAt,
           finishedAt,
@@ -1231,6 +1407,8 @@ function createVaultService(deps: VaultServiceDeps): VaultService {
           failed: coreResult.failed.map(({ path, error }) => ({ path, error: safeFailureText(error, credentials.token, credentials.key) })),
           retainedVersionBytes: coreResult.retainedVersionBytes,
           warnings,
+          ...(deferredUploads !== undefined ? { deferredUploads } : {}),
+          ...(limitScope ? { limitScope } : {}),
         };
         try {
           const account = await readAccount(opts?.signal, credentials.token);

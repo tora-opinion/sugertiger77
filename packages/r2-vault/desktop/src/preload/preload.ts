@@ -1,23 +1,28 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { BackupResult, DesktopBridge, DesktopEvent, ProgressEvent, RunStatus, VaultErrorCode } from 'r2-vault-client';
+import type { UploadLimitScope } from 'r2-vault-contracts';
 
 const CHANNEL_PREFIX = 'r2-vault:invoke:';
 const IPC_EVENT_CHANNEL = 'r2-vault:event';
 const ERROR_CODES = new Set([
   'not_signed_in', 'no_key', 'bad_credentials', 'subscription_inactive', 'quota_exceeded',
-  'sync_limit_exceeded', 'plan_not_allowed', 'billing_unavailable', 'payment_method_required', 'ai_addon_period_ending',
+  'sync_limit_exceeded', 'upload_limit_exceeded', 'plan_not_allowed', 'billing_unavailable', 'payment_method_required', 'ai_addon_period_ending',
   'network', 'cancelled', 'busy', 'invalid_input', 'internal',
 ]);
 
 interface IpcEnvelope {
   ok: boolean;
   value?: unknown;
-  error?: { name?: unknown; code?: unknown; message?: unknown };
+  error?: { name?: unknown; code?: unknown; message?: unknown; limitScope?: unknown };
 }
 
-function bridgeError(code: VaultErrorCode, message: string) {
+function bridgeError(code: VaultErrorCode, message: string, limitScope?: UploadLimitScope) {
   // Electron strips custom Error properties across contextBridge.
-  return { name: 'VaultServiceError', code, message };
+  return { name: 'VaultServiceError', code, message, ...(limitScope ? { limitScope } : {}) };
+}
+
+function isLimitScope(value: unknown): value is UploadLimitScope {
+  return value === 'data' || value === 'manifest';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,6 +44,7 @@ function isBackupResult(value: unknown): value is BackupResult {
     && Number.isSafeInteger(value.uploaded)
     && Array.isArray(value.failed)
     && Number.isSafeInteger(value.retainedVersionBytes)
+    && (value.limitScope === undefined || isLimitScope(value.limitScope))
     && Array.isArray(value.warnings);
 }
 
@@ -60,6 +66,8 @@ function isDesktopEvent(value: unknown): value is DesktopEvent {
   if (value.type === 'backup-failed') {
     return typeof value.message === 'string' && value.message.length <= 1_000
       && typeof value.code === 'string' && value.code.length <= 64
+      && (value.limitScope === undefined
+        || (value.code === 'upload_limit_exceeded' && isLimitScope(value.limitScope)))
       && (value.trigger === 'manual' || value.trigger === 'schedule');
   }
   return value.type === 'status' && isRunStatus(value.status);
@@ -83,7 +91,8 @@ async function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
     : 'internal';
   const message = typeof envelope.error.message === 'string' && envelope.error.message.length <= 1_000
     ? envelope.error.message : 'Desktop request failed.';
-  throw bridgeError(code, message);
+  const scope = envelope.error.limitScope;
+  throw bridgeError(code, message, code === 'upload_limit_exceeded' && isLimitScope(scope) ? scope : undefined);
 }
 
 const bridge: DesktopBridge = {

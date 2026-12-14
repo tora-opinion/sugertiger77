@@ -7,6 +7,7 @@ import { MULTIPART_THRESHOLD_BYTES } from 'r2-vault-contracts';
 import type {
   Classification,
   CryptoApi,
+  DownloadUrlsResponse,
   FileEntry,
   LlmClassifyItem,
   LlmClassifyRequest,
@@ -410,6 +411,23 @@ function tinyMultipartSizing(partSize: number) {
 }
 
 describe('createApiClient', () => {
+  it.each([true, false])('reads download snapshot metadata with optional fields present: %s', async (withMetadata) => {
+    const serverTime = '2026-01-01T00:00:03.000Z';
+    const dateHeader = 'Thu, 01 Jan 2026 00:00:01 GMT';
+    const reply: DownloadUrlsResponse = {
+      urls: [], manifestVersion: 3, ...(withMetadata ? { manifestDeletionEpoch: 0, serverTime } : {}),
+    };
+    const client = createApiClient({
+      baseUrl: 'https://vault.example', token: 'fake-token', homeDir: '/home/test',
+      fetch: async () => Response.json(reply, { headers: { date: dateHeader } }),
+    });
+
+    const download = await client.downloadUrls([MANIFEST_OBJECT_KEY]);
+    expect(download.manifestVersion).toBe(3);
+    expect(download.manifestDeletionEpoch).toBe(withMetadata ? 0 : undefined);
+    expect(download.serverTimeMs).toBe(Date.parse(withMetadata ? serverTime : dateHeader));
+  });
+
   it('batches upload and download URL requests at 500 and merges the maps', async () => {
     const seen: Array<{ url: string; body: Record<string, unknown>; authorization: string | null; method: string | undefined }> = [];
     const fetch: typeof globalThis.fetch = async (input, init) => {
@@ -496,7 +514,7 @@ describe('createApiClient', () => {
     expect(attempt).toBe(4);
     expect(sleeps).toEqual([100, 200, 400]);
 
-    for (const code of ['subscription_inactive', 'quota_exceeded'] as const) {
+    for (const code of ['subscription_inactive', 'quota_exceeded', 'upload_limit_exceeded'] as const) {
       let calls = 0;
       const failingFetch: typeof globalThis.fetch = async () => {
         calls += 1;
@@ -544,6 +562,17 @@ describe('createApiClient', () => {
       rejectedObjectKeys: ['too-large'],
       usage: { bytesUsed: 10, quotaBytes: 10 },
     });
+  });
+
+  it('does not retry an upload cap from multipart create even when the HTTP status is retryable', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      jsonResponse({ error: { code: 'upload_limit_exceeded', message: 'monthly limit' } }, 503));
+    const sleep = vi.fn(async () => {});
+    const client = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch, sleep });
+    await expect(client.multipartCreate('data-file', MULTIPART_THRESHOLD_BYTES + 1))
+      .rejects.toMatchObject({ code: 'upload_limit_exceeded' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
   });
 
   it('splits classify requests, omits filenames, and returns index-based results', async () => {
@@ -906,6 +935,35 @@ describe('createSyncEngine', () => {
     expect(storage.commits.every(({ uploaded }) => uploaded.every((key) => key !== MANIFEST_OBJECT_KEY && !isManifestStagingKey(key)))).toBe(true);
   });
 
+  it('reports an exhausted manifest upload budget and publishes the committed data later', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'manifest-cap.txt');
+    await writeFile(filePath, 'local fixture');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const stateStore = createMemoryStateStore();
+    const fetch: typeof globalThis.fetch = (input, init) => {
+      const url = String(input);
+      if (url.startsWith('fake-upload://') && isManifestStagingKey(url.slice('fake-upload://'.length))) {
+        return Promise.resolve(jsonResponse({ error: { code: 'upload_limit_exceeded', message: 'monthly limit' } }, 403));
+      }
+      return storage.fetch(input, init);
+    };
+    await expect(engine(storage, crypto, { fetch, stateStore }).run([await candidate(filePath)]))
+      .rejects.toMatchObject({ code: 'upload_limit_exceeded', status: 403 });
+    expect(storage.commits.some(({ manifest }) => manifest !== undefined)).toBe(false);
+    // Committed data is journaled with its content, so the limit does not discard it.
+    const [committed] = storage.commits[0]?.uploaded ?? [];
+    expect(committed).toBeDefined();
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+    expect(storage.objects.has(committed!)).toBe(true);
+
+    await rm(filePath);
+    const later = await engine(storage, crypto, { stateStore }).run([]);
+    expect(later.manifest.entries[filePath]?.objectKey).toBe(committed);
+    expect(storage.commits.flatMap(({ deleted }) => deleted)).toEqual([]);
+  });
+
   it('uses single PUT at the threshold and multipart one byte above it', async () => {
     const dir = await makeTempDir();
     const atThreshold = path.join(dir, 'threshold.txt');
@@ -1078,6 +1136,62 @@ describe('createSyncEngine', () => {
     expect(partOnePuts[0]?.url).not.toBe(partOnePuts[1]?.url);
     expect(partOnePuts[0]?.body).toEqual(partOnePuts[1]?.body);
     expect(sleeps).toEqual([100]);
+  });
+
+  it.each([undefined, 'manifest'] as const)('defers a multipart file at the upload cap without refreshing its URL (scope: %s)', async (limitScope) => {
+    const dir = await makeTempDir();
+    const first = path.join(dir, 'a-multipart.txt');
+    const later = path.join(dir, 'b-multipart.txt');
+    await writeFile(first, 'first fixture');
+    await writeFile(later, 'later fixture');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    const rejected = vi.fn(async () =>
+      jsonResponse({ error: { code: 'upload_limit_exceeded', message: 'monthly limit' }, limitScope }, 403));
+    const fetch: typeof globalThis.fetch = (input, init) => String(input).startsWith('fake-part://')
+      ? rejected() : storage.fetch(input, init);
+    const sleep = vi.fn(async () => {});
+    const result = await engine(storage, crypto, {
+      fetch, concurrency: 2, multipartThresholdBytes: 0,
+      multipartConcurrency: 1, multipartSizing: storage.multipart.sizing, multipartSleep: sleep,
+    }).run([await candidate(first), await candidate(later)]);
+    expect(result.uploaded).toBe(0);
+    expect(result.failed).toEqual([]);
+    expect(result.warnings).toContainEqual({
+      code: 'upload_limit_exceeded', deferredFiles: 2, ...(limitScope ? { limitScope } : {}),
+    });
+    expect(storage.multipart.creates).toHaveLength(1);
+    expect(storage.multipart.partUrlRequests).toHaveLength(1);
+    expect(storage.multipart.aborts).toHaveLength(1);
+    expect(rejected).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('ends with a manifest-scope warning when data uploads were deferred and maintenance publication hits the manifest cap', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'deferred-by-data-cap.txt');
+    await writeFile(filePath, 'local fixture');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    // A v1 manifest still needs its one-time format publication.
+    await seedManifest(storage, crypto, { version: 1, generatedAt: '2025-12-01T00:00:00.000Z', retentionDays: 0, entries: {} });
+    const scopes: string[] = [];
+    const fetch: typeof globalThis.fetch = (input, init) => {
+      const url = String(input);
+      if (!url.startsWith('fake-upload://')) return storage.fetch(input, init);
+      const limitScope = isManifestStagingKey(url.slice('fake-upload://'.length)) ? 'manifest' : 'data';
+      scopes.push(limitScope);
+      return Promise.resolve(jsonResponse({ error: { code: 'upload_limit_exceeded', message: 'monthly limit' }, limitScope }, 403));
+    };
+    const result = await engine(storage, crypto, { fetch }).run([await candidate(filePath)]);
+
+    expect(scopes).toEqual(['data', 'manifest']);
+    expect(result.uploaded).toBe(0);
+    expect(result.failed).toEqual([]);
+    expect(result.warnings).toContainEqual({ code: 'upload_limit_exceeded', deferredFiles: 1, limitScope: 'manifest' });
+    expect(storage.commits.some(({ manifest }) => manifest !== undefined)).toBe(false);
+    expect(storage.state.manifestVersion).toBe(1);
   });
 
   it('aborts permanent part failures, excludes that file, and continues with another file', async () => {

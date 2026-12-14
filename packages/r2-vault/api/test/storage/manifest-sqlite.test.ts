@@ -4,12 +4,12 @@ import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { MANIFEST_OBJECT_KEY, MANIFEST_QUOTA_ALLOWANCE_BYTES, MULTIPART_THRESHOLD_BYTES, PLAN_QUOTA_BYTES,
+import { MANIFEST_OBJECT_KEY, MANIFEST_QUOTA_ALLOWANCE_BYTES, MULTIPART_THRESHOLD_BYTES, PLAN_QUOTA_BYTES, multipartPartCount,
   type Classification, type CommitRequest, type Manifest } from 'r2-vault-contracts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { registerUser } from '../auth/helpers.js';
 import { handleAuth } from '../../src/auth/index.js';
-import { handleStorage } from '../../src/storage/index.js';
+import { handleStorage, sweepOrphans } from '../../src/storage/index.js';
 import { bearer, executionContext, makeStorageEnv, readPutBytes } from './helpers.js';
 import { vaultCrypto } from '../../../core/src/crypto/index.js';
 import { createApiClient, createFileStateStore, createSyncEngine, type SyncEngineOptions } from '../../../core/src/sync/index.js';
@@ -46,6 +46,7 @@ class SqliteStatement {
 const databases: DatabaseSync[] = [];
 const directories: string[] = [];
 afterEach(async () => {
+  vi.useRealTimers();
   for (const db of databases.splice(0)) db.close();
   await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -77,6 +78,7 @@ async function makeHarness() {
   const { userId, token } = await registerUser(env, identity.email, identity.password);
   const request = async (req: Request) => await handleStorage(req, env, executionContext())
     ?? handleAuth(req, env, executionContext());
+  const account = () => handleAuth(new Request(`${apiBase}/v1/me`, { headers: bearer(token) }), env, executionContext());
   const post = async (path: string, body: unknown) => (await request(new Request(`${apiBase}/v1/storage/${path}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...bearer(token) }, body: JSON.stringify(body),
   })))!;
@@ -95,7 +97,7 @@ async function makeHarness() {
   const syncUsage = () => sqlite.prepare('SELECT sync_count FROM sync_usage WHERE user_id = ?').all(userId);
   const usage = () => sqlite.prepare('SELECT bytes_used FROM users WHERE id = ?').get(userId)?.bytes_used;
   const objectUsage = () => sqlite.prepare('SELECT object_key, size FROM object_usage WHERE user_id = ? ORDER BY object_key').all(userId);
-  return { sqlite, d1, bucket, userId, token, identity, request, post, commit, upload, manifest, syncUsage, usage, objectUsage };
+  return { sqlite, d1, env, bucket, userId, token, identity, request, account, post, commit, upload, manifest, syncUsage, usage, objectUsage };
 }
 
 async function makeSyncHarness() {
@@ -170,6 +172,357 @@ async function completeMultipart({ bucket, post }: Awaited<ReturnType<typeof mak
 
 const firstKey = 'manifest-abcdefghijklmnop.enc';
 const secondKey = 'manifest-qrstuvwxyzABCDEF.enc';
+
+it.each([
+  ['free', 'UPLOAD_OPS_LIMIT_FREE', 20_000],
+  ['plus', 'UPLOAD_OPS_LIMIT_PLUS', 150_000],
+  ['pro', 'UPLOAD_OPS_LIMIT_PRO', 600_000],
+  ['ultra', 'UPLOAD_OPS_LIMIT_ULTRA', 3_000_000],
+] as const)('exposes the default and valid overrides for %s', async (plan, variable, limit) => {
+  const h = await makeHarness();
+  h.sqlite.prepare('UPDATE users SET plan = ? WHERE id = ?').run(plan, h.userId);
+  for (const value of [undefined, '', '0', '-1', '1.5', '1e3', ' 5 ', '9007199254740992']) {
+    h.env[variable] = value;
+    expect(await (await h.account())!.json()).toMatchObject({ uploadOps: { used: 0, limit } });
+  }
+  h.env[variable] = '42';
+  expect(await (await h.account())!.json()).toMatchObject({ uploadOps: { used: 0, limit: 42 } });
+});
+
+it('admits exactly the monthly PUT limit under concurrent requests and resets at UTC midnight', async () => {
+  vi.setSystemTime(new Date('2026-12-31T23:59:59Z'));
+  const h = await makeHarness();
+  h.env.UPLOAD_OPS_LIMIT_FREE = '2';
+  h.env.MANIFEST_OPS_LIMIT = '1';
+  const write = vi.spyOn(h.bucket, 'put');
+  const reserved = await h.post('upload-urls', {
+    objects: ['data-one', 'data-two', 'data-three'].map((objectKey) => ({ objectKey, size: 1 })),
+  });
+  expect(reserved.status).toBe(200);
+  const { urls } = await reserved.json() as { urls: Array<{ url: string }> };
+  const put = ({ url }: { url: string }) => h.request(new Request(url, {
+    method: 'PUT', headers: { 'Content-Length': '1' }, body: 'x',
+  }));
+  const results = await Promise.all(urls.map(put));
+  expect(results.map((response) => response?.status).sort()).toEqual([200, 200, 403]);
+  expect(write).toHaveBeenCalledTimes(2);
+  const denied = results.find((response) => response?.status === 403)!;
+  expect(await denied.json()).toEqual({
+    error: { code: 'upload_limit_exceeded', message: expect.any(String) },
+    limitScope: 'data',
+    uploadOps: { used: 2, limit: 2, resetsAt: '2027-01-01T00:00:00.000Z' },
+  });
+  await h.upload(firstKey, 1);
+  expect((await h.commit(firstKey)).status).toBe(200);
+  expect(h.manifest()?.version).toBe(1);
+  expect(await (await h.account())!.json()).toMatchObject({
+    uploadOps: { used: 2, limit: 2 },
+    manifestUploadOps: { used: 1, limit: 1, resetsAt: '2027-01-01T00:00:00.000Z' },
+  });
+
+  vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
+  expect(await (await h.account())!.json()).toMatchObject({
+    uploadOps: { used: 0, limit: 2, resetsAt: '2027-02-01T00:00:00.000Z' },
+    manifestUploadOps: { used: 0, limit: 1, resetsAt: '2027-02-01T00:00:00.000Z' },
+  });
+  const deniedIndex = results.indexOf(denied);
+  expect((await put(urls[deniedIndex]!))?.status).toBe(200);
+});
+
+it.each([undefined, '0', '1e3'] as const)('caps manifest PUTs at the default with MANIFEST_OPS_LIMIT=%s', async (override) => {
+  vi.setSystemTime(new Date('2026-12-31T23:59:59Z'));
+  const h = await makeHarness();
+  h.env.MANIFEST_OPS_LIMIT = override;
+  h.sqlite.prepare('INSERT INTO manifest_upload_ops_usage (user_id, month_key, used) VALUES (?, ?, ?)')
+    .run(h.userId, '2026-12', 9_999);
+  const write = vi.spyOn(h.bucket, 'put');
+  const reserved = await h.post('upload-urls', {
+    objects: [firstKey, secondKey].map((objectKey) => ({ objectKey, size: 1 })),
+  });
+  expect(reserved.status).toBe(200);
+  const { urls } = await reserved.json() as { urls: Array<{ url: string }> };
+  const put = ({ url }: { url: string }) => h.request(new Request(url, {
+    method: 'PUT', headers: { 'Content-Length': '1' }, body: 'x',
+  }));
+  const responses = await Promise.all(urls.map(put));
+  expect(responses.map((response) => response?.status).sort()).toEqual([200, 403]);
+  expect(write).toHaveBeenCalledTimes(1);
+  const denied = responses.find((response) => response?.status === 403)!;
+  expect(await denied.json()).toMatchObject({
+    error: { code: 'upload_limit_exceeded' },
+    limitScope: 'manifest',
+    uploadOps: { used: 0, limit: 20_000, resetsAt: '2027-01-01T00:00:00.000Z' },
+    manifestUploadOps: { used: 10_000, limit: 10_000, resetsAt: '2027-01-01T00:00:00.000Z' },
+  });
+  expect(await (await h.account())!.json()).toMatchObject({
+    manifestUploadOps: { used: 10_000, limit: 10_000, resetsAt: '2027-01-01T00:00:00.000Z' },
+  });
+  vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
+  expect((await put(urls[responses.indexOf(denied)]!))?.status).toBe(200);
+});
+
+it('refuses data multipart creation while the current month manifest budget is full', async () => {
+  vi.setSystemTime(new Date('2026-12-31T23:59:59Z'));
+  const h = await makeHarness();
+  h.env.MANIFEST_OPS_LIMIT = '1';
+  await h.upload(firstKey, 1);
+  const create = vi.spyOn(h.bucket, 'createMultipartUpload');
+  const body = { objectKey: 'data-multipart', size: 1 };
+  const denied = await h.post('multipart/create', body);
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({
+    error: { code: 'upload_limit_exceeded' },
+    limitScope: 'manifest',
+    uploadOps: { used: 0, limit: 20_000, resetsAt: '2027-01-01T00:00:00.000Z' },
+    manifestUploadOps: { used: 1, limit: 1, resetsAt: '2027-01-01T00:00:00.000Z' },
+  });
+  expect(create).not.toHaveBeenCalled();
+  expect(h.sqlite.prepare('SELECT month_key FROM upload_ops_usage WHERE user_id = ?').all(h.userId)).toEqual([]);
+  vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
+  expect((await h.post('multipart/create', body)).status).toBe(200);
+  expect(create).toHaveBeenCalledTimes(1);
+});
+
+it('shares the manifest PUT budget with multipart creation, part attempts and completion', async () => {
+  vi.setSystemTime(new Date('2026-12-15T00:00:00Z'));
+  const h = await makeHarness();
+  h.env.MANIFEST_OPS_LIMIT = '4';
+  await h.upload(firstKey, 1);
+  const create = vi.spyOn(h.bucket, 'createMultipartUpload');
+  const created = await h.post('multipart/create', { objectKey: secondKey, size: 1 });
+  expect(created.status).toBe(200);
+  const { uploadId } = await created.json() as { uploadId: string };
+  const denied = await h.post('multipart/create', { objectKey: 'manifest-xxxxxxxxxxxxxxxx.enc', size: 1 });
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({ error: { code: 'upload_limit_exceeded' }, uploadOps: { used: 0, limit: 20_000 } });
+  expect(create).toHaveBeenCalledTimes(1);
+
+  const parts = await h.post('multipart/part-urls', { objectKey: secondKey, uploadId, partNumbers: [1] });
+  const { urls: [{ url }] } = await parts.json() as { urls: [{ url: string }] };
+  const resume = vi.spyOn(h.bucket, 'resumeMultipartUpload');
+  const put = () => h.request(new Request(url, { method: 'PUT', headers: { 'Content-Length': '1' }, body: 'x' }));
+  const uploaded = await put();
+  expect(uploaded?.status).toBe(200);
+  expect((await put())?.status).toBe(403);
+  expect(resume).toHaveBeenCalledTimes(1);
+  const { etag } = await uploaded!.json() as { etag: string };
+  const completion = { objectKey: secondKey, uploadId, parts: [{ partNumber: 1, etag }] };
+  const resumed = h.bucket.resumeMultipartUpload(`u/${h.userId}/${secondKey}`, uploadId);
+  resume.mockReturnValueOnce({ ...resumed, complete: async () => { throw new Error('fake R2 write failure'); } });
+  expect((await h.post('multipart/complete', completion)).status).toBe(400);
+  const attempts = resume.mock.calls.length;
+  expect((await h.post('multipart/complete', completion)).status).toBe(403);
+  expect(resume).toHaveBeenCalledTimes(attempts);
+  h.env.MANIFEST_OPS_LIMIT = '5';
+  expect((await h.post('multipart/complete', completion)).status).toBe(200);
+  expect((await h.post('multipart/complete', completion)).status).toBe(200);
+  expect(h.bucket.completedUploadIds).toEqual([uploadId]);
+  expect((await h.commit(secondKey)).status).toBe(200);
+  expect(await (await h.account())!.json()).toMatchObject({ uploadOps: { used: 0, limit: 20_000 } });
+});
+
+it('reserves all multipart operations before R2 and prevents a signed part replay from bypassing the cap', async () => {
+  vi.setSystemTime(new Date('2026-12-15T00:00:00Z'));
+  const h = await makeHarness();
+  const create = vi.spyOn(h.bucket, 'createMultipartUpload');
+  h.env.UPLOAD_OPS_LIMIT_FREE = '3';
+  const tooLarge = MULTIPART_THRESHOLD_BYTES + 1;
+  expect(multipartPartCount(tooLarge)).toBeGreaterThan(1);
+  const denied = await h.post('multipart/create', { objectKey: 'denied-multipart', size: tooLarge });
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({ error: { code: 'upload_limit_exceeded' }, uploadOps: { used: 0, limit: 3 } });
+  expect(create).not.toHaveBeenCalled();
+
+  const objectKey = 'one-part';
+  const created = await h.post('multipart/create', { objectKey, size: 3 });
+  expect(created.status).toBe(200);
+  const { uploadId, partCount } = await created.json() as { uploadId: string; partCount: number };
+  expect(partCount).toBe(1);
+  const partUrls = await h.post('multipart/part-urls', { objectKey, uploadId, partNumbers: [1] });
+  expect(partUrls.status).toBe(200);
+  const { urls: [{ url }] } = await partUrls.json() as { urls: [{ url: string }] };
+  const resume = vi.spyOn(h.bucket, 'resumeMultipartUpload');
+  const part = (body: string) => h.request(new Request(url, { method: 'PUT', headers: { 'Content-Length': '3' }, body }));
+  const responses = await Promise.all([part('abc'), part('def')]);
+  const uploaded = responses.find((response) => response?.status === 200);
+  const replay = responses.find((response) => response?.status === 403);
+  expect(uploaded).toBeDefined();
+  expect(await replay?.json()).toMatchObject({ error: { code: 'upload_limit_exceeded' } });
+  expect(resume).toHaveBeenCalledTimes(1);
+  const { etag } = await uploaded!.json() as { etag: string };
+  expect(h.bucket.multipartUploads.get(uploadId)?.parts.size).toBe(1);
+  const completion = { objectKey, uploadId, parts: [{ partNumber: 1, etag }] };
+  expect((await h.post('multipart/complete', completion)).status).toBe(200);
+  expect((await h.post('multipart/complete', completion)).status).toBe(200);
+  expect(h.bucket.completedUploadIds).toEqual([uploadId]);
+  expect(h.sqlite.prepare('SELECT operation FROM multipart_upload_ops WHERE upload_id = ?').all(uploadId)).toEqual([]);
+
+  await completeMultipart(h, firstKey, 3);
+  expect((await h.commit(firstKey)).status).toBe(200);
+  expect(await (await h.account())!.json()).toMatchObject({ uploadOps: { used: 3, limit: 3 } });
+});
+
+it('recovers a multipart completion already written to R2 after a D1 failure at the exact cap', async () => {
+  vi.setSystemTime(new Date('2026-12-15T00:00:00Z'));
+  const h = await makeHarness();
+  h.env.UPLOAD_OPS_LIMIT_FREE = '3';
+  const objectKey = 'recover-completion';
+  const created = await h.post('multipart/create', { objectKey, size: 1 });
+  expect(created.status).toBe(200);
+  const { uploadId } = await created.json() as { uploadId: string };
+  h.bucket.multipartUploads.get(uploadId)!.parts.set(1, { etag: 'fixture-part', size: 1 });
+  const completion = { objectKey, uploadId, parts: [{ partNumber: 1, etag: 'fixture-part' }] };
+  vi.spyOn(h.d1, 'batch').mockRejectedValueOnce(new Error('temporary D1 failure'));
+  expect((await h.post('multipart/complete', completion)).status).toBe(500);
+  expect(h.bucket.completedUploadIds).toEqual([uploadId]);
+  expect((await h.post('multipart/complete', completion)).status).toBe(200);
+  expect(h.bucket.completedUploadIds).toEqual([uploadId]);
+  expect(await (await h.account())!.json()).toMatchObject({ uploadOps: { used: 3, limit: 3 } });
+});
+
+it('holds capacity across month-end for already-admitted multipart parts and completion', async () => {
+  vi.setSystemTime(new Date('2026-12-31T23:59:59Z'));
+  const h = await makeHarness();
+  h.env.UPLOAD_OPS_LIMIT_FREE = '3';
+  const objectKey = 'month-end';
+  const createInR2 = h.bucket.createMultipartUpload.bind(h.bucket);
+  vi.spyOn(h.bucket, 'createMultipartUpload').mockImplementationOnce(async (key) => {
+    vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
+    return createInR2(key);
+  });
+  const create = await h.post('multipart/create', { objectKey, size: 1 });
+  expect(create.status).toBe(200);
+  const { uploadId } = await create.json() as { uploadId: string };
+  expect(await (await h.account())!.json()).toMatchObject({ uploadOps: { used: 3, limit: 3 } });
+  const denied = await h.post('multipart/create', { objectKey: 'new-month-multipart', size: 1 });
+  expect(denied.status).toBe(403);
+  const parts = await h.post('multipart/part-urls', { objectKey, uploadId, partNumbers: [1] });
+  const { urls: [{ url }] } = await parts.json() as { urls: [{ url: string }] };
+  const uploaded = await h.request(new Request(url, { method: 'PUT', headers: { 'Content-Length': '1' }, body: 'x' }));
+  expect(uploaded?.status).toBe(200);
+  const { etag } = await uploaded!.json() as { etag: string };
+  expect((await h.post('multipart/complete', { objectKey, uploadId, parts: [{ partNumber: 1, etag }] })).status).toBe(200);
+  expect(await (await h.account())!.json()).toMatchObject({ uploadOps: { used: 3, limit: 3 } });
+});
+
+it('does not reserve either month if a multipart admission would exceed the next month capacity', async () => {
+  vi.setSystemTime(new Date('2026-12-31T23:59:59Z'));
+  const h = await makeHarness();
+  h.env.UPLOAD_OPS_LIMIT_FREE = '3';
+  h.sqlite.prepare('INSERT INTO upload_ops_usage (user_id, month_key, used) VALUES (?, ?, ?)').run(h.userId, '2027-01', 1);
+  const create = vi.spyOn(h.bucket, 'createMultipartUpload');
+  const denied = await h.post('multipart/create', { objectKey: 'rejected-carry', size: 1 });
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({
+    error: { code: 'upload_limit_exceeded' },
+    limitScope: 'data',
+    uploadOps: { used: 1, limit: 3, resetsAt: '2027-02-01T00:00:00.000Z' },
+  });
+  expect(create).not.toHaveBeenCalled();
+  expect(h.sqlite.prepare('SELECT month_key, used FROM upload_ops_usage WHERE user_id = ?').all(h.userId))
+    .toEqual([{ month_key: '2027-01', used: 1 }]);
+});
+
+it('reports both budgets for the next month blocking a manifest multipart reservation', async () => {
+  vi.setSystemTime(new Date('2026-12-31T23:59:59Z'));
+  const h = await makeHarness();
+  h.env.MANIFEST_OPS_LIMIT = '3';
+  h.sqlite.prepare('INSERT INTO manifest_upload_ops_usage (user_id, month_key, used) VALUES (?, ?, ?)').run(h.userId, '2027-01', 1);
+  h.sqlite.prepare('INSERT INTO upload_ops_usage (user_id, month_key, used) VALUES (?, ?, ?)').run(h.userId, '2027-01', 7);
+  const create = vi.spyOn(h.bucket, 'createMultipartUpload');
+  const denied = await h.post('multipart/create', { objectKey: firstKey, size: 1 });
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({
+    error: { code: 'upload_limit_exceeded' },
+    limitScope: 'manifest',
+    uploadOps: { used: 7, limit: 20_000, resetsAt: '2027-02-01T00:00:00.000Z' },
+    manifestUploadOps: { used: 1, limit: 3, resetsAt: '2027-02-01T00:00:00.000Z' },
+  });
+  expect(create).not.toHaveBeenCalled();
+  expect(h.sqlite.prepare('SELECT month_key, used FROM manifest_upload_ops_usage WHERE user_id = ?').all(h.userId))
+    .toEqual([{ month_key: '2027-01', used: 1 }]);
+});
+
+it('publishes a partial sync, preserves the old version of a deferred change, and resumes next month', async () => {
+  vi.setSystemTime(new Date('2026-12-31T23:59:59Z'));
+  const h = await makeSyncHarness();
+  h.sqlite.prepare("UPDATE users SET plan = 'plus' WHERE id = ?").run(h.userId);
+  h.env.UPLOAD_OPS_LIMIT_PLUS = '3';
+  const changed = await h.file('b-changed.txt', 'old contents');
+  const unchanged = await h.file('d-unchanged.txt', 'keep contents');
+  const engine = h.engine(h.fetch, { concurrency: 1 });
+  const baseline = await engine.run([changed, unchanged]);
+  expect(baseline.uploaded).toBe(2);
+  const original = baseline.manifest.entries[changed.entry.path]!;
+  const newFile = await h.file('a-new.txt', 'first new contents');
+  const changedFile = await h.file('b-changed.txt', 'replacement contents');
+  const deferredFile = await h.file('c-deferred.txt', 'other new contents');
+  const candidates = [newFile, changedFile, deferredFile, unchanged];
+
+  const partial = await engine.run(candidates);
+  expect(partial.uploaded).toBe(1);
+  expect(partial.failed).toEqual([]);
+  expect(partial.warnings).toContainEqual({ code: 'upload_limit_exceeded', deferredFiles: 2, limitScope: 'data' });
+  expect(partial.manifest.entries[changed.entry.path]).toEqual(original);
+  expect(partial.manifest.entries[unchanged.entry.path]).toEqual(baseline.manifest.entries[unchanged.entry.path]);
+  expect(partial.manifest.entries[deferredFile.entry.path]).toBeUndefined();
+  expect(partial.manifest.entries[newFile.entry.path]).toBeDefined();
+  expect(h.bucket.objects.has(`u/${h.userId}/${original.objectKey}`)).toBe(true);
+  expect(h.manifest()?.version).toBe(2);
+
+  vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
+  const next = await h.engine(h.fetch, { concurrency: 1 }).run(candidates);
+  expect(next.uploaded).toBe(2);
+  expect(next.failed).toEqual([]);
+  expect(next.warnings ?? []).not.toContainEqual(expect.objectContaining({ code: 'upload_limit_exceeded' }));
+  expect(next.manifest.entries[changed.entry.path]?.objectKey).not.toBe(original.objectKey);
+  expect(next.manifest.entries[changed.entry.path]?.versions).toEqual([expect.objectContaining({ objectKey: original.objectKey })]);
+  expect(next.manifest.entries[newFile.entry.path]).toEqual(partial.manifest.entries[newFile.entry.path]);
+  expect(next.manifest.entries[deferredFile.entry.path]).toBeDefined();
+  expect(h.manifest()?.version).toBe(3);
+});
+
+it('skips data writes on repeated syncs at the manifest cap, preserves published data, and resumes next month', async () => {
+  vi.setSystemTime(new Date('2026-12-31T20:00:00Z'));
+  const h = await makeSyncHarness();
+  h.sqlite.prepare("UPDATE users SET plan = 'plus' WHERE id = ?").run(h.userId);
+  h.env.MANIFEST_OPS_LIMIT = '1';
+  const original = await h.file('changed.txt', 'original contents');
+  const engine = h.engine(h.fetch, { concurrency: 1 });
+  const baseline = await engine.run([original]);
+  expect(baseline).toMatchObject({ uploaded: 1, failed: [] });
+  const published = h.manifest();
+  const stored = h.objectUsage();
+  const writes = vi.mocked(h.bucket.put).mock.calls.length;
+  const changed = await h.file('changed.txt', 'replacement contents');
+  const added = await h.file('new.txt', 'new contents');
+  const candidates = [changed, added];
+
+  for (const hour of [21, 22, 23]) {
+    vi.setSystemTime(new Date(`2026-12-31T${hour}:00:00Z`));
+    const sync = hour === 23 ? h.engine(h.fetch, { concurrency: 1, retentionDays: 7 }) : engine;
+    expect(await sync.run(candidates)).toMatchObject({
+      uploaded: 0, failed: [], manifest: baseline.manifest,
+      warnings: [{ code: 'upload_limit_exceeded', deferredFiles: 2, limitScope: 'manifest' }],
+    });
+    expect(h.bucket.put).toHaveBeenCalledTimes(writes);
+    expect(h.manifest()).toEqual(published);
+    expect(h.objectUsage()).toEqual(stored);
+    expect(await (await h.account())!.json()).toMatchObject({
+      uploadOps: { used: 1 }, manifestUploadOps: { used: 1, limit: 1 },
+    });
+  }
+
+  vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
+  const next = await h.engine(h.fetch, { concurrency: 1 }).run(candidates);
+  expect(next).toMatchObject({ uploaded: 2, failed: [] });
+  expect(next.warnings ?? []).not.toContainEqual(expect.objectContaining({ code: 'upload_limit_exceeded' }));
+  const oldVersion = baseline.manifest.entries[changed.entry.path]!;
+  expect(next.manifest.entries[changed.entry.path]?.versions).toEqual([expect.objectContaining({ objectKey: oldVersion.objectKey })]);
+  expect(h.bucket.objects.has(`u/${h.userId}/${oldVersion.objectKey}`)).toBe(true);
+  expect(next.manifest.entries[added.entry.path]).toBeDefined();
+  expect(h.manifest()?.version).toBe(2);
+});
 
 it('releases an abandoned manifest reservation on real SQLite before enforcing the staging allowance', async () => {
   const h = await makeHarness();
@@ -367,7 +720,7 @@ it.each(['resume the original stage', 'reclaim when the stage is missing'] as co
   expect(await restarted.restore(path.join(h.root, 'restored'))).toEqual({ restored: 1 });
 });
 
-it('matches a lost adoption response after a second device adopts the next version', async () => {
+it.each([false, true])('matches a lost adoption response after a newer version (sweep: %s)', async (sweep) => {
   const h = await makeSyncHarness();
   h.sqlite.prepare("UPDATE users SET plan = 'pro' WHERE id = ?").run(h.userId);
   const statePath = path.join(h.root, 'sync-state.json');
@@ -389,6 +742,11 @@ it('matches a lost adoption response after a second device adopts the next versi
   expect(await h.engine().run([second])).toMatchObject({ uploaded: 1, failed: [] });
   expect(h.manifest()).toMatchObject({ version: 2 });
   expect(h.bucket.objects.has(`u/${h.userId}/${adoption!.manifest!.stagingKey}`)).toBe(false);
+  expect(h.sqlite.prepare('SELECT 1 FROM upload_reservations WHERE user_id = ? AND object_key = ?')
+    .get(h.userId, adoption!.manifest!.stagingKey)).toBeUndefined();
+  if (sweep) {
+    await sweepOrphans(h.env, new Date(Date.now() + 365 * 24 * 60 * 60 * 1000));
+  }
   const replay = await h.post('commit', adoption);
   expect(replay.status).toBe(200);
   expect(await replay.json()).toMatchObject({ manifest: { status: 'applied', version: 1 } });

@@ -1,5 +1,5 @@
 // 司令塔が管理する共通仕様。CLI・デスクトップ・client 実装はこの型だけに依存する。変更が必要なら報告に書くこと。
-import type { AiAddonResponse, CheckoutRequest, MeResponse, PaidPlanId, PlanId, RetentionDays, SyncPlanItem, Verdict } from 'r2-vault-contracts';
+import type { AiAddonResponse, CheckoutRequest, MeResponse, PaidPlanId, PlanId, RetentionDays, SyncPlanItem, UploadLimitScope, UploadOpsUsage, Verdict } from 'r2-vault-contracts';
 
 /** 保存先ディレクトリ配下のファイルに永続化される設定（秘密情報は含めない） */
 export interface VaultConfig {
@@ -28,7 +28,11 @@ export interface SessionInfo {
   email: string;
 }
 
-export interface AccountInfo extends MeResponse {
+export interface AccountInfo extends Omit<MeResponse, 'uploadOps' | 'manifestUploadOps'> {
+  /** 上限導入前のサーバーでは省略される。 */
+  uploadOps?: UploadOpsUsage;
+  /** マニフェスト枠を公開する前のサーバーでは省略される。 */
+  manifestUploadOps?: UploadOpsUsage;
   /** プラン改定前の応答に含まれる元のプラン名。料金は不明。 */
   legacyPlan?: PlanId | 'basic' | null;
 }
@@ -84,6 +88,9 @@ export interface BackupResult {
   failed: Array<{ path: string; error: string }>;
   retainedVersionBytes: number;
   warnings: string[];
+  /** 月間アップロード上限により次回に持ち越したファイル数。 */
+  deferredUploads?: number;
+  limitScope?: UploadLimitScope;
   usage?: { bytesUsed: number; quotaBytes: number };
 }
 
@@ -116,6 +123,7 @@ export type VaultErrorCode =
   | 'subscription_inactive'
   | 'quota_exceeded'
   | 'sync_limit_exceeded'
+  | 'upload_limit_exceeded'
   | 'plan_not_allowed'
   | 'billing_unavailable'
   | 'payment_method_required'
@@ -128,7 +136,7 @@ export type VaultErrorCode =
 
 export class VaultServiceError extends Error {
   readonly code: VaultErrorCode;
-  constructor(code: VaultErrorCode, message: string) {
+  constructor(code: VaultErrorCode, message: string, readonly limitScope?: UploadLimitScope) {
     super(message);
     this.name = 'VaultServiceError';
     this.code = code;

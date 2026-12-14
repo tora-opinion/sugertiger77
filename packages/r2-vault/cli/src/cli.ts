@@ -116,7 +116,8 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
         progress.finish();
       }
       writeData(deps.output, options.json, result, formatBackup(result));
-      return result.failed.length > 0 ? 1 : 0;
+      if (result.failed.length > 0) return 1;
+      return result.deferredUploads ? 4 : 0;
     }
     case 'restore': {
       requireCount(positionals, 1);
@@ -515,6 +516,8 @@ function accountPlanSummary(account: AccountInfo) {
     quotaBytes: account.usage.quotaBytes,
     monthlySyncLimit: account.limits.monthlySyncLimit,
     syncsUsedThisMonth: account.limits.syncsUsedThisMonth,
+    ...(account.uploadOps ? { uploadOps: account.uploadOps } : {}),
+    ...(account.manifestUploadOps ? { manifestUploadOps: account.manifestUploadOps } : {}),
     aiAddon: account.limits.aiAddon,
     aiAddonPriceJpy: AI_ADDON_PRICE_JPY,
     llmEnabled: account.limits.llmEnabled,
@@ -536,6 +539,12 @@ function formatPlanSummary(account: AccountInfo): string[] {
     formatAiAddon(summary.aiAddon),
     `容量: ${formatBytes(summary.quotaBytes)}`,
     ...(account.legacyPlan === undefined ? [`今月の同期: ${syncUsage}`] : []),
+    ...(summary.uploadOps
+      ? [`今月のアップロード回数: ${summary.uploadOps.used.toLocaleString('ja-JP')} / ${summary.uploadOps.limit.toLocaleString('ja-JP')} 回`]
+      : []),
+    ...(summary.manifestUploadOps
+      ? [`今月のマニフェスト書き込み回数: ${summary.manifestUploadOps.used.toLocaleString('ja-JP')} / ${summary.manifestUploadOps.limit.toLocaleString('ja-JP')} 回（更新: ${summary.manifestUploadOps.resetsAt}）`]
+      : []),
   ];
 }
 
@@ -566,6 +575,7 @@ function formatBackup(result: BackupResult): string {
   ];
   if (result.usage) lines.push(`使用量: ${formatBytes(result.usage.bytesUsed)} / ${formatBytes(result.usage.quotaBytes)}`);
   for (const warning of result.warnings) lines.push(`注意: ${warning}`);
+  if (result.deferredUploads) lines.push(result.limitScope === 'manifest' ? MANIFEST_LIMIT_NEXT : UPLOAD_LIMIT_NEXT);
   for (const failed of result.failed) lines.push(`失敗: ${failed.path} — ${failed.error}`);
   return lines.join('\n');
 }
@@ -658,11 +668,11 @@ function reportError(error: unknown, deps: CliDependencies, parsed?: ParsedCliAr
     return 2;
   }
   if (error instanceof VaultServiceError) {
-    const { message, next: defaultNext, exitCode } = serviceErrorText(error.code);
+    const { message, next: defaultNext, exitCode } = serviceErrorText(error);
     const next = parsed?.command === 'billing' && parsed.positionals[0] === 'ai' && (error.code === 'network' || error.code === 'internal')
       ? '変更が反映されている可能性があります。r2vault whoami で契約状態を確認してください。'
       : defaultNext;
-    if (json) deps.output.stderr.write(`${JSON.stringify({ error: { code: error.code, message, next } })}\n`);
+    if (json) deps.output.stderr.write(`${JSON.stringify({ error: { code: error.code, message, next, limitScope: error.limitScope } })}\n`);
     else deps.output.stderr.write(`${message}${next ? ` 次の操作: ${next}` : ''}\n`);
     return exitCode;
   }
@@ -671,14 +681,20 @@ function reportError(error: unknown, deps: CliDependencies, parsed?: ParsedCliAr
   return 1;
 }
 
-function serviceErrorText(code: VaultServiceError['code']): { message: string; next?: string; exitCode: number } {
-  switch (code) {
+const UPLOAD_LIMIT_NEXT = '来月1日 00:00 UTC（日本時間 09:00）からバックアップを再開できます。上位プランでは上限が増えます。';
+const MANIFEST_LIMIT_NEXT = 'マニフェスト枠の更新後に、もう一度バックアップしてください。';
+
+function serviceErrorText(error: VaultServiceError): { message: string; next?: string; exitCode: number } {
+  switch (error.code) {
     case 'not_signed_in': return { message: 'ログインしていません。', next: 'r2vault login を実行してください。', exitCode: 3 };
     case 'no_key': return { message: 'この端末に暗号鍵がありません。', next: 'r2vault login を実行してリカバリーフレーズを入力してください。', exitCode: 3 };
     case 'bad_credentials': return { message: 'メールアドレスまたはパスワードを確認してください。', exitCode: 1 };
     case 'subscription_inactive': return { message: 'サブスクリプションが有効ではありません。', next: 'r2vault billing checkout <plan> を実行してください。', exitCode: 4 };
     case 'quota_exceeded': return { message: '保存容量を超えています。', next: '不要なファイルを除外するか、プランを変更してください。', exitCode: 4 };
     case 'sync_limit_exceeded': return { message: 'Free は月1回まで。プランを上げるか来月まで待ってください。 r2vault billing checkout plus', exitCode: 4 };
+    case 'upload_limit_exceeded': return error.limitScope === 'manifest'
+      ? { message: '今月のマニフェスト書き込み回数の上限に達しました。', next: MANIFEST_LIMIT_NEXT, exitCode: 4 }
+      : { message: '今月のアップロード回数の上限に達しました。', next: UPLOAD_LIMIT_NEXT, exitCode: 4 };
     case 'plan_not_allowed': return { message: AI_ADDON_GUIDANCE, next: 'r2vault billing ai on', exitCode: 4 };
     case 'billing_unavailable': return { message: '支払いの受付を準備中です（サーバー側の課金設定が未完了）。', next: 'しばらくしてから再実行してください。', exitCode: 4 };
     case 'payment_method_required': return { message: '支払い方法を確認してください（決済できませんでした。契約は変わっていません）。', next: 'r2vault billing portal で支払い方法を更新してから再実行してください。', exitCode: 4 };

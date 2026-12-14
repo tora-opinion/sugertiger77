@@ -406,10 +406,18 @@ describe('scheduler timer', () => {
       expect(events.filter((event) => (event as { type?: string }).type === 'backup-failed')).toHaveLength(4);
       await vi.advanceTimersByTimeAsync(14 * 60_000);
       expect(runScheduledBackup).toHaveBeenCalledTimes(4);
+      const message = 'マニフェスト書き込み回数の上限に達しました。';
+      runScheduledBackup.mockImplementationOnce(async (onStart) => {
+        await onStart();
+        throw new VaultServiceError('upload_limit_exceeded', message, 'manifest');
+      });
       nextStatus = waitForStatus();
       await vi.advanceTimersByTimeAsync(60_000);
       await nextStatus;
       expect(runScheduledBackup).toHaveBeenCalledTimes(5);
+      expect(events).toContainEqual({
+        type: 'backup-failed', code: 'upload_limit_exceeded', message, limitScope: 'manifest', trigger: 'schedule',
+      });
     } finally {
       scheduler.stop();
       await rm(dataDir, { recursive: true, force: true });

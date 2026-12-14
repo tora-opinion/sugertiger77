@@ -10,6 +10,7 @@ import {
 } from 'r2-vault-contracts';
 import type { AuthedUser, DeleteAccountRequest, PlanId, SubscriptionRecord, SubscriptionStore } from 'r2-vault-contracts';
 import type { Env } from '../env.js';
+import { getUploadOpsUsage } from '../storage/upload-ops.js';
 
 // Cloudflare Workers reject Web Crypto PBKDF2 calls above 100,000 iterations.
 const PBKDF2_ITERATIONS = 100_000;
@@ -534,6 +535,7 @@ async function handleMe(req: Request, env: Env): Promise<Response> {
     plan: row.plan,
     subscriptionStatus: row.subscription_status,
     usage: { bytesUsed: row.bytes_used, quotaBytes: quotaFor(row.plan) },
+    ...await getUploadOpsUsage(env, user.userId, plan),
     billing: {
       portalAvailable: typeof row.stripe_customer_id === 'string' && row.stripe_customer_id.trim().length > 0,
     },

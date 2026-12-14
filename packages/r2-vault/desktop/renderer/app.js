@@ -50,6 +50,7 @@
     subscription_inactive: 'プランが有効ではありません。アカウントからプランを選んでください。',
     quota_exceeded: '容量の上限に達しました。プランを上げるか、保存対象を減らしてください。',
     sync_limit_exceeded: 'Free プランの同期は月1回までです。今月分は使い切りました。プランを上げるか、来月までお待ちください。',
+    upload_limit_exceeded: '今月のアップロード回数の上限に達しました。残りのファイルは来月のバックアップで保存します。急ぐ場合は、プランを上げると上限が増えます。',
     payment_method_required: '支払い方法を確認してください。決済できなかったため、契約は変わっていません（バックアップはこれまでどおり使えます）。「支払い・プランの変更・解約」から支払い方法を更新できます。',
     ai_addon_period_ending: '今の課金期間の終わりが近いため、AIオプションは次の期間が始まってから追加してください。',
     billing_unavailable: '支払いの受付を準備中です。しばらくしてからお試しください（保存済みのデータはそのまま使えます）。',
@@ -63,8 +64,13 @@
   function errText(e) {
     const code = e && typeof e === 'object' ? e.code : undefined;
     if (code === 'invalid_input' && e.message) return e.message;
+    // バックアップ回数の上限はプランでは増えないので、プランの案内は出さない
+    if (code === 'upload_limit_exceeded' && e.limitScope === 'manifest') return MANIFEST_LIMIT_MESSAGE;
     return ERR[code] ?? (e && e.message ? String(e.message) : '失敗しました。');
   }
+  const MANIFEST_LIMIT_MESSAGE = '今月のバックアップ回数の上限に達しました。来月になるとバックアップを再開できます。保存済みのファイルはそのまま取り出せます。';
+  // 自動バックアップを止めている人には「自動で再開」と言わない
+  const autoBackupOn = () => !!(state.config && state.config.schedule && state.config.schedule.mode !== 'off');
   const REASON = {
     'personal-file': '個人ファイル',
     secret: '機密ファイル',
@@ -139,12 +145,12 @@
     document.getElementById('navQuota').textContent = a && a.usage.quotaBytes ? fmtSize(a.usage.quotaBytes) : '';
     document.getElementById('navVersion').textContent = state.appInfo ? `バージョン ${state.appInfo.version}` : '';
   }
-  // 価格・容量は packages/r2-vault/contracts の PLAN_PRICE_JPY / PLAN_QUOTA_BYTES と一致させること（レンダラーは契約を import できないため表示用に複製）
+  // 価格・容量・アップロード回数は packages/r2-vault/contracts の PLAN_PRICE_JPY / PLAN_QUOTA_BYTES / PLAN_MONTHLY_UPLOAD_OPS と一致させること（レンダラーは契約を import できないため表示用に複製）
   const PLANS = [
-    { id: 'free', name: 'Free', price: 0, cap: '5 GB', feats: ['同期は月1回まで'] },
-    { id: 'plus', name: 'Plus', price: 500, cap: '100 GB', feats: ['同期は無制限', '容量が足りなくなったら上位プランへ'] },
-    { id: 'pro', name: 'Pro', price: 2480, cap: '500 GB', feats: ['同期は無制限'], pick: true },
-    { id: 'ultra', name: 'Ultra', price: 9800, cap: '2 TB', feats: ['同期は無制限'] },
+    { id: 'free', name: 'Free', price: 0, cap: '5 GB', feats: ['同期は月1回まで', 'アップロード月2万回まで'] },
+    { id: 'plus', name: 'Plus', price: 500, cap: '100 GB', feats: ['同期は無制限', 'アップロード月15万回まで', '容量が足りなくなったら上位プランへ'] },
+    { id: 'pro', name: 'Pro', price: 2480, cap: '500 GB', feats: ['同期は無制限', 'アップロード月60万回まで'], pick: true },
+    { id: 'ultra', name: 'Ultra', price: 9800, cap: '2 TB', feats: ['同期は無制限', 'アップロード月300万回まで'] },
   ];
   // AI分類オプションの価格は contracts の AI_ADDON_PRICE_JPY と一致させること（表示用に複製）
   const AI_ADDON_JPY = 300;
@@ -162,6 +168,17 @@
       && l.syncsUsedThisMonth >= l.monthlySyncLimit;
   };
   const subscriptionOk = () => !!state.account && ['active', 'trialing'].includes(state.account.subscriptionStatus);
+  // 今月のアップロード回数を使い切ったか（上限導入前のサーバーでは uploadOps が無い）
+  const uploadOpsUsedUp = () => {
+    const u = state.account && state.account.uploadOps;
+    return !!u && typeof u.limit === 'number' && u.limit > 0 && u.used >= u.limit;
+  };
+  // 今月のバックアップ回数（マニフェストの書き込み）を使い切ったか。古いサーバーでは manifestUploadOps が無い
+  const manifestOps = () => {
+    const m = state.account && state.account.manifestUploadOps;
+    return m && typeof m.limit === 'number' && m.limit > 0 ? m : null;
+  };
+  const manifestOpsUsedUp = () => { const m = manifestOps(); return !!m && m.used >= m.limit; };
 
   function render() {
     state.route = currentRoute();
@@ -263,9 +280,11 @@
     const banner = !a ? ''
       : !subscriptionOk() ? `<div class="banner"><div class="grow"><b>プランが有効ではありません。</b> バックアップを始めるには、プランを選んでください。</div><a class="btn primary" href="#/account">プランを選ぶ</a></div>`
       : freeSyncUsedUp() ? `<div class="banner"><div class="grow"><b>今月の同期は使い切りました。</b> Free プランは月1回までです。続けて保存するには、プランを上げてください（Plus は月 ¥500 から）。</div><a class="btn primary" href="#/account">プランを見る</a></div>`
+      : manifestOpsUsedUp() ? `<div class="banner"><div class="grow"><b>今月のバックアップ回数の上限に達しました。</b> ${esc(fmtDate(manifestOps().resetsAt))} 以降${autoBackupOn() ? 'の自動バックアップで再開します' : 'にバックアップすると再開できます'}。保存済みのファイルはそのまま取り出せます。</div></div>`
+      : uploadOpsUsedUp() ? `<div class="banner"><div class="grow"><b>今月のアップロード回数の上限に達しました。</b> 残りのファイルは、${esc(fmtDate(a.uploadOps.resetsAt))} 以降のバックアップで保存します。保存済みのファイルはそのまま取り出せます。</div><a class="btn" href="#/account">プランを見る</a></div>`
       : '';
     const lastLine = last
-      ? `${fmtDate(last.finishedAt)} に完了（${fmtNum(last.uploaded)} 件を保存${last.failed.length ? `、失敗 ${fmtNum(last.failed.length)} 件` : ''}）`
+      ? `${fmtDate(last.finishedAt)} に完了（${fmtNum(last.uploaded)} 件を保存${last.deferredUploads ? `、来月に持ち越し ${fmtNum(last.deferredUploads)} 件` : ''}${last.failed.length ? `、失敗 ${fmtNum(last.failed.length)} 件` : ''}）`
       : 'まだバックアップしていません';
     return `
       <div class="page-head"><div><h1>ホーム</h1><p class="sub">${esc(state.session.email)}</p></div></div>
@@ -439,13 +458,20 @@
     const stLabel = { none: '未契約', trialing: 'お試し中', active: '有効', past_due: '支払いに問題があります', canceled: '解約済み' }[st] ?? st;
     const l = a && a.limits;
     const syncLine = l && a.plan ? (l.monthlySyncLimit === null ? '無制限' : `今月 ${fmtNum(l.syncsUsedThisMonth)} / ${fmtNum(l.monthlySyncLimit)} 回`) : '—';
+    const u = a && a.uploadOps;
+    const uploadLine = u && u.limit > 0 ? `今月 ${fmtNum(u.used)} / ${fmtNum(u.limit)} 回（${fmtDate(u.resetsAt)} にリセット）` : '—';
+    // ふだんは届かない上限なので、8割を超えたときだけ表示する
+    const m = manifestOps();
+    const manifestRow = m && m.used >= m.limit * 0.8
+      ? `<dt>バックアップ回数</dt><dd>${esc(`今月 ${fmtNum(m.used)} / ${fmtNum(m.limit)} 回（${fmtDate(m.resetsAt)} にリセット）`)}</dd>` : '';
     const quota = a ? a.usage.quotaBytes : 0;
     const pct = a && quota > 0 ? Math.min(100, (a.usage.bytesUsed / quota) * 100) : 0;
     const curId = a && a.plan && ['active', 'trialing', 'past_due'].includes(st) ? a.plan : null;
     return `<div class="page-head"><div><h1>アカウント</h1></div></div>
-      <section class="card card-pad"><dl class="kv"><dt>メール</dt><dd>${esc(state.session.email)}</dd><dt>プラン</dt><dd>${a && a.plan ? esc(planName(a.plan)) : '未契約'}</dd><dt>状態</dt><dd>${esc(stLabel)}</dd><dt>使用量</dt><dd>${a ? `${fmtSize(a.usage.bytesUsed)}${quota ? ` / ${fmtSize(quota)}（${pct.toFixed(1)}%）` : ''}` : '—'}</dd><dt>同期</dt><dd>${esc(syncLine)}</dd><dt>AI分類</dt><dd>${l ? (l.aiAddon ? 'オプション契約中' : '未契約（月 ¥' + AI_ADDON_JPY + ' のオプション）') : '—'}</dd></dl></section>
+      <section class="card card-pad"><dl class="kv"><dt>メール</dt><dd>${esc(state.session.email)}</dd><dt>プラン</dt><dd>${a && a.plan ? esc(planName(a.plan)) : '未契約'}</dd><dt>状態</dt><dd>${esc(stLabel)}</dd><dt>使用量</dt><dd>${a ? `${fmtSize(a.usage.bytesUsed)}${quota ? ` / ${fmtSize(quota)}（${pct.toFixed(1)}%）` : ''}` : '—'}</dd><dt>同期</dt><dd>${esc(syncLine)}</dd><dt>アップロード</dt><dd>${esc(uploadLine)}</dd>${manifestRow}<dt>AI分類</dt><dd>${l ? (l.aiAddon ? 'オプション契約中' : '未契約（月 ¥' + AI_ADDON_JPY + ' のオプション）') : '—'}</dd></dl></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>プラン</h2></div>
         <div class="plan-grid">${PLANS.map((p) => planCard(p, curId)).join('')}</div>
+        <p class="sub" style="margin-top:10px">アップロード回数は、ふつうはファイル1個につき1回と数えます（大きいファイルは分割した数＋2回）。失敗して送り直した分も数えます。上限に達した月は、残りのファイルを翌月に保存します。</p>
         ${st === 'past_due' ? '<p class="sub" style="margin-top:12px;color:var(--review)">支払いが確認できていません。支払い方法を更新すると、バックアップを再開できます（保存済みのデータは今も取り出せます）。</p>' : ''}
         ${hasPaidPlan()
           ? '<div class="row" style="margin-top:14px"><button class="btn" type="button" data-action="billing-portal">支払い・プランの変更・解約（ブラウザ）</button></div>'
@@ -634,7 +660,7 @@
       if (ev.trigger === 'schedule') toast(`自動バックアップが完了しました（${fmtNum(ev.result.uploaded)} 件）`);
       refreshAccount().then(() => { if (state.route === 'home') render(); });
     } else if (ev.type === 'backup-failed') {
-      toast(`バックアップに失敗しました: ${ERR[ev.code] ?? ev.message}`);
+      toast(`バックアップに失敗しました: ${errText(ev)}`);
     }
   }
 
