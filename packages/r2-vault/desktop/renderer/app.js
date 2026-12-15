@@ -630,7 +630,7 @@
       </div>
       <div class="grid-2">
         <section class="card card-pad"><div class="card-head"><h2>迷いのある大きなファイル</h2><span class="hint">保存扱い。決めておくと次から迷いません</span></div>
-          ${r.largestReview.length ? `<div class="list-rows">${r.largestReview.map((f, i) => `<div class="r acts"><span class="path">${esc(f.path)}</span><span class="num">${fmtSize(f.size)}</span><span class="r-acts"><button class="btn quiet small" type="button" data-action="include-force" data-i="${i}">必ず保存</button><button class="btn quiet small" type="button" data-action="exclude" data-i="${i}">除外する</button></span></div>`).join('')}</div>` : '<p class="empty">迷いのあるファイルはありません。</p>'}
+          ${r.largestReview.length ? `<div class="list-rows">${r.largestReview.map((f, i) => `<div class="r acts"><span class="path">${esc(f.path)}</span><span class="num">${fmtSize(f.size)}</span><span class="r-acts">${ruleSafePath(f.path) ? `<button class="btn quiet small" type="button" data-action="include-force" data-i="${i}">必ず保存</button><button class="btn quiet small" type="button" data-action="exclude" data-i="${i}">除外する</button>` : '<span class="sub">設定の除外ルールで指定</span>'}</span></div>`).join('')}</div>` : '<p class="empty">迷いのあるファイルはありません。</p>'}
         </section>
         <section class="card card-pad"><div class="card-head"><h2>保存しない主な理由</h2></div>
           ${r.topSkipReasons.length ? `<div class="chips">${r.topSkipReasons.map((x) => `<span class="chip">${esc(reasonLabel(x.reason))}<b class="num">${fmtNum(x.count)}</b></span>`).join('')}</div>` : '<p class="empty">なし</p>'}
@@ -996,31 +996,53 @@
     }
   });
 
-  // 迷いファイルを「除外」か「必ず保存」に決める。トーストからその場で取り消せる
-  async function decideReview(item, kind) {
+  // 迷いファイルを「除外」か「必ず保存」に決める。トーストからその場で取り消せる。
+  // ルールの一覧は丸ごと送る形なので、連続で押しても前の結果を踏まえるよう1件ずつ順番に処理する
+  let ruleQueue = Promise.resolve();
+  // 設定画面など別の場所での変更も踏まえるよう、毎回いまの設定を読み直してから足し引きする
+  const queueRule = (fn) => (ruleQueue = ruleQueue.then(async () => {
+    const cur = await guard(() => api.getConfig());
+    if (cur.ok && cur.value) state.config = cur.value;
+    return fn();
+  }).catch(() => {}));
+  // ルールでは * と ? がワイルドカードになる。名前に含むファイルは、選んでいない別のファイルまで巻き込むので行からは決めない
+  const ruleSafePath = (path) => !/[*?]/.test(path);
+  function decideReview(item, kind) {
     const key = kind === 'exclude' ? 'exclude' : 'include';
-    const r = await guard(() => api.updateConfig({ [key]: [...state.config[key], item.path] }));
-    if (!r.ok) return toast(errText(r.error));
-    state.config = r.value;
-    const plan = state.plan;
-    const list = plan ? plan.largestReview : [];
-    const at = list.findIndex((x) => x.path === item.path);
-    if (state.plan) state.plan.largestReview = list.filter((x) => x.path !== item.path);
-    render();
-    toast(kind === 'exclude' ? `${baseName(item.path)} は次回から保存しません` : `${baseName(item.path)} は次回から必ず保存します`, {
-      label: '元に戻す',
-      run: async () => {
-        const u = await guard(() => api.updateConfig({ [key]: state.config[key].filter((p) => p !== item.path) }));
-        if (!u.ok) return toast(errText(u.error));
-        state.config = u.value;
-        // 取り消す前に再スキャンしていたら、古い行は戻さない（新しい結果に任せる）
-        if (plan && state.plan === plan && !plan.largestReview.some((x) => x.path === item.path)) {
-          const next = [...state.plan.largestReview];
-          next.splice(at < 0 ? next.length : Math.min(at, next.length), 0, item);
-          state.plan.largestReview = next;
-        }
-        render(); toast('元に戻しました');
-      },
+    return queueRule(async () => {
+      if (!ruleSafePath(item.path)) return toast('名前に * や ? を含むファイルは、設定の「除外ルール」から指定してください');
+      const plan = state.plan;
+      const dropRow = () => {
+        if (!plan) return -1;
+        const at = plan.largestReview.findIndex((x) => x.path === item.path);
+        plan.largestReview = plan.largestReview.filter((x) => x.path !== item.path);
+        return at;
+      };
+      // もう同じルールがあるなら足さない（取り消しで、前からあったルールまで消さないように）
+      if (state.config[key].includes(item.path)) {
+        dropRow(); render();
+        return toast(kind === 'exclude' ? 'このファイルは、もう除外に入っています' : 'このファイルは、もう「必ず保存」に入っています');
+      }
+      const r = await guard(() => api.updateConfig({ [key]: [...state.config[key], item.path] }));
+      if (!r.ok) return toast(errText(r.error));
+      state.config = r.value;
+      const at = dropRow();
+      render();
+      toast(kind === 'exclude' ? `${baseName(item.path)} は次回から保存しません` : `${baseName(item.path)} は次回から必ず保存します`, {
+        label: '元に戻す',
+        run: () => queueRule(async () => {
+          const u = await guard(() => api.updateConfig({ [key]: state.config[key].filter((p) => p !== item.path) }));
+          if (!u.ok) return toast(errText(u.error));
+          state.config = u.value;
+          // 取り消す前に再スキャンしていたら、古い行は戻さない（新しい結果に任せる）
+          if (plan && state.plan === plan && !plan.largestReview.some((x) => x.path === item.path)) {
+            const next = [...plan.largestReview];
+            next.splice(at < 0 ? next.length : Math.min(at, next.length), 0, item);
+            plan.largestReview = next;
+          }
+          render(); toast('元に戻しました');
+        }),
+      });
     });
   }
   function diskMissingBanner(then) {
