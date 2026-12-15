@@ -245,6 +245,8 @@
   };
   const manifestOpsUsedUp = () => { const m = manifestOps(); return !!m && m.used >= m.limit; };
 
+  let lastViewKey = '';
+  let enterTimer;
   function render() {
     state.route = currentRoute();
     const bare = state.route === 'auth' || state.route === 'keysetup' || state.route === 'diskrestore' || state.route === 'setup';
@@ -257,6 +259,13 @@
     });
     const views = { auth: viewAuth, keysetup: viewKeySetup, diskrestore: viewDiskRestore, setup: viewSetup, home: viewHome, review: viewReview, restore: viewRestore, settings: viewSettings, account: viewAccount };
     $main.innerHTML = state.ready ? views[state.route]() : '<div class="empty">読み込み中…</div>';
+    // 画面（と初回設定の手順）が変わったときだけ、ふわっと出す。状態の更新で描き直すときは動かさない
+    const viewKey = `${state.route}:${state.route === 'setup' && state.setup ? state.setup.step : ''}`;
+    if (state.ready && viewKey !== lastViewKey) {
+      lastViewKey = viewKey;
+      $main.classList.remove('enter'); void $main.offsetWidth; $main.classList.add('enter');
+      clearTimeout(enterTimer); enterTimer = setTimeout(() => $main.classList.remove('enter'), 500);
+    }
     renderNavFoot();
     afterRender();
   }
