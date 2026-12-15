@@ -87,7 +87,10 @@
     onEvent: (l) => { listeners.push(l); return () => { listeners = listeners.filter((x) => x !== l); }; },
     pickDirectory: async () => (location.hash.includes('settings') ? 'E:\\r2-vault-backup' : 'D:\\restore'),
     openExternal: async () => undefined,
-    getAppInfo: async () => ({ version: '0.1.0-dev', platform: 'win32', launchAtLogin: false }),
+    getAppInfo: async () => ({ version: '0.1.0-dev', platform: 'win32', launchAtLogin: false, knownFolders: [
+      { id: 'documents', path: 'C:\\Users\\~\\Documents' }, { id: 'pictures', path: 'C:\\Users\\~\\Pictures' },
+      { id: 'desktop', path: 'C:\\Users\\~\\Desktop' }, { id: 'videos', path: 'C:\\Users\\~\\Videos' }, { id: 'music', path: 'C:\\Users\\~\\Music' },
+    ] }),
     setLaunchAtLogin: async () => undefined,
   };
 })();

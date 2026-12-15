@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep, win32, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isCheckoutOptions, isDiskVaultId, VaultServiceError } from 'r2-vault-client';
@@ -41,8 +42,13 @@ export interface IpcDialogAdapter {
   showOpenDialog(options: { properties: Array<'openDirectory'> }): Promise<{ canceled: boolean; filePaths: string[] }>;
 }
 
+export type KnownFolderId = 'documents' | 'pictures' | 'desktop' | 'videos' | 'music';
+const KNOWN_FOLDER_IDS: readonly KnownFolderId[] = ['documents', 'pictures', 'desktop', 'videos', 'music'];
+
 export interface IpcAppAdapter {
   getVersion(): string;
+  /** OS の既定フォルダー（初回設定のおすすめ範囲に使う）。無いときは例外 */
+  getPath?(name: KnownFolderId): string;
   getLoginItemSettings(): { openAtLogin: boolean };
   setLoginItemSettings(options: { openAtLogin: boolean; args: string[] }): void;
 }
@@ -456,6 +462,31 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
     failIf(url.protocol !== 'https:' || url.hostname === '' || url.username !== '' || url.password !== '');
     await deps.shell.openExternal(url.toString());
   });
+  // 初回設定で「大事なフォルダー」として出す OS の既定フォルダー。実在するものだけ、重複は除く
+  function knownFolders(): Array<{ id: KnownFolderId; path: string }> {
+    const getPath = deps.app.getPath;
+    if (!getPath) return [];
+    const seen = new Set<string>();
+    const result: Array<{ id: KnownFolderId; path: string }> = [];
+    for (const id of KNOWN_FOLDER_IDS) {
+      let path: string;
+      try {
+        path = getPath.call(deps.app, id);
+      } catch {
+        continue;
+      }
+      if (typeof path !== 'string' || !isAbsoluteFsPath(path) || seen.has(path.toLowerCase())) continue;
+      try {
+        if (!statSync(path).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      seen.add(path.toLowerCase());
+      result.push({ id, path });
+    }
+    return result;
+  }
+
   register('getAppInfo', (args) => {
     requireArgs(args, 0);
     const platform = deps.platform ?? process.platform;
@@ -463,6 +494,7 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
       version: deps.app.getVersion(),
       platform: platform === 'win32' ? 'win32' as const : platform === 'darwin' ? 'darwin' as const : 'linux' as const,
       launchAtLogin: deps.app.getLoginItemSettings().openAtLogin,
+      knownFolders: knownFolders(),
     };
   });
   register('setLaunchAtLogin', (args) => {

@@ -32,7 +32,13 @@ export interface DesktopBridge extends RemoteVaultService {
   /** 既定ブラウザで開く（https のみ許可） */
   openExternal(url: string): Promise<void>;
   /** アプリ情報 */
-  getAppInfo(): Promise<{ version: string; platform: 'win32' | 'darwin' | 'linux'; launchAtLogin: boolean }>;
+  getAppInfo(): Promise<{
+    version: string;
+    platform: 'win32' | 'darwin' | 'linux';
+    launchAtLogin: boolean;
+    /** OS の既定フォルダー（ドキュメント・写真など）。実在するものだけ。古いアプリでは無い */
+    knownFolders?: Array<{ id: 'documents' | 'pictures' | 'desktop' | 'videos' | 'music'; path: string }>;
+  }>;
   setLaunchAtLogin(enabled: boolean): Promise<void>;
 }
 
