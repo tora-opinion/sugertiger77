@@ -132,7 +132,9 @@
   const RECOMMENDED_FOLDERS = ['documents', 'pictures', 'desktop'];
   const knownFolders = () => (state.appInfo && Array.isArray(state.appInfo.knownFolders) ? state.appInfo.knownFolders : []);
   const recommendedFolders = () => knownFolders().filter((f) => RECOMMENDED_FOLDERS.includes(f.id)).map((f) => f.path);
-  const samePath = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+  // Windows のパスは大文字小文字を区別しない。macOS などは区別するボリュームがあるので、そのまま比べる
+  const samePath = (a, b) => (state.appInfo && state.appInfo.platform === 'win32'
+    ? String(a).toLowerCase() === String(b).toLowerCase() : String(a) === String(b));
   const baseName = (p) => String(p).split(/[\\/]/).filter(Boolean).pop() || String(p);
   function folderName(p) {
     const k = knownFolders().find((f) => samePath(f.path, p));
@@ -373,7 +375,8 @@
       folders: custom.length ? [...custom] : recommendedFolders(),
       dest: onDisk() ? 'disk' : 'cloud',
       diskPath: onDisk() ? destination().path : '',
-      schedule: c.schedule.mode === 'off' ? 'daily' : c.schedule.mode,
+      // 開き直したときは、手動だけにしている人の設定をそのまま見せる（勝手に自動バックアップをオンにしない）
+      schedule: !keepScope && c.schedule.mode === 'off' ? 'daily' : c.schedule.mode,
       time: c.schedule.time ?? '03:00',
       weekday: c.schedule.weekday ?? 1,
     };

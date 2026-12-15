@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, realpathSync, symlinkSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -512,9 +512,9 @@ describe('registerIpc', () => {
   });
 
   it('returns only existing known folders in documents, pictures, desktop, videos, music order', async () => {
-    const documents = mkdtempSync(join(tmpdir(), 'r2-vault-documents-'));
-    const desktop = mkdtempSync(join(tmpdir(), 'r2-vault-desktop-'));
-    const music = mkdtempSync(join(tmpdir(), 'r2-vault-music-'));
+    const documents = realpathSync.native(mkdtempSync(join(tmpdir(), 'r2-vault-documents-')));
+    const desktop = realpathSync.native(mkdtempSync(join(tmpdir(), 'r2-vault-desktop-')));
+    const music = realpathSync.native(mkdtempSync(join(tmpdir(), 'r2-vault-music-')));
     tempDirs.push(documents, desktop, music);
     const missing = join(tmpdir(), 'r2-vault-missing-does-not-exist');
     const dirs: Record<KnownFolderId, string> = { documents, pictures: missing, desktop, videos: missing, music };
@@ -534,7 +534,7 @@ describe('registerIpc', () => {
   });
 
   it('skips known folder ids whose getPath throws', async () => {
-    const documents = mkdtempSync(join(tmpdir(), 'r2-vault-documents-'));
+    const documents = realpathSync.native(mkdtempSync(join(tmpdir(), 'r2-vault-documents-')));
     tempDirs.push(documents);
     const harness = await makeHarness({}, {
       getPath: (name) => {
@@ -548,7 +548,7 @@ describe('registerIpc', () => {
   });
 
   it('dedupes known folders case-insensitively', async () => {
-    const documents = mkdtempSync(join(tmpdir(), 'r2-vault-documents-'));
+    const documents = realpathSync.native(mkdtempSync(join(tmpdir(), 'r2-vault-documents-')));
     tempDirs.push(documents);
     const harness = await makeHarness({}, {
       getPath: (name) => {
@@ -559,6 +559,23 @@ describe('registerIpc', () => {
     });
     const response = await harness.invoke('getAppInfo');
     expect(response).toMatchObject({ ok: true, value: { knownFolders: [{ id: 'documents', path: documents }] } });
+    harness.registered.dispose();
+  });
+
+  it('resolves a linked known folder to its real location', async () => {
+    const target = realpathSync.native(mkdtempSync(join(tmpdir(), 'r2-vault-moved-')));
+    const holder = realpathSync.native(mkdtempSync(join(tmpdir(), 'r2-vault-link-')));
+    tempDirs.push(target, holder);
+    const link = join(holder, 'Documents');
+    symlinkSync(target, link, 'junction');
+    const harness = await makeHarness({}, {
+      getPath: (name) => {
+        if (name === 'documents') return link;
+        throw new Error(`no path configured for ${name}`);
+      },
+    });
+    const response = await harness.invoke('getAppInfo');
+    expect(response).toMatchObject({ ok: true, value: { knownFolders: [{ id: 'documents', path: target }] } });
     harness.registered.dispose();
   });
 

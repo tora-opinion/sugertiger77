@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep, win32, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isCheckoutOptions, isDiskVaultId, VaultServiceError } from 'r2-vault-client';
@@ -465,6 +465,7 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
   // 初回設定で「大事なフォルダー」として出す OS の既定フォルダー。実在するものだけ、重複は除く
   function knownFolders(): Array<{ id: KnownFolderId; path: string }> {
     const getPath = deps.app.getPath;
+    const platform = deps.platform ?? process.platform;
     if (!getPath) return [];
     const seen = new Set<string>();
     const result: Array<{ id: KnownFolderId; path: string }> = [];
@@ -475,13 +476,17 @@ export function registerIpc(service: VaultService, deps: RegisterIpcDeps): Regis
       } catch {
         continue;
       }
-      if (typeof path !== 'string' || !isAbsoluteFsPath(path) || seen.has(path.toLowerCase())) continue;
+      if (typeof path !== 'string' || !isAbsoluteFsPath(path)) continue;
+      // 既定フォルダーをリンクで別の場所へ移していると、走査はリンクをたどらないので、実体の場所を返す
       try {
+        path = realpathSync.native(path);
         if (!statSync(path).isDirectory()) continue;
       } catch {
         continue;
       }
-      seen.add(path.toLowerCase());
+      const key = platform === 'win32' ? path.toLowerCase() : path;
+      if (seen.has(key)) continue;
+      seen.add(key);
       result.push({ id, path });
     }
     return result;
