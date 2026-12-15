@@ -460,3 +460,18 @@ label.fp-row:hover { border-color: var(--accent); }
   .folder-pick .fp-row:not(:has(input)):not(:has(.fp-mark)) .inline-link { grid-column: 2; }
 }
 @media (max-width: 520px) { .tiles.four { grid-template-columns: minmax(0, 1fr); } }
+
+/* ───────── その場で決めて、その場で取り消す（UX 見直し） ───────── */
+.toast.show.has-action { pointer-events: auto; display: flex; align-items: center; gap: 14px; }
+.toast-act { background: none; border: 0; padding: 2px 0; color: inherit; font: inherit; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; white-space: nowrap; }
+.toast-act:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; border-radius: 3px; }
+.list-rows .r.acts { grid-template-columns: minmax(0, 1fr) auto auto; }
+.r-acts { display: flex; gap: 6px; }
+.confirm-row { align-items: center; }
+.confirm-row > span { flex-basis: 100%; color: var(--ink); font-weight: 500; }
+.ai-with { margin-bottom: 14px; }
+.nav nav a .kbd { margin-left: auto; font-size: 11px; color: var(--muted); opacity: 0; transition: opacity .15s; font-variant-numeric: tabular-nums; }
+.nav nav a:hover .kbd, .nav nav a:focus-visible .kbd, .nav:focus-within nav a .kbd { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .nav nav a .kbd { transition: none; } }
+@media (max-width: 760px) { .nav nav a .kbd { display: none; } }
+@media (max-width: 520px) { .list-rows .r.acts { grid-template-columns: minmax(0, 1fr) auto; } .list-rows .r.acts .r-acts { grid-column: 1 / -1; } }
