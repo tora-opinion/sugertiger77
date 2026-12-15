@@ -28,6 +28,8 @@
     error: '',
     setup: null, // 初回設定の途中経過 { step, scope, folders, dest, diskPath, schedule, time, weekday }
     settingsTab: 'scope',
+    cancelling: false, // 「中断する」を押してから止まるまで
+    pendingRootAll: false, // 設定で「PC全体」を選び、まだ確定していない
   };
 
   // ───────── 小物 ─────────
@@ -93,14 +95,27 @@
   };
   const reasonLabel = (r) => REASON[r] ?? r;
 
+  // action = { label, run } を渡すと、トーストの中に「元に戻す」などのボタンを出す（その場で取り消せるように）
   let toastTimer;
-  function toast(msg) {
+  let toastAction = null;
+  function toast(msg, action) {
     const el = document.getElementById('toast');
-    el.textContent = msg;
+    toastAction = action ? action.run : null;
+    el.innerHTML = action
+      ? `<span>${esc(msg)}</span><button type="button" class="toast-act" data-action="toast-act">${esc(action.label)}</button>`
+      : esc(msg);
+    el.classList.toggle('has-action', !!action);
     el.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'), 4200);
+    toastTimer = setTimeout(hideToast, action ? 8000 : 4200);
   }
+  function hideToast() {
+    const el = document.getElementById('toast');
+    el.classList.remove('show', 'has-action');
+    toastAction = null;
+  }
+  // 押した瞬間に「中断しています…」に変える。止まったら status イベントで消える
+  const cancelBtn = () => `<button class="btn" type="button" data-action="cancel" ${state.cancelling ? 'disabled' : ''}>${state.cancelling ? '中断しています…' : '中断する'}</button>`;
 
   // 通信を伴う操作の共通ラッパー。失敗はトーストで見せる。
   async function guard(fn) {
@@ -235,6 +250,7 @@
     const bare = state.route === 'auth' || state.route === 'keysetup' || state.route === 'diskrestore' || state.route === 'setup';
     $shell.classList.toggle('bare', bare);
     if (state.route !== 'keysetup') state.phrase = null;
+    if (state.route !== 'settings') state.pendingRootAll = false;
     if (state.route === 'setup' && !state.setup && state.ready) initSetup();
     document.querySelectorAll('[data-route]').forEach((a) => {
       if (a.dataset.route === state.route) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
@@ -259,7 +275,7 @@
       <p class="lead">${up ? '大事なファイルを自動で選んで、暗号化してから保存します。' : 'アカウントにログインして、バックアップを続けましょう。'}</p>
       <form id="authForm" novalidate>
         <div class="field"><label for="email">メールアドレス</label><input id="email" type="email" autocomplete="username" required></div>
-        <div class="field"><label for="pw">パスワード</label><input id="pw" type="password" autocomplete="${up ? 'new-password' : 'current-password'}" required></div>
+        <div class="field"><label for="pw">パスワード</label><input id="pw" type="password" autocomplete="${up ? 'new-password' : 'current-password'}" required${up ? ' aria-describedby="pwHelp"' : ''}>${up ? '<span class="help" id="pwHelp">10文字以上にしてください。</span>' : ''}</div>
         ${up ? '<div class="field"><label for="pw2">パスワード（確認）</label><input id="pw2" type="password" autocomplete="new-password" required></div>' : ''}
         <p class="error-text" id="authErr" role="alert">${esc(state.error)}</p>
         <button class="btn primary block" type="submit" ${state.busy ? 'disabled' : ''}>${up ? '作成して続ける' : 'ログイン'}</button>
@@ -321,7 +337,7 @@
           <span class="help">空のフォルダーを推奨します。既存のファイルは上書きしません。</span></div>
         <div class="field"><label for="drAsof">どの時点に戻しますか</label><select id="drAsof"><option value="">最新の状態</option><option value="1">1日前</option><option value="3">3日前</option><option value="7">7日前</option></select><span class="help">過去の時点に戻せるのは、その時点の版が保管庫に残っているファイルだけです（旧版を7日間残す設定のとき）。残っていないファイルは取り出さず、件数を結果に出します。</span></div>
         <div id="progressHost"></div>
-        <div class="row"><button class="btn primary" type="submit" ${running || !usable.length ? 'disabled' : ''}>取り出す</button>${running ? '<button class="btn" type="button" data-action="cancel">中断する</button>' : ''}<a class="btn" href="#/auth">ログイン画面に戻る</a></div>
+        <div class="row"><button class="btn primary" type="submit" ${running || !usable.length ? 'disabled' : ''}>取り出す</button>${running ? cancelBtn() : ''}<a class="btn" href="#/auth">ログイン画面に戻る</a></div>
       </form>
       ${rr ? `<p style="margin-top:14px">${fmtNum(rr.restored)} 件を取り出しました。${rr.skipped.length ? `スキップ ${fmtNum(rr.skipped.length)} 件。` : ''}${rr.errors.length ? `失敗 ${fmtNum(rr.errors.length)} 件。` : ''}</p>` : ''}
     </div></div>`;
@@ -425,9 +441,10 @@
         <p class="lead">どちらに保存しても、ファイルはこのPCで暗号化してから書き出します。鍵はあなたのリカバリーフレーズだけが持っています。</p>
         <div class="opt-list" role="radiogroup" aria-label="保存先">
           <label class="check opt"><input type="radio" autocomplete="off" name="setupDest" value="cloud" ${s.dest === 'cloud' ? 'checked' : ''}><span class="grow"><span class="t">クラウド<span class="tag">おすすめ</span></span><br><span class="d">PCが壊れたり盗まれたりしても、別のPCから取り出せます。</span></span></label>
-          <label class="check opt${allowed ? '' : ' disabled'}"><input type="radio" autocomplete="off" name="setupDest" value="disk" ${s.dest === 'disk' ? 'checked' : ''} ${allowed ? '' : 'disabled'}><span class="grow"><span class="t">手元のディスク${allowed ? '' : '<span class="tag muted">Plus 以上</span>'}</span><br><span class="d">外付けのディスクなど、選んだフォルダーに保存します。データはクラウドに送りません（AI分類を使うときは、判定用の拡張子・サイズ・フォルダーの場所だけを送ります）。</span></span></label>
+          <label class="check opt${allowed ? '' : ' disabled'}"><input type="radio" autocomplete="off" name="setupDest" value="disk" ${s.dest === 'disk' ? 'checked' : ''} ${allowed ? '' : 'disabled'}><span class="grow"><span class="t">手元のディスク${allowed ? '' : '<span class="tag muted">Plus 以上</span>'}</span><br><span class="d">外付けのディスクなど、選んだフォルダーに保存します。データはクラウドに送りません。</span></span></label>
           ${s.dest === 'disk' ? `<div class="folder-pick"><div class="fp-row"><span class="fp-name">保存先</span><span class="fp-path path">${s.diskPath ? esc(s.diskPath) : '未選択'}</span><button class="inline-link" type="button" data-action="setup-disk-pick">${s.diskPath ? '変更…' : '選ぶ…'}</button></div></div>` : ''}
         </div>
+        ${s.dest === 'disk' ? '<p class="help" style="margin-top:10px">AI分類を使うときだけ、判定用の拡張子・サイズ・フォルダーの場所をクラウドに送ります（ファイルの中身は送りません）。</p>' : ''}
         ${allowed ? '' : '<p class="help" style="margin-top:10px">手元のディスクへの保存は、Plus 以上のプランで使えます。あとから設定で変えられます。</p>'}`;
     } else if (s.step === 2) {
       const timeField = `<input id="setupTime" type="time" value="${esc(s.time)}" aria-label="時刻">`;
@@ -514,7 +531,7 @@
     // 注意だけで、バックアップ自体は続けられるもの（オフラインの猶予中・同じディスク）
     const advisory = !!disk && (ds ? ds.connected : true) && (!a || (diskAllowed() && !!ds && ds.sameVolume));
     const diskBanner = !disk ? ''
-      : ds && !ds.connected ? `<div class="banner"><div class="grow"><b>保存先のディスクが見つかりません。</b> ${esc(disk.path)} のディスクをつなぐと、バックアップを続けます。</div><a class="btn" href="#/settings">保存先を見る</a></div>`
+      : ds && !ds.connected ? diskMissingBanner('バックアップを続けます')
       : !a ? '<div class="banner"><div class="grow"><b>サーバーに接続できません。</b> 最後に契約を確認してから7日以内なら、手元のディスクへのバックアップを続けられます。取り出しはいつでもできます。</div></div>'
       : a && !diskAllowed() ? `<div class="banner"><div class="grow"><b>手元のディスクへのバックアップは止まっています。</b> Plus 以上のプランで使えます。保存先をクラウドに戻すか、プランを選んでください。保存済みのファイルは取り出せます。</div><a class="btn primary" href="#/account">プランを見る</a><a class="btn" href="#/settings">保存先を変える</a></div>`
       : ds && ds.connected && ds.sameVolume ? `<div class="banner"><div class="grow"><b>保存先が、バックアップするファイルと同じディスクです。</b> 同じディスクだと、ディスクが壊れたときに一緒に失われます。外付けのディスクをおすすめします。</div><a class="btn" href="#/settings">保存先を見る</a></div>`
@@ -562,7 +579,7 @@
           <div class="sh-text"><h2 class="sh-title">${esc(hs.title)}</h2><p class="sh-sub">${esc(hs.sub)}</p></div>
           <div class="sh-actions">
             ${running
-              ? '<button class="btn" type="button" data-action="cancel">中断する</button>'
+              ? cancelBtn()
               : `<button class="btn primary" type="button" data-action="backup" ${state.busy || !backupAllowed() ? 'disabled' : ''}>今すぐバックアップ</button>
                  <button class="btn" type="button" data-action="plan" ${state.busy ? 'disabled' : ''}>中身を確認</button>`}
           </div>
@@ -598,7 +615,7 @@
     const r = state.plan;
     const running = state.status && state.status.running;
     const head = `<div class="page-head"><div><h1>保存対象の確認</h1><p class="sub">何を保存して何を保存しないか、実行前に確認できます。</p></div>
-      <button class="btn primary" type="button" data-action="plan" ${state.busy || running ? 'disabled' : ''}>${r ? '再スキャン' : 'スキャンして確認'}</button></div>`;
+      <div class="row">${running ? cancelBtn() : ''}<button class="btn primary" type="button" data-action="plan" ${state.busy || running ? 'disabled' : ''}>${r ? '再スキャン' : 'スキャンして確認'}</button></div></div>`;
     if (!r) return `${head}<section class="card card-pad empty-state"><div id="progressHost"></div>
       <h2>まだ確認していません</h2>
       <p class="sub">「スキャンして確認」を押すと、守る範囲（${esc(scopeLabel(state.config.roots))}）のファイルを調べて、保存するもの・しないものをここに表示します。ファイルは保存しません。</p></section>`;
@@ -608,12 +625,12 @@
       <div class="tiles four">
         <div class="card tile keep"><span class="label">保存する</span><span class="value num">${fmtNum(s.verdicts.keep)}<small>件</small></span><span class="foot">個人ファイルなど</span></div>
         <div class="card tile skip"><span class="label">保存しない（再入手できる）</span><span class="value num">${fmtNum(s.verdicts.skip)}<small>件</small></span><span class="foot">ゲーム本体・開発の依存物など</span></div>
-        <div class="card tile ${s.verdicts.review ? 'attn' : ''}"><span class="label">迷い（保存扱い）</span><span class="value num">${fmtNum(s.verdicts.review)}<small>件</small></span><span class="foot">不要なら下で除外できます</span></div>
+        <div class="card tile ${s.verdicts.review ? 'attn' : ''}"><span class="label">迷い（保存扱い）</span><span class="value num">${fmtNum(s.verdicts.review)}<small>件</small></span><span class="foot">大きいものは下で決められます</span></div>
         <div class="card tile send"><span class="label">今回送る量</span><span class="value num">${fmtSize(s.uploadBytes)}</span><span class="foot">${fmtNum(s.uploadFiles)} 件（変更なし ${fmtNum(s.unchangedFiles)} 件）</span></div>
       </div>
       <div class="grid-2">
-        <section class="card card-pad"><div class="card-head"><h2>迷いのある大きなファイル</h2><span class="hint">保存扱いになっています</span></div>
-          ${r.largestReview.length ? `<div class="list-rows">${r.largestReview.map((f, i) => `<div class="r"><span class="path">${esc(f.path)}</span><span class="num">${fmtSize(f.size)}</span><button class="btn quiet" type="button" data-action="exclude" data-i="${i}">除外する</button></div>`).join('')}</div>` : '<p class="empty">迷いのあるファイルはありません。</p>'}
+        <section class="card card-pad"><div class="card-head"><h2>迷いのある大きなファイル</h2><span class="hint">保存扱い。決めておくと次から迷いません</span></div>
+          ${r.largestReview.length ? `<div class="list-rows">${r.largestReview.map((f, i) => `<div class="r acts"><span class="path">${esc(f.path)}</span><span class="num">${fmtSize(f.size)}</span><span class="r-acts"><button class="btn quiet small" type="button" data-action="include-force" data-i="${i}">必ず保存</button><button class="btn quiet small" type="button" data-action="exclude" data-i="${i}">除外する</button></span></div>`).join('')}</div>` : '<p class="empty">迷いのあるファイルはありません。</p>'}
         </section>
         <section class="card card-pad"><div class="card-head"><h2>保存しない主な理由</h2></div>
           ${r.topSkipReasons.length ? `<div class="chips">${r.topSkipReasons.map((x) => `<span class="chip">${esc(reasonLabel(x.reason))}<b class="num">${fmtNum(x.count)}</b></span>`).join('')}</div>` : '<p class="empty">なし</p>'}
@@ -628,10 +645,13 @@
     const rr = state.restoreResult;
     const row = (path, text) => `<div class="r"><span class="path">${esc(path)}</span><span class="reason">${esc(text)}</span><span></span></div>`;
     const resultRows = rr ? [...rr.skipped.slice(0, 10).map((x) => row(x.path, skipText(x.reason))), ...rr.errors.slice(0, 10).map((x) => row(x.path, x.error))].join('') : '';
+    const ds = onDisk() ? diskStatus() : null;
+    const missing = !!ds && !ds.connected;
     return `<div class="page-head"><div><h1>復元</h1><p class="sub">保存したファイルを、元のフォルダー構成のまま指定した場所に書き出します。既存のファイルは上書きしません。</p></div></div>
+      ${missing ? diskMissingBanner('このバックアップから復元できます') : ''}
       <section class="card card-pad"><form class="form" id="restoreForm">
         <div class="field"><label for="src">復元元</label><select id="src">
-          <option value="">${onDisk() ? `今の保存先（手元のディスク ${esc(destination().path)}）` : '今の保存先（クラウド）'}</option>
+          <option value="">${onDisk() ? `今の保存先（手元のディスク ${esc(destination().path)}）${missing ? '・見つかりません' : ''}` : '今の保存先（クラウド）'}</option>
           <option value="disk">ほかのディスクのバックアップ…</option></select>
           <div id="srcDiskRow" hidden>
             ${state.diskVaults.length ? `<select id="srcVault" aria-label="保管庫">${state.diskVaults.map((v, i) => `<option value="${i}" ${v.connected && v.hasKey ? '' : 'disabled'}>${esc(vaultLabel(v))}</option>`).join('')}<option value="manual">フォルダーを指定…</option></select>` : ''}
@@ -644,7 +664,7 @@
         <div class="field"><label for="asof">どの時点に戻しますか</label><select id="asof"><option value="">最新の状態</option><option value="1">1日前</option><option value="3">3日前</option><option value="7">7日前</option></select><span class="help">${ret ? '旧版を残す設定（7日間）が有効なので、過去の状態にも戻せます。' : '旧版は、7日間保持が有効なアカウントでのみ残っています（別のパソコンで設定した場合も含みます）。残っていなければ復元されません。'}</span></div>
         <div class="field"><label for="prefix">一部だけ復元（任意）</label><input id="prefix" type="text" placeholder="例: C:/Users/~/Documents" autocomplete="off"><span class="help">このパスで始まるファイルだけを復元します。空なら全部。</span></div>
         <div id="progressHost"></div>
-        <div class="row"><button class="btn primary" type="submit" ${state.busy || (state.status && state.status.running) ? 'disabled' : ''}>復元する</button>${state.status && state.status.running ? '<button class="btn" type="button" data-action="cancel">中断する</button>' : ''}</div>
+        <div class="row"><button class="btn primary" type="submit" ${state.busy || (state.status && state.status.running) ? 'disabled' : ''}>復元する</button>${state.status && state.status.running ? cancelBtn() : ''}</div>
       </form></section>
       ${rr ? `<section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>結果</h2></div>
         <p>${fmtNum(rr.restored)} 件を復元しました。${rr.skipped.length ? `スキップ ${fmtNum(rr.skipped.length)} 件。` : ''}${rr.errors.length ? `失敗 ${fmtNum(rr.errors.length)} 件。` : ''}</p>
@@ -697,17 +717,18 @@
   ];
   function scopeSection() {
     const roots = state.config.roots === 'all' ? null : state.config.roots;
+    const pendingAll = !!roots && state.pendingRootAll;
     // まだ入っていない OS の既定フォルダーは、ワンクリックで足せるようにする
     const quick = roots ? knownFolders().filter((f) => !roots.some((p) => samePath(p, f.path))) : [];
     return `<section class="card card-pad"><div class="card-head"><h2>守るもの</h2><span class="hint">${esc(scopeLabel(state.config.roots))}</span></div><div class="form">
         <div class="opt-list" role="radiogroup" aria-label="守るもの">
-          <label class="check opt"><input type="radio" autocomplete="off" name="rootmode" value="custom" ${roots ? 'checked' : ''}><span class="grow"><span class="t">選んだフォルダーだけ</span><br><span class="d">選んだフォルダーの中から、大事なファイルを自動で見分けて保存します。</span></span></label>
+          <label class="check opt"><input type="radio" autocomplete="off" name="rootmode" value="custom" ${roots && !pendingAll ? 'checked' : ''}><span class="grow"><span class="t">選んだフォルダーだけ</span><br><span class="d">選んだフォルダーの中から、大事なファイルを自動で見分けて保存します。</span></span></label>
           ${roots ? `<div class="folder-pick">
             ${roots.length ? roots.map((p, i) => `<div class="fp-row"><span class="fp-name">${esc(folderName(p))}</span><span class="fp-path path">${esc(p)}</span><button class="inline-link" type="button" data-action="root-del" data-i="${i}">外す</button></div>`).join('')
               : '<p class="error-text">フォルダーが選ばれていません。このままではバックアップされません。フォルダーを追加するか、「PC全体」に切り替えてください。</p>'}
             <div class="row"><button class="btn" type="button" data-action="root-add">フォルダーを追加…</button>${quick.map((f) => `<button class="btn quiet small" type="button" data-action="root-quick" data-path="${esc(f.path)}">＋ ${esc(FOLDER_LABEL[f.id] ?? baseName(f.path))}</button>`).join('')}</div>
           </div>` : ''}
-          <label class="check opt"><input type="radio" autocomplete="off" name="rootmode" value="all" ${roots ? '' : 'checked'}><span class="grow"><span class="t">PC全体（すべてのドライブ）</span><br><span class="d">すべてのドライブを調べます。もう一度ダウンロードできるものは自動で外します。ファイルが多いと時間がかかります。</span></span></label>
+          <label class="check opt"><input type="radio" autocomplete="off" name="rootmode" value="all" ${roots && !pendingAll ? '' : 'checked'}><span class="grow"><span class="t">PC全体（すべてのドライブ）</span><br><span class="d">すべてのドライブを調べます。もう一度ダウンロードできるものは自動で外します。ファイルが多いと時間がかかります。</span>${pendingAll ? `<span class="opt-extra confirm-row"><span>送る量が大きく増えることがあります。切り替えますか？</span><button class="btn primary small" type="button" data-action="root-all-confirm">切り替える</button><button class="btn quiet small" type="button" data-action="root-all-cancel">やめる</button></span>` : ''}</span></label>
         </div>
       </div></section>`;
   }
@@ -790,8 +811,8 @@
       body = on
         ? `<p>契約中です（月 ¥${AI_ADDON_JPY}）。</p><div class="row" style="margin-top:10px"><button class="btn" type="button" data-action="ai-addon" data-enabled="0">AIオプションをやめる</button></div>`
         : `<div class="row"><button class="btn primary" type="button" data-action="ai-addon" data-enabled="1">AIオプションを追加（月 ¥${AI_ADDON_JPY}）</button></div>`;
-    } else if ((a && a.plan === 'free') || !hasPaidPlan()) {
-      body = `<label class="check"><input type="checkbox" autocomplete="off" id="aiWith"><span><span class="t">プランを申し込むときに、AIオプションも一緒に申し込む（月 +¥${AI_ADDON_JPY}）</span><br><span class="d">Plus 以上のプランが必要です。あとから追加・やめることもできます。</span></span></label>`;
+    } else if (aiWithChoice()) {
+      body = '<p class="sub">プランを申し込むときに、上の「AIオプションも一緒に申し込む」で追加できます。あとから追加・やめることもできます。</p>';
     } else {
       body = '<p class="sub">支払いが確認できるまで、オプションは変更できません。</p>';
     }
@@ -800,6 +821,9 @@
       ${body}</section>`;
   }
 
+  // プランの申し込みボタンより前に出す（押してから気づく、を防ぐ）
+  const aiWithChoice = () => { const a = state.account; return !(a && a.plan && a.plan !== 'free' && subscriptionOk()) && ((a && a.plan === 'free') || !hasPaidPlan()); };
+  const aiWithOption = () => `<label class="check opt ai-with"><input type="checkbox" autocomplete="off" id="aiWith"><span class="grow"><span class="t">AIオプションも一緒に申し込む（月 +¥${AI_ADDON_JPY}）</span><br><span class="d">迷うファイルをAIが仕分けます。Plus 以上のプランで使えます。詳しくは下の「AI分類オプション」。</span></span></label>`;
   function viewAccount() {
     const a = state.account;
     const st = a ? a.subscriptionStatus : 'none';
@@ -818,6 +842,7 @@
     return `<div class="page-head"><div><h1>アカウント</h1></div></div>
       <section class="card card-pad"><dl class="kv"><dt>メール</dt><dd>${esc(state.session.email)}</dd><dt>プラン</dt><dd>${a && a.plan ? esc(planName(a.plan)) : '未契約'}</dd><dt>状態</dt><dd>${esc(stLabel)}</dd><dt>使用量</dt><dd>${a ? `${fmtSize(a.usage.bytesUsed)}${quota ? ` / ${fmtSize(quota)}（${pct.toFixed(1)}%）` : ''}` : '—'}</dd><dt>同期</dt><dd>${esc(syncLine)}</dd><dt>アップロード</dt><dd>${esc(uploadLine)}</dd>${manifestRow}<dt>AI分類</dt><dd>${l ? (l.aiAddon ? 'オプション契約中' : '未契約（月 ¥' + AI_ADDON_JPY + ' のオプション）') : '—'}</dd></dl></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>プラン</h2></div>
+        ${aiWithChoice() ? aiWithOption() : ''}
         <div class="plan-grid">${PLANS.map((p) => planCard(p, curId)).join('')}</div>
         <p class="sub" style="margin-top:10px">アップロード回数は、ふつうはファイル1個につき1回と数えます（大きいファイルは分割した数＋2回）。失敗して送り直した分も数えます。上限に達した月は、残りのファイルを翌月に保存します。</p>
         ${st === 'past_due' ? '<p class="sub" style="margin-top:12px;color:var(--review)">支払いが確認できていません。支払い方法を更新すると、バックアップを再開できます（保存済みのデータは今も取り出せます）。</p>' : ''}
@@ -847,6 +872,7 @@
     render();
     const r = await guard(fn);
     state.busy = false;
+    state.cancelling = false;
     if (!r.ok) toast(errText(r.error)); else if (after) after(r.value);
     state.progress = null;
     await Promise.all([refreshStatus(), refreshAccount()]);
@@ -899,21 +925,28 @@
       render();
     }
     else if (act === 'setup-disk-pick') await pickSetupDisk();
-    else if (act === 'settings-tab') { state.settingsTab = t.dataset.tab; render(); const b = document.getElementById(`tab-${state.settingsTab}`); if (b) b.focus(); }
+    else if (act === 'settings-tab') { state.settingsTab = t.dataset.tab; state.pendingRootAll = false; render(); const b = document.getElementById(`tab-${state.settingsTab}`); if (b) b.focus(); }
     else if (act === 'root-quick') {
       const cur = state.config.roots === 'all' ? [] : state.config.roots;
       if (!cur.some((x) => samePath(x, t.dataset.path))) await saveConfig({ roots: [...cur, t.dataset.path] }, `${folderName(t.dataset.path)} を追加しました`);
     }
-    else if (act === 'cancel') { await guard(() => api.cancel()); }
-    else if (act === 'exclude') {
+    else if (act === 'cancel') {
+      if (state.cancelling) return;
+      // 入力中のフォーム（復元など）を消さないよう、画面全体は描き直さずボタンだけ変える
+      state.cancelling = true;
+      t.disabled = true; t.textContent = '中断しています…';
+      const r = await guard(() => api.cancel());
+      if (!r.ok) { state.cancelling = false; t.disabled = false; t.textContent = '中断する'; toast(errText(r.error)); }
+      else if (!(state.status && state.status.running)) state.cancelling = false;
+    }
+    else if (act === 'toast-act') { const fn = toastAction; hideToast(); if (fn) await fn(); }
+    else if (act === 'exclude' || act === 'include-force') {
       const item = state.plan && state.plan.largestReview[Number(t.dataset.i)];
       if (!item) return;
-      const r = await guard(() => api.updateConfig({ exclude: [...state.config.exclude, item.path] }));
-      if (!r.ok) return toast(errText(r.error));
-      state.config = r.value;
-      state.plan.largestReview = state.plan.largestReview.filter((x) => x.path !== item.path);
-      toast('除外に追加しました。次回から保存されません。'); render();
+      await decideReview(item, act === 'exclude' ? 'exclude' : 'include');
     }
+    else if (act === 'root-all-confirm') { state.pendingRootAll = false; await saveConfig({ roots: 'all' }, '守るものを PC全体 にしました'); }
+    else if (act === 'root-all-cancel') { state.pendingRootAll = false; render(); }
     else if (act === 'dest-pick') await chooseDiskDestination();
     else if (act === 'pick-drdest') {
       const p = await guard(() => api.pickDirectory());
@@ -963,6 +996,37 @@
     }
   });
 
+  // 迷いファイルを「除外」か「必ず保存」に決める。トーストからその場で取り消せる
+  async function decideReview(item, kind) {
+    const key = kind === 'exclude' ? 'exclude' : 'include';
+    const r = await guard(() => api.updateConfig({ [key]: [...state.config[key], item.path] }));
+    if (!r.ok) return toast(errText(r.error));
+    state.config = r.value;
+    const plan = state.plan;
+    const list = plan ? plan.largestReview : [];
+    const at = list.findIndex((x) => x.path === item.path);
+    if (state.plan) state.plan.largestReview = list.filter((x) => x.path !== item.path);
+    render();
+    toast(kind === 'exclude' ? `${baseName(item.path)} は次回から保存しません` : `${baseName(item.path)} は次回から必ず保存します`, {
+      label: '元に戻す',
+      run: async () => {
+        const u = await guard(() => api.updateConfig({ [key]: state.config[key].filter((p) => p !== item.path) }));
+        if (!u.ok) return toast(errText(u.error));
+        state.config = u.value;
+        // 取り消す前に再スキャンしていたら、古い行は戻さない（新しい結果に任せる）
+        if (plan && state.plan === plan && !plan.largestReview.some((x) => x.path === item.path)) {
+          const next = [...state.plan.largestReview];
+          next.splice(at < 0 ? next.length : Math.min(at, next.length), 0, item);
+          state.plan.largestReview = next;
+        }
+        render(); toast('元に戻しました');
+      },
+    });
+  }
+  function diskMissingBanner(then) {
+    const disk = destination();
+    return `<div class="banner"><div class="grow"><b>保存先のディスクが見つかりません。</b> ${esc(disk.path)} のディスクをつなぐと、${esc(then)}。</div><a class="btn" href="#/settings">保存先を見る</a></div>`;
+  }
   function startBackup() {
     runOp('backup', () => api.backup(), (res) => toast(`${fmtNum(res.uploaded)} 件を保存しました${res.failed.length ? `（失敗 ${res.failed.length} 件）` : ''}`));
   }
@@ -1062,7 +1126,9 @@
       if (t.value === 'cloud' && onDisk()) await saveConfig({ destination: { kind: 'cloud' } }, '保存先をクラウドに戻しました');
       else if (t.value === 'disk' && !onDisk()) await chooseDiskDestination();
     } else if (t.name === 'rootmode') {
-      if (t.value === 'all') await saveConfig({ roots: 'all' }, '守るものを PC全体 にしました');
+      // 範囲が一気に広がる変更だけは、その場で一度確かめる
+      if (t.value === 'all') { if (state.config.roots !== 'all') { state.pendingRootAll = true; render(); } }
+      else if (state.pendingRootAll) { state.pendingRootAll = false; render(); }
       else if (state.config.roots === 'all') {
         // 「選んだフォルダーだけ」を選んだ時点で保存する。保存しないまま閉じると、設定は「すべて」のまま定期バックアップが走ってしまう。
         // 空のままだと何も守られないので、OS の既定フォルダー（ドキュメント・写真・デスクトップ）を入れておく
@@ -1091,6 +1157,26 @@
     }
   });
 
+  // Ctrl（Mac は ⌘）+ 1〜5 で画面を移る。入力欄の中でも効く（数字キー単体は奪わない）
+  const NAV_KEYS = ['home', 'review', 'restore', 'settings', 'account'];
+  const isMac = () => !!state.appInfo && state.appInfo.platform === 'darwin';
+  function paintNavKeys() {
+    const mod = isMac() ? '⌘' : 'Ctrl+';
+    NAV_KEYS.forEach((r, i) => {
+      const a = document.querySelector(`.nav [data-route="${r}"]`);
+      if (!a || a.querySelector('.kbd')) return;
+      a.setAttribute('aria-keyshortcuts', `${isMac() ? 'Meta' : 'Control'}+${i + 1}`);
+      a.insertAdjacentHTML('beforeend', `<span class="kbd" aria-hidden="true">${mod}${i + 1}</span>`);
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    const mod = isMac() ? e.metaKey : e.ctrlKey;
+    if (!mod || e.altKey || e.shiftKey || !/^[1-5]$/.test(e.key)) return;
+    if (!state.ready || $shell.classList.contains('bare')) return;
+    e.preventDefault();
+    go(NAV_KEYS[Number(e.key) - 1]);
+  });
+
   // 設定のタブは左右キーで移れるようにする（WAI-ARIA のタブの操作）
   document.addEventListener('keydown', (e) => {
     const t = e.target;
@@ -1103,7 +1189,7 @@
     else if (e.key === 'End') n = SETTINGS_TABS.length - 1;
     if (n < 0) return;
     e.preventDefault();
-    state.settingsTab = SETTINGS_TABS[n].id; render();
+    state.settingsTab = SETTINGS_TABS[n].id; state.pendingRootAll = false; render();
     const b = document.getElementById(`tab-${state.settingsTab}`); if (b) b.focus();
   });
 
@@ -1116,6 +1202,7 @@
     } else if (ev.type === 'status') {
       const was = state.status && state.status.running;
       state.status = ev.status;
+      if (!(ev.status && ev.status.running)) state.cancelling = false;
       if (was !== (ev.status && ev.status.running) && (state.route === 'home' || state.route === 'restore' || state.route === 'review')) render();
     } else if (ev.type === 'backup-finished') {
       state.status = { ...(state.status || {}), lastBackup: ev.result, running: null };
@@ -1138,6 +1225,7 @@
       return;
     }
     state.ready = true;
+    paintNavKeys();
     render();
   })();
 })();
