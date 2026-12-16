@@ -281,7 +281,7 @@
     const up = state.authMode === 'signup';
     return authShell(`
       <h1>${up ? 'アカウントを作成' : 'ログイン'}</h1>
-      <p class="lead">${up ? '大事なファイルを自動で選んで、暗号化してから保存します。' : 'アカウントにログインして、バックアップを続けましょう。'}</p>
+      ${up ? '<p class="lead">大事なファイルを自動で選んで、暗号化してから保存します。</p>' : ''}
       <form id="authForm" novalidate>
         <div class="field"><label for="email">メールアドレス</label><input id="email" type="email" autocomplete="username" required></div>
         <div class="field"><label for="pw">パスワード</label><input id="pw" type="password" autocomplete="${up ? 'new-password' : 'current-password'}" required${up ? ' aria-describedby="pwHelp"' : ''}>${up ? '<span class="help" id="pwHelp">10文字以上にしてください。</span>' : ''}</div>
@@ -360,15 +360,15 @@
       inner = `<h1>暗号鍵を設定</h1>
         <p class="lead">ファイルはこの端末で暗号化してから送られます。鍵は<b>リカバリーフレーズ（24個の英単語）</b>から作られ、サービス側は持ちません。</p>
         <div class="choice">
-          <button type="button" data-action="key-new"><b>はじめて使う</b><span>新しいリカバリーフレーズを作ります</span></button>
-          <button type="button" data-action="key-existing"><b>別の端末で使っていた</b><span>控えてあるリカバリーフレーズを入力します</span></button>
+          <button type="button" data-action="key-new"><b>はじめて使う</b><span>新しいリカバリーフレーズを作ります。</span></button>
+          <button type="button" data-action="key-existing"><b>別の端末で使っていた</b><span>控えてあるリカバリーフレーズを入力します。</span></button>
         </div>
         <p class="switch"><button type="button" data-action="signout">別のアカウントでログインする</button></p>`;
     } else if (step === 'show') {
       inner = `<h1>リカバリーフレーズを控えてください</h1>
         <p class="lead">紙に書くなど、<b>この端末以外</b>に保管してください。<b>失うとバックアップは二度と復元できません</b>。サービス側でも復元できません。</p>
         <ol class="phrase" aria-label="リカバリーフレーズ">${(state.phrase ?? '').split(/\s+/).filter(Boolean).map((w) => `<li>${esc(w)}</li>`).join('')}</ol>
-        <label class="check"><input type="checkbox" autocomplete="off" id="noted"><span><span class="t">控えました</span><br><span class="d">次の画面で入力して確認します</span></span></label>
+        <label class="check"><input type="checkbox" autocomplete="off" id="noted"><span><span class="t">控えました</span><br><span class="d">次の画面で入力して確かめます。</span></span></label>
         <div class="row" style="margin-top:16px"><button class="btn primary" type="button" data-action="key-next" id="keyNext" disabled>次へ</button><button class="btn quiet" type="button" data-action="key-back">戻る</button></div>`;
     } else if (step === 'confirm') {
       inner = `<h1>フレーズを確認</h1>
@@ -551,18 +551,19 @@
       : manifestOpsUsedUp() ? `<div class="banner"><div class="grow"><b>今月のバックアップ回数の上限に達しました。</b> ${esc(fmtDate(manifestOps().resetsAt))} 以降${autoBackupOn() ? 'の自動バックアップで再開します' : 'にバックアップすると再開できます'}。保存済みのファイルはそのまま取り出せます。</div></div>`
       : uploadOpsUsedUp() ? `<div class="banner"><div class="grow"><b>今月のアップロード回数の上限に達しました。</b> 残りのファイルは、${esc(fmtDate(a.uploadOps.resetsAt))} 以降のバックアップで保存します。保存済みのファイルはそのまま取り出せます。</div><a class="btn" href="#/account">プランを見る</a></div>`
       : '';
+    const deferring = !disk && !!a && subscriptionOk() && !freeSyncUsedUp() && !manifestOpsUsedUp() && uploadOpsUsedUp();
     const warnings = last && last.warnings && last.warnings.length ? last.warnings.map(warnText) : [];
     const stale = last && Date.now() - new Date(last.finishedAt).getTime() > STALE_DAYS * 86400000;
     // 状態の見出し。いちばん大事な「守られているか」を最初に答える
     const hs = running
-      ? { tone: 'busy', title: running === 'backup' ? 'バックアップしています' : running === 'restore' ? '復元しています' : 'ファイルを調べています', sub: '終わるまで、このままお待ちください。アプリを閉じても続きます。' }
-      : banner && !advisory ? { tone: 'warn', title: '確認が必要です', sub: 'バックアップが止まっているか、続けられない状態です。上の案内を確認してください。' }
-        : !last ? { tone: 'idle', title: 'まだバックアップしていません', sub: '「今すぐバックアップ」で、最初の保存を始めましょう。' }
+      ? { tone: 'busy', title: running === 'backup' ? 'バックアップしています' : running === 'restore' ? '復元しています' : 'ファイルを調べています', sub: 'アプリを閉じても続きます。' }
+      : banner && !advisory ? { tone: 'warn', title: deferring ? '残りのファイルは来月に保存します' : 'バックアップが止まっています', sub: '' }
+        : !last ? { tone: 'idle', title: 'まだバックアップしていません', sub: '1回目は時間がかかります。2回目からは、変わったファイルだけを保存します。' }
           : last.failed.length ? { tone: 'warn', title: '一部のファイルを保存できませんでした', sub: `${fmtDate(last.finishedAt)} のバックアップで ${fmtNum(last.failed.length)} 件を保存できませんでした。ほかのファイルは保存済みです。` }
             : stale ? { tone: 'warn', title: 'しばらくバックアップしていません', sub: `最後のバックアップは ${fmtDate(last.finishedAt)} です。最近のファイルはまだ守られていません。` }
               : { tone: 'ok', title: '守られています', sub: `${fmtDate(last.finishedAt)} にバックアップしました（${fmtNum(last.uploaded)} 件を保存${last.deferredUploads ? `、来月に持ち越し ${fmtNum(last.deferredUploads)} 件` : ''}）。` };
     const lastFact = last ? fmtDate(last.finishedAt) : 'まだありません';
-    const nextFact = running ? '実行中' : st && st.nextRunAt ? fmtDate(st.nextRunAt) : '自動バックアップ: オフ';
+    const nextFact = running ? '実行中' : st && st.nextRunAt ? fmtDate(st.nextRunAt) : 'なし（自動はオフ）';
     const destFact = disk ? `手元のディスク（${baseName(disk.path)}）` : 'クラウド';
     const storage = disk
       ? `<section class="card card-pad" aria-label="保存先の空き"><div class="card-head"><h2>保存先の空き</h2><a class="hint inline-link" href="#/settings">保存先を変える</a></div>
@@ -571,7 +572,7 @@
       : `<section class="card card-pad" aria-label="使用量"><div class="card-head"><h2>使用量</h2>${a && a.plan ? `<a class="hint inline-link" href="#/account">${esc(planName(a.plan))} プラン</a>` : ''}</div>
           <div class="big num">${fmtSize(used)}<small>${quota ? ` / ${fmtSize(quota)}` : ''}</small></div>
           <div class="meter" role="img" aria-label="使用量 ${pct.toFixed(0)}%"><span class="c1" style="width:${pct}%"></span></div>
-          <p class="sub">${quota ? `${pct.toFixed(1)}% を使用中` : '容量はプラン契約後に決まります'}</p></section>`;
+          <p class="sub">${quota ? `${pct.toFixed(1)}% を使用中` : 'プランを契約すると、容量が決まります。'}</p></section>`;
     const u = a && a.uploadOps;
     const uPct = u && u.limit > 0 ? Math.min(100, (u.used / u.limit) * 100) : 0;
     const monthly = `<section class="card card-pad" aria-label="今月の利用"><div class="card-head"><h2>今月の利用</h2>${u && u.resetsAt ? `<span class="hint">${esc(fmtDate(u.resetsAt))} にリセット</span>` : ''}</div>
@@ -585,7 +586,7 @@
       <section class="card status-hero ${hs.tone}" aria-label="バックアップの状態">
         <div class="sh-top">
           <span class="sh-icon" aria-hidden="true">${STATUS_ICON[hs.tone]}</span>
-          <div class="sh-text"><h2 class="sh-title">${esc(hs.title)}</h2><p class="sh-sub">${esc(hs.sub)}</p></div>
+          <div class="sh-text"><h2 class="sh-title">${esc(hs.title)}</h2>${hs.sub ? `<p class="sh-sub">${esc(hs.sub)}</p>` : ''}</div>
           <div class="sh-actions">
             ${running
               ? cancelBtn()
@@ -623,26 +624,26 @@
   function viewReview() {
     const r = state.plan;
     const running = state.status && state.status.running;
-    const head = `<div class="page-head"><div><h1>保存対象の確認</h1><p class="sub">何を保存して何を保存しないか、実行前に確認できます。</p></div>
+    const head = `<div class="page-head"><div><h1>保存対象の確認</h1></div>
       <div class="row">${running ? cancelBtn() : ''}<button class="btn primary" type="button" data-action="plan" ${state.busy || running ? 'disabled' : ''}>${r ? '再スキャン' : 'スキャンして確認'}</button></div></div>`;
     if (!r) return `${head}<section class="card card-pad empty-state"><div id="progressHost"></div>
       <h2>まだ確認していません</h2>
-      <p class="sub">「スキャンして確認」を押すと、守る範囲（${esc(scopeLabel(state.config.roots))}）のファイルを調べて、保存するもの・しないものをここに表示します。ファイルは保存しません。</p></section>`;
+      <p class="sub">守る範囲（${esc(scopeLabel(state.config.roots))}）のファイルを調べて、保存するもの・しないものを表示します。調べるだけで、保存はしません。</p></section>`;
     const s = r.summary;
     return `${head}
       <div id="progressHost"></div>
       <div class="tiles four">
         <div class="card tile keep"><span class="label">保存する</span><span class="value num">${fmtNum(s.verdicts.keep)}<small>件</small></span><span class="foot">個人ファイルなど</span></div>
         <div class="card tile skip"><span class="label">保存しない（再入手できる）</span><span class="value num">${fmtNum(s.verdicts.skip)}<small>件</small></span><span class="foot">ゲーム本体・開発の依存物など</span></div>
-        <div class="card tile ${s.verdicts.review ? 'attn' : ''}"><span class="label">迷い（保存扱い）</span><span class="value num">${fmtNum(s.verdicts.review)}<small>件</small></span><span class="foot">大きいものは下で決められます</span></div>
+        <div class="card tile ${s.verdicts.review ? 'attn' : ''}"><span class="label">迷い（保存扱い）</span><span class="value num">${fmtNum(s.verdicts.review)}<small>件</small></span><span class="foot">大きいものは、下で決められます。</span></div>
         <div class="card tile send"><span class="label">今回送る量</span><span class="value num">${fmtSize(s.uploadBytes)}</span><span class="foot">${fmtNum(s.uploadFiles)} 件（変更なし ${fmtNum(s.unchangedFiles)} 件）</span></div>
       </div>
       <div class="grid-2">
-        <section class="card card-pad"><div class="card-head"><h2>迷いのある大きなファイル</h2><span class="hint">保存扱い。決めておくと次から迷いません</span></div>
-          ${r.largestReview.length ? `<div class="list-rows">${r.largestReview.map((f, i) => `<div class="r acts"><span class="path">${esc(f.path)}</span><span class="num">${fmtSize(f.size)}</span><span class="r-acts">${ruleSafePath(f.path) ? `<button class="btn quiet small" type="button" data-action="include-force" data-i="${i}">必ず保存</button><button class="btn quiet small" type="button" data-action="exclude" data-i="${i}">除外する</button>` : '<span class="sub">設定の除外ルールで指定</span>'}</span></div>`).join('')}</div>` : '<p class="empty">迷いのあるファイルはありません。</p>'}
+        <section class="card card-pad"><div class="card-head"><h2>迷いのある大きなファイル</h2><span class="hint">決めておくと、次回からその通りに扱います。</span></div>
+          ${r.largestReview.length ? `<div class="list-rows">${r.largestReview.map((f, i) => `<div class="r acts"><span class="path">${esc(f.path)}</span><span class="num">${fmtSize(f.size)}</span><span class="r-acts">${ruleSafePath(f.path) ? `<button class="btn quiet small" type="button" data-action="include-force" data-i="${i}">必ず保存</button><button class="btn quiet small" type="button" data-action="exclude" data-i="${i}">除外する</button>` : '<span class="sub">設定の「除外ルール」で指定してください。</span>'}</span></div>`).join('')}</div>` : '<p class="empty">迷いのあるファイルはありません。</p>'}
         </section>
         <section class="card card-pad"><div class="card-head"><h2>保存しない主な理由</h2></div>
-          ${r.topSkipReasons.length ? `<div class="chips">${r.topSkipReasons.map((x) => `<span class="chip">${esc(reasonLabel(x.reason))}<b class="num">${fmtNum(x.count)}</b></span>`).join('')}</div>` : '<p class="empty">なし</p>'}
+          ${r.topSkipReasons.length ? `<div class="chips">${r.topSkipReasons.map((x) => `<span class="chip">${esc(reasonLabel(x.reason))}<b class="num">${fmtNum(x.count)}</b></span>`).join('')}</div>` : '<p class="empty">ありません。</p>'}
           <p class="sub" style="margin-top:14px">調べたファイル: ${fmtNum(s.scannedFiles)} 件${s.markMissingFiles || s.deleteExpiredFiles ? ` ／ 消えたファイル: ${fmtNum(s.markMissingFiles)} 件（猶予後に削除 ${fmtNum(s.deleteExpiredFiles)} 件）` : ''}</p>
         </section>
       </div>`;
@@ -656,7 +657,7 @@
     const resultRows = rr ? [...rr.skipped.slice(0, 10).map((x) => row(x.path, skipText(x.reason))), ...rr.errors.slice(0, 10).map((x) => row(x.path, x.error))].join('') : '';
     const ds = onDisk() ? diskStatus() : null;
     const missing = !!ds && !ds.connected;
-    return `<div class="page-head"><div><h1>復元</h1><p class="sub">保存したファイルを、元のフォルダー構成のまま指定した場所に書き出します。既存のファイルは上書きしません。</p></div></div>
+    return `<div class="page-head"><div><h1>復元</h1><p class="sub">元のフォルダー構成のまま書き出します。既にあるファイルは上書きしません。</p></div></div>
       ${missing ? diskMissingBanner('このバックアップから復元できます') : ''}
       <section class="card card-pad"><form class="form" id="restoreForm">
         <div class="field"><label for="src">復元元</label><select id="src">
@@ -671,7 +672,7 @@
           <div class="row"><input id="dest" type="text" placeholder="例: D:\\restore" autocomplete="off"><button class="btn" type="button" data-action="pick-dest">選ぶ…</button></div>
           <span class="help">空のフォルダーを推奨します。</span></div>
         <div class="field"><label for="asof">どの時点に戻しますか</label><select id="asof"><option value="">最新の状態</option><option value="1">1日前</option><option value="3">3日前</option><option value="7">7日前</option></select><span class="help">${ret ? '旧版を残す設定（7日間）が有効なので、過去の状態にも戻せます。' : '旧版は、7日間保持が有効なアカウントでのみ残っています（別のパソコンで設定した場合も含みます）。残っていなければ復元されません。'}</span></div>
-        <div class="field"><label for="prefix">一部だけ復元（任意）</label><input id="prefix" type="text" placeholder="例: C:/Users/~/Documents" autocomplete="off"><span class="help">このパスで始まるファイルだけを復元します。空なら全部。</span></div>
+        <div class="field"><label for="prefix">一部だけ復元（任意）</label><input id="prefix" type="text" placeholder="例: C:/Users/~/Documents" autocomplete="off"><span class="help">このパスで始まるファイルだけを復元します。空欄なら、すべて復元します。</span></div>
         <div id="progressHost"></div>
         <div class="row"><button class="btn primary" type="submit" ${state.busy || (state.status && state.status.running) ? 'disabled' : ''}>復元する</button>${state.status && state.status.running ? cancelBtn() : ''}</div>
       </form></section>
@@ -680,7 +681,7 @@
         ${resultRows ? `<div class="list-rows" style="margin-top:10px">${resultRows}</div>` : ''}
       </section>` : ''}`;
   }
-  const skipText = (r) => ({ conflict: '同名のファイルが既にあるため作りませんでした', 'deleted-at-that-time': 'その時点では削除済み', 'before-history': 'その時点より前の履歴は無い', 'outside-retention': '保持期間外', 'unsafe-name': '安全でない名前のためスキップ' }[r] ?? r);
+  const skipText = (r) => ({ conflict: '同じ名前のファイルがあるため、作りませんでした', 'deleted-at-that-time': 'その時点では削除されていました', 'before-history': 'その時点より前の記録がありません', 'outside-retention': '保持期間を過ぎています', 'unsafe-name': '安全でない名前のため、飛ばしました' }[r] ?? r);
 
   // ───────── 設定 ─────────
   function destinationSection() {
@@ -694,7 +695,7 @@
         ${ds && ds.connected && ds.sameVolume ? '<div class="warn-box"><div><b>バックアップするファイルと同じディスクです。</b> 同じディスクだと、ディスクが壊れたときに一緒に失われます。外付けのディスクをおすすめします。</div></div>' : ''}
         ${!allowed ? '<div class="warn-box"><div><b>今のプランでは、ディスクへのバックアップは止まっています。</b> Plus 以上のプランで使えます。保存済みのファイルは取り出せます。</div></div>' : ''}
       </div>`;
-    return `<section class="card card-pad"><div class="card-head"><h2>保存先</h2><span class="hint">${disk ? '手元のディスク' : 'クラウド'}</span></div><div class="form">
+    return `<section class="card card-pad"><div class="card-head"><h2>保存先</h2></div><div class="form">
         <label class="check opt"><input type="radio" autocomplete="off" name="destkind" value="cloud" ${disk ? '' : 'checked'}><span><span class="t">クラウド<span class="tag">おすすめ</span></span><br><span class="d">暗号化してサーバーに保存します。PCが壊れても、別のPCから取り出せます。</span></span></label>
         <label class="check opt${allowed || disk ? '' : ' disabled'}"><input type="radio" autocomplete="off" name="destkind" value="disk" ${disk ? 'checked' : ''} ${allowed || disk ? '' : 'disabled'}><span><span class="t">手元のディスク${allowed ? '' : '<span class="tag muted">Plus 以上</span>'}</span><br><span class="d">外付けのディスクなど、選んだフォルダーに暗号化して保存します。データはクラウドに送りません。使える容量はディスクの空きの分です。</span></span></label>
         ${!allowed && !disk ? '<p class="help">手元のディスクへの保存は、Plus 以上のプランで使えます。<a class="inline-link" href="#/account">プランを見る</a></p>' : ''}
@@ -712,7 +713,7 @@
     state.config = r.value;
     await refreshStatus();
     const ds = diskStatus();
-    toast(ds && ds.sameVolume ? '保存先を設定しました。同じディスクなので、外付けのディスクをおすすめします' : '保存先を手元のディスクにしました');
+    toast(ds && ds.sameVolume ? '保存先を設定しました。同じディスクなので、外付けのディスクをおすすめします。' : '保存先を手元のディスクにしました。');
     render();
   }
 
@@ -729,7 +730,7 @@
     const pendingAll = !!roots && state.pendingRootAll;
     // まだ入っていない OS の既定フォルダーは、ワンクリックで足せるようにする
     const quick = roots ? knownFolders().filter((f) => !roots.some((p) => samePath(p, f.path))) : [];
-    return `<section class="card card-pad"><div class="card-head"><h2>守るもの</h2><span class="hint">${esc(scopeLabel(state.config.roots))}</span></div><div class="form">
+    return `<section class="card card-pad"><div class="card-head"><h2>守るもの</h2></div><div class="form">
         <div class="opt-list" role="radiogroup" aria-label="守るもの">
           <label class="check opt"><input type="radio" autocomplete="off" name="rootmode" value="custom" ${roots && !pendingAll ? 'checked' : ''}><span class="grow"><span class="t">選んだフォルダーだけ</span><br><span class="d">選んだフォルダーの中から、大事なファイルを自動で見分けて保存します。</span></span></label>
           ${roots ? `<div class="folder-pick">
@@ -743,7 +744,7 @@
   }
   function scheduleSection() {
     const sch = state.config.schedule;
-    return `<section class="card card-pad"><div class="card-head"><h2>自動バックアップ</h2><span class="hint">${esc(scheduleLabel(sch.mode, sch.time ?? '03:00', sch.weekday ?? 1))}</span></div><form class="form" id="scheduleForm">
+    return `<section class="card card-pad"><div class="card-head"><h2>自動バックアップ</h2></div><form class="form" id="scheduleForm">
         <div class="field"><label for="smode">タイミング</label><select id="smode">
           <option value="off"${sch.mode === 'off' ? ' selected' : ''}>しない（手動のみ）</option>
           <option value="hourly"${sch.mode === 'hourly' ? ' selected' : ''}>1時間ごと（電源接続中のみ）</option>
@@ -768,7 +769,7 @@
   function rulesSection() {
     const c = state.config;
     return `<section class="card card-pad"><div class="card-head"><h2>除外・必ず保存のルール</h2></div><form class="form" id="rulesForm">
-        <div class="field"><label for="excl">必ず除外</label><textarea id="excl" spellcheck="false" placeholder="例: **/Downloads/**">${esc(c.exclude.join('\n'))}</textarea><span class="help">1行に1つ。* や ** のパターンが使えます。</span></div>
+        <div class="field"><label for="excl">必ず除外</label><textarea id="excl" spellcheck="false" placeholder="例: **/Downloads/**">${esc(c.exclude.join('\n'))}</textarea><span class="help">1行に1つ書きます。* や ** のパターンも使えます。</span></div>
         <div class="field"><label for="incl">必ず保存</label><textarea id="incl" spellcheck="false" placeholder="例: D:/Games/**/SaveData/**">${esc(c.include.join('\n'))}</textarea><span class="help">除外より優先します。自動で外されたファイルを残したいときに使います。</span></div>
         <div><button class="btn primary" type="submit">保存</button></div>
       </form></section>`;
@@ -783,7 +784,7 @@
   function viewSettings() {
     const tab = SETTINGS_TABS.some((t) => t.id === state.settingsTab) ? state.settingsTab : 'scope';
     const sections = { scope: scopeSection, dest: destinationSection, schedule: scheduleSection, versions: versionsSection, rules: rulesSection, app: appSection };
-    return `<div class="page-head"><div><h1>設定</h1><p class="sub">何を守るか、どこに保存するか、いつバックアップするかを決めます。</p></div></div>
+    return `<div class="page-head"><div><h1>設定</h1></div></div>
       <div class="tabs" role="tablist" aria-label="設定の項目">${SETTINGS_TABS.map((t) => `<button type="button" role="tab" id="tab-${t.id}" aria-controls="settingsPanel" aria-selected="${t.id === tab}" tabindex="${t.id === tab ? 0 : -1}" data-action="settings-tab" data-tab="${t.id}">${t.label}</button>`).join('')}</div>
       <div class="settings-body" id="settingsPanel" role="tabpanel" aria-labelledby="tab-${tab}">${sections[tab]()}</div>`;
   }
@@ -818,10 +819,10 @@
     let body;
     if (canToggle) {
       body = on
-        ? `<p>契約中です（月 ¥${AI_ADDON_JPY}）。</p><div class="row" style="margin-top:10px"><button class="btn" type="button" data-action="ai-addon" data-enabled="0">AIオプションをやめる</button></div>`
+        ? `<p>契約中です。</p><div class="row" style="margin-top:10px"><button class="btn" type="button" data-action="ai-addon" data-enabled="0">AIオプションをやめる</button></div>`
         : `<div class="row"><button class="btn primary" type="button" data-action="ai-addon" data-enabled="1">AIオプションを追加（月 ¥${AI_ADDON_JPY}）</button></div>`;
     } else if (aiWithChoice()) {
-      body = '<p class="sub">プランを申し込むときに、上の「AIオプションも一緒に申し込む」で追加できます。あとから追加・やめることもできます。</p>';
+      body = '';
     } else {
       body = '<p class="sub">支払いが確認できるまで、オプションは変更できません。</p>';
     }
@@ -832,7 +833,7 @@
 
   // プランの申し込みボタンより前に出す（押してから気づく、を防ぐ）
   const aiWithChoice = () => { const a = state.account; return !(a && a.plan && a.plan !== 'free' && subscriptionOk()) && ((a && a.plan === 'free') || !hasPaidPlan()); };
-  const aiWithOption = () => `<label class="check opt ai-with"><input type="checkbox" autocomplete="off" id="aiWith"><span class="grow"><span class="t">AIオプションも一緒に申し込む（月 +¥${AI_ADDON_JPY}）</span><br><span class="d">迷うファイルをAIが仕分けます。Plus 以上のプランで使えます。詳しくは下の「AI分類オプション」。</span></span></label>`;
+  const aiWithOption = () => `<label class="check opt ai-with"><input type="checkbox" autocomplete="off" id="aiWith"><span class="grow"><span class="t">AIオプションも一緒に申し込む（月 +¥${AI_ADDON_JPY}）</span><br><span class="d">迷うファイルをAIが仕分けます。Plus 以上のプランで使えます。詳しくは下の「AI分類オプション」をご覧ください。</span></span></label>`;
   function viewAccount() {
     const a = state.account;
     const st = a ? a.subscriptionStatus : 'none';
@@ -849,7 +850,7 @@
     const pct = a && quota > 0 ? Math.min(100, (a.usage.bytesUsed / quota) * 100) : 0;
     const curId = a && a.plan && ['active', 'trialing', 'past_due'].includes(st) ? a.plan : null;
     return `<div class="page-head"><div><h1>アカウント</h1></div></div>
-      <section class="card card-pad"><dl class="kv"><dt>メール</dt><dd>${esc(state.session.email)}</dd><dt>プラン</dt><dd>${a && a.plan ? esc(planName(a.plan)) : '未契約'}</dd><dt>状態</dt><dd>${esc(stLabel)}</dd><dt>使用量</dt><dd>${a ? `${fmtSize(a.usage.bytesUsed)}${quota ? ` / ${fmtSize(quota)}（${pct.toFixed(1)}%）` : ''}` : '—'}</dd><dt>同期</dt><dd>${esc(syncLine)}</dd><dt>アップロード</dt><dd>${esc(uploadLine)}</dd>${manifestRow}<dt>AI分類</dt><dd>${l ? (l.aiAddon ? 'オプション契約中' : '未契約（月 ¥' + AI_ADDON_JPY + ' のオプション）') : '—'}</dd></dl></section>
+      <section class="card card-pad"><dl class="kv"><dt>メール</dt><dd>${esc(state.session.email)}</dd><dt>プラン</dt><dd>${a && a.plan ? esc(planName(a.plan)) : '未契約'}</dd><dt>状態</dt><dd>${esc(stLabel)}</dd><dt>使用量</dt><dd>${a ? `${fmtSize(a.usage.bytesUsed)}${quota ? ` / ${fmtSize(quota)}（${pct.toFixed(1)}%）` : ''}` : '—'}</dd><dt>同期</dt><dd>${esc(syncLine)}</dd><dt>アップロード</dt><dd>${esc(uploadLine)}</dd>${manifestRow}<dt>AI分類</dt><dd>${l ? (l.aiAddon ? '契約中' : '未契約') : '—'}</dd></dl></section>
       <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>プラン</h2></div>
         ${aiWithChoice() ? aiWithOption() : ''}
         <div class="plan-grid">${PLANS.map((p) => planCard(p, curId)).join('')}</div>
@@ -860,11 +861,10 @@
           : (a && a.billing && a.billing.portalAvailable
             ? '<div class="row" style="margin-top:14px;align-items:center;gap:10px;flex-wrap:wrap"><button class="btn" type="button" data-action="billing-portal">支払いと契約の確認（ブラウザ）</button><span class="sub">申し込みの途中でやめた、表示と契約が違う、などのときはこちらから確認できます。</span></div>'
             : '')}
-        <p class="sub" style="margin-top:10px">金額は税込。容量がいっぱいになると、それ以上は保存できません（既存のデータは消えません）。有料プランを解約すると Free に戻ります。支払いの画面はブラウザで開きます。</p></section>
+        <p class="sub" style="margin-top:10px">金額は税込みです。容量がいっぱいになると、それ以上は保存できません（既存のデータは消えません）。有料プランを解約すると Free に戻ります。支払いの画面はブラウザで開きます。</p></section>
       ${aiAddonCard()}
-      <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>ログアウト</h2></div>
-        <p class="sub" style="margin-bottom:10px">この端末の鍵は残ります。再ログインするとすぐ使えます。</p><button class="btn" type="button" data-action="signout">ログアウト</button></section>
-      <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>退会（全データを削除）</h2></div>
+      <section class="card card-pad" style="margin-top:14px"><div class="row" style="justify-content:space-between"><p class="sub">ログアウトしても、この端末の鍵は残ります。もう一度ログインすると、すぐに使えます。</p><button class="btn" type="button" data-action="signout">ログアウト</button></div></section>
+      <section class="card card-pad" style="margin-top:14px"><div class="card-head"><h2>退会</h2></div>
         <form class="form" id="deleteForm"><p class="sub">保存したデータとアカウントをすべて削除します。<b>元に戻せません。</b></p>
         <div class="field"><label for="dpw">パスワード</label><input id="dpw" type="password" autocomplete="current-password"></div>
         <div class="field"><label for="dmail">確認のため、メールアドレスを入力</label><input id="dmail" type="text" autocomplete="off" placeholder="${esc(state.session.email)}"></div>
@@ -937,7 +937,7 @@
     else if (act === 'settings-tab') { state.settingsTab = t.dataset.tab; state.pendingRootAll = false; render(); const b = document.getElementById(`tab-${state.settingsTab}`); if (b) b.focus(); }
     else if (act === 'root-quick') {
       const cur = state.config.roots === 'all' ? [] : state.config.roots;
-      if (!cur.some((x) => samePath(x, t.dataset.path))) await saveConfig({ roots: [...cur, t.dataset.path] }, `${folderName(t.dataset.path)} を追加しました`);
+      if (!cur.some((x) => samePath(x, t.dataset.path))) await saveConfig({ roots: [...cur, t.dataset.path] }, `${folderName(t.dataset.path)} を追加しました。`);
     }
     else if (act === 'cancel') {
       if (state.cancelling) return;
@@ -954,7 +954,7 @@
       if (!item) return;
       await decideReview(item, act === 'exclude' ? 'exclude' : 'include');
     }
-    else if (act === 'root-all-confirm') { state.pendingRootAll = false; await saveConfig({ roots: 'all' }, '守るものを PC全体 にしました'); }
+    else if (act === 'root-all-confirm') { state.pendingRootAll = false; await saveConfig({ roots: 'all' }, '守るものを「PC全体」にしました。'); }
     else if (act === 'root-all-cancel') { state.pendingRootAll = false; render(); }
     else if (act === 'dest-pick') await chooseDiskDestination();
     else if (act === 'pick-drdest') {
@@ -977,7 +977,7 @@
       const p = await guard(() => api.pickDirectory());
       if (!p.ok || !p.value) return;
       const cur = state.config.roots === 'all' ? [] : state.config.roots;
-      if (cur.some((x) => samePath(x, p.value))) return toast('そのフォルダーはもう入っています');
+      if (cur.some((x) => samePath(x, p.value))) return toast('そのフォルダーは、もう入っています。');
       await saveConfig({ roots: [...cur, p.value] });
     }
     else if (act === 'root-del') {
@@ -1019,7 +1019,7 @@
   function decideReview(item, kind) {
     const key = kind === 'exclude' ? 'exclude' : 'include';
     return queueRule(async () => {
-      if (!ruleSafePath(item.path)) return toast('名前に * や ? を含むファイルは、設定の「除外ルール」から指定してください');
+      if (!ruleSafePath(item.path)) return toast('名前に * や ? を含むファイルは、設定の「除外ルール」で指定してください。');
       const plan = state.plan;
       const dropRow = () => {
         if (!plan) return -1;
@@ -1030,14 +1030,14 @@
       // もう同じルールがあるなら足さない（取り消しで、前からあったルールまで消さないように）
       if (state.config[key].includes(item.path)) {
         dropRow(); render();
-        return toast(kind === 'exclude' ? 'このファイルは、もう除外に入っています' : 'このファイルは、もう「必ず保存」に入っています');
+        return toast(kind === 'exclude' ? 'このファイルは、もう除外に入っています。' : 'このファイルは、もう「必ず保存」に入っています。');
       }
       const r = await guard(() => api.updateConfig({ [key]: [...state.config[key], item.path] }));
       if (!r.ok) return toast(errText(r.error));
       state.config = r.value;
       const at = dropRow();
       render();
-      toast(kind === 'exclude' ? `${baseName(item.path)} は次回から保存しません` : `${baseName(item.path)} は次回から必ず保存します`, {
+      toast(kind === 'exclude' ? `${baseName(item.path)} は、次回から保存しません。` : `${baseName(item.path)} は、次回から必ず保存します。`, {
         label: '元に戻す',
         run: () => queueRule(async () => {
           const u = await guard(() => api.updateConfig({ [key]: state.config[key].filter((p) => p !== item.path) }));
@@ -1049,7 +1049,7 @@
             next.splice(at < 0 ? next.length : Math.min(at, next.length), 0, item);
             plan.largestReview = next;
           }
-          render(); toast('元に戻しました');
+          render(); toast('元に戻しました。');
         }),
       });
     });
@@ -1059,7 +1059,7 @@
     return `<div class="banner"><div class="grow"><b>保存先のディスクが見つかりません。</b> ${esc(disk.path)} のディスクをつなぐと、${esc(then)}。</div><a class="btn" href="#/settings">保存先を見る</a></div>`;
   }
   function startBackup() {
-    runOp('backup', () => api.backup(), (res) => toast(`${fmtNum(res.uploaded)} 件を保存しました${res.failed.length ? `（失敗 ${res.failed.length} 件）` : ''}`));
+    runOp('backup', () => api.backup(), (res) => toast(`${fmtNum(res.uploaded)} 件を保存しました${res.failed.length ? `（失敗 ${fmtNum(res.failed.length)} 件）` : ''}。`));
   }
   function startPlan() {
     runOp('plan', () => api.plan(), (rep) => { state.plan = rep; if (state.route === 'home') go('review'); });
@@ -1075,7 +1075,7 @@
     render();
   }
 
-  async function saveConfig(patch, msg = '保存しました') {
+  async function saveConfig(patch, msg = '保存しました。') {
     const r = await guard(() => api.updateConfig(patch));
     if (!r.ok) return toast(errText(r.error));
     state.config = r.value;
@@ -1090,11 +1090,11 @@
     if (f.id === 'phraseForm') {
       const r = await guard(() => api.confirmRecoveryPhrase(f.querySelector('#phraseIn').value));
       if (!r.ok) { state.error = errText(r.error); return render(); }
-      state.hasKey = true; state.phrase = null; state.error = ''; toast('鍵を設定しました'); await refreshCore(); go('home'); render();
+      state.hasKey = true; state.phrase = null; state.error = ''; toast('鍵を設定しました。'); await refreshCore(); go('home'); render();
     } else if (f.id === 'restorePhraseForm') {
       const r = await guard(() => api.restoreKeyFromPhrase(f.querySelector('#phraseIn').value));
       if (!r.ok) { state.error = errText(r.error); return render(); }
-      state.hasKey = true; state.error = ''; toast('鍵を復元しました'); await refreshCore(); go('home'); render();
+      state.hasKey = true; state.error = ''; toast('鍵を復元しました。'); await refreshCore(); go('home'); render();
     } else if (f.id === 'scheduleForm') {
       const mode = f.querySelector('#smode').value;
       const time = f.querySelector('#stime').value || '03:00';
@@ -1119,7 +1119,7 @@
       const req = { destDir, ...(days > 0 ? { asOf: new Date(Date.now() - days * 86400000).toISOString() } : {}), ...(prefix ? { pathPrefix: prefix } : {}),
         ...(diskPath ? { diskPath } : {}), ...(picked ? { vaultId: picked.vaultId } : {}) };
       state.restoreResult = null;
-      runOp('restore', () => api.restore(req), (res) => { state.restoreResult = res; toast(res.cancelled ? `中断しました（${fmtNum(res.restored)} 件は復元済み）` : `${fmtNum(res.restored)} 件を復元しました`); });
+      runOp('restore', () => api.restore(req), (res) => { state.restoreResult = res; toast(res.cancelled ? `中断しました（${fmtNum(res.restored)} 件は復元済みです）。` : `${fmtNum(res.restored)} 件を復元しました。`); });
     } else if (f.id === 'diskRestoreForm') {
       const v = state.diskVaults[Number(f.querySelector('#drVault').value)];
       const destDir = f.querySelector('#drDest').value.trim();
@@ -1130,7 +1130,7 @@
       const days = Number(f.querySelector('#drAsof').value);
       const req = { destDir, diskPath: moved || v.path, vaultId: v.vaultId, ...(days > 0 ? { asOf: new Date(Date.now() - days * 86400000).toISOString() } : {}) };
       state.diskRestoreResult = null;
-      runOp('restore', () => api.restore(req), (res) => { state.diskRestoreResult = res; toast(res.cancelled ? `中断しました（${fmtNum(res.restored)} 件は取り出し済み）` : `${fmtNum(res.restored)} 件を取り出しました`); });
+      runOp('restore', () => api.restore(req), (res) => { state.diskRestoreResult = res; toast(res.cancelled ? `中断しました（${fmtNum(res.restored)} 件は取り出し済みです）。` : `${fmtNum(res.restored)} 件を取り出しました。`); });
     } else if (f.id === 'deleteForm') {
       const pw = f.querySelector('#dpw').value;
       const mail = f.querySelector('#dmail').value.trim();
@@ -1154,7 +1154,7 @@
     } else if (t.id === 'srcVault') {
       document.getElementById('srcManualRow').hidden = t.value !== 'manual';
     } else if (t.name === 'destkind') {
-      if (t.value === 'cloud' && onDisk()) await saveConfig({ destination: { kind: 'cloud' } }, '保存先をクラウドに戻しました');
+      if (t.value === 'cloud' && onDisk()) await saveConfig({ destination: { kind: 'cloud' } }, '保存先をクラウドに戻しました。');
       else if (t.value === 'disk' && !onDisk()) await chooseDiskDestination();
     } else if (t.name === 'rootmode') {
       // 範囲が一気に広がる変更だけは、その場で一度確かめる
@@ -1164,7 +1164,7 @@
         // 「選んだフォルダーだけ」を選んだ時点で保存する。保存しないまま閉じると、設定は「すべて」のまま定期バックアップが走ってしまう。
         // 空のままだと何も守られないので、OS の既定フォルダー（ドキュメント・写真・デスクトップ）を入れておく
         const rec = recommendedFolders();
-        await saveConfig({ roots: rec }, rec.length ? 'おすすめのフォルダーを入れました。必要に応じて追加・削除してください' : 'フォルダーを追加してください');
+        await saveConfig({ roots: rec }, rec.length ? 'おすすめのフォルダーを入れました。必要に応じて追加・削除してください。' : 'フォルダーを追加してください。');
       }
     } else if (t.name === 'setupScope' && state.setup) {
       state.setup.scope = t.value === 'all' ? 'all' : 'folders'; render();
@@ -1237,10 +1237,10 @@
       if (was !== (ev.status && ev.status.running) && (state.route === 'home' || state.route === 'restore' || state.route === 'review')) render();
     } else if (ev.type === 'backup-finished') {
       state.status = { ...(state.status || {}), lastBackup: ev.result, running: null };
-      if (ev.trigger === 'schedule') toast(`自動バックアップが完了しました（${fmtNum(ev.result.uploaded)} 件）`);
+      if (ev.trigger === 'schedule') toast(`自動バックアップが終わりました（${fmtNum(ev.result.uploaded)} 件を保存）。`);
       refreshAccount().then(() => { if (state.route === 'home') render(); });
     } else if (ev.type === 'backup-failed') {
-      toast(`バックアップに失敗しました: ${errText(ev)}`);
+      toast(`バックアップに失敗しました。${errText(ev)}`);
     }
   }
 
