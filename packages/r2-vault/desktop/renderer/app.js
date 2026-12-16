@@ -551,12 +551,13 @@
       : manifestOpsUsedUp() ? `<div class="banner"><div class="grow"><b>今月のバックアップ回数の上限に達しました。</b> ${esc(fmtDate(manifestOps().resetsAt))} 以降${autoBackupOn() ? 'の自動バックアップで再開します' : 'にバックアップすると再開できます'}。保存済みのファイルはそのまま取り出せます。</div></div>`
       : uploadOpsUsedUp() ? `<div class="banner"><div class="grow"><b>今月のアップロード回数の上限に達しました。</b> 残りのファイルは、${esc(fmtDate(a.uploadOps.resetsAt))} 以降のバックアップで保存します。保存済みのファイルはそのまま取り出せます。</div><a class="btn" href="#/account">プランを見る</a></div>`
       : '';
+    const deferring = !disk && !!a && subscriptionOk() && !freeSyncUsedUp() && !manifestOpsUsedUp() && uploadOpsUsedUp();
     const warnings = last && last.warnings && last.warnings.length ? last.warnings.map(warnText) : [];
     const stale = last && Date.now() - new Date(last.finishedAt).getTime() > STALE_DAYS * 86400000;
     // 状態の見出し。いちばん大事な「守られているか」を最初に答える
     const hs = running
       ? { tone: 'busy', title: running === 'backup' ? 'バックアップしています' : running === 'restore' ? '復元しています' : 'ファイルを調べています', sub: 'アプリを閉じても続きます。' }
-      : banner && !advisory ? { tone: 'warn', title: 'いまはバックアップできません', sub: '' }
+      : banner && !advisory ? { tone: 'warn', title: deferring ? '残りのファイルは来月に保存します' : 'バックアップが止まっています', sub: '' }
         : !last ? { tone: 'idle', title: 'まだバックアップしていません', sub: '1回目は時間がかかります。2回目からは、変わったファイルだけを保存します。' }
           : last.failed.length ? { tone: 'warn', title: '一部のファイルを保存できませんでした', sub: `${fmtDate(last.finishedAt)} のバックアップで ${fmtNum(last.failed.length)} 件を保存できませんでした。ほかのファイルは保存済みです。` }
             : stale ? { tone: 'warn', title: 'しばらくバックアップしていません', sub: `最後のバックアップは ${fmtDate(last.finishedAt)} です。最近のファイルはまだ守られていません。` }
@@ -589,7 +590,7 @@
           <div class="sh-actions">
             ${running
               ? cancelBtn()
-              : `<button class="btn primary" type="button" data-action="backup" ${state.busy || !backupAllowed() || (banner && !advisory) ? 'disabled' : ''}>今すぐバックアップ</button>
+              : `<button class="btn primary" type="button" data-action="backup" ${state.busy || !backupAllowed() ? 'disabled' : ''}>今すぐバックアップ</button>
                  <button class="btn" type="button" data-action="plan" ${state.busy ? 'disabled' : ''}>中身を確認</button>`}
           </div>
         </div>
