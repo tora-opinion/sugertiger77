@@ -6,6 +6,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   Notification,
   powerMonitor,
   safeStorage,
@@ -143,7 +144,10 @@ if (!hasSingleInstanceLock) {
 
   async function createWindow(): Promise<BrowserWindow> {
     const appRoot = app.getAppPath();
+    // 画面は白を基本にする。Windows / macOS がダークモードでも、タイトルバーやスクロールバーごと明るい見た目にそろえる
+    nativeTheme.themeSource = 'light';
     const window = new BrowserWindow({
+      backgroundColor: '#f2f6f9',
       width: 1_080,
       height: 760,
       minWidth: 720,

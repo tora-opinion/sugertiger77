@@ -35,33 +35,7 @@
   --font-mono: "Cascadia Mono", Consolas, Menlo, ui-monospace, monospace;
   color-scheme: light;
 }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: #0d1216;
-    --dot: #1a2229;
-    --surface: #151b20;
-    --surface-2: #1c242a;
-    --layer: rgba(102, 176, 255, .07);
-    --ink: #e7edf1;
-    --muted: #93a1ab;
-    --faint: #66737d;
-    --line: #26313a;
-    --accent: #66b0ff;
-    --accent-ink: #041d38;
-    --accent-soft: #13304d;
-    --keep: #5fd3a3;
-    --keep-bg: #0f3226;
-    --skip: #93a1ab;
-    --skip-bg: #222c33;
-    --review: #f7c561;
-    --review-bg: #3a2c0c;
-    --danger: #ff9e9e;
-    --seg-5: #66737d;
-    --shadow: 0 0 0 1px rgba(255, 255, 255, .05), 0 2px 10px -2px rgba(0, 0, 0, .5);
-    --shadow-lift: 0 0 0 1px rgba(255, 255, 255, .07), 0 12px 30px -8px rgba(0, 0, 0, .6);
-    color-scheme: dark;
-  }
-}
+/* ダークは data-theme="dark" のときだけ。ふだんは OS の設定に関係なく白を基本にする */
 :root[data-theme="dark"] {
   --bg: #0d1216;
   --dot: #1a2229;
