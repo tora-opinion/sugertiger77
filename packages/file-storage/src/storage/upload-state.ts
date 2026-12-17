@@ -28,3 +28,43 @@ export async function saveUploadState(env: Env, state: UploadState): Promise<boo
     return false;
   }
 }
+
+// R2 conditional creation serializes ordinary complete/abort races across
+// isolates. Never treat the eventually consistent KV snapshot as a lock.
+const CLAIM_MS = 60_000;
+
+export async function withUploadClaim(
+  bucket: R2Bucket,
+  state: UploadState,
+  run: () => Promise<Response>,
+): Promise<Response | null> {
+  const key = `_multipart/claims/${state.fileId}`;
+  // A unique body gives each attempt its own ETag for stale-claim takeover.
+  const nonce = crypto.randomUUID();
+  let claim = await bucket.put(key, nonce, {
+    onlyIf: new Headers({ 'If-None-Match': '*' }),
+  });
+  if (!claim) {
+    const current = await bucket.head(key);
+    if (!current || current.uploaded.getTime() + CLAIM_MS > Date.now()) return null;
+    claim = await bucket.put(key, nonce, { onlyIf: { etagMatches: current.etag } });
+    if (!claim) return null;
+  }
+  try {
+    return await run();
+  } finally {
+    // A late request must not release a successor's claim after expiry.
+    if (Date.now() < claim.uploaded.getTime() + CLAIM_MS) {
+      try {
+        await bucket.delete(key);
+      } catch (err) {
+        console.error('Failed to release multipart claim', err);
+      }
+    }
+  }
+}
+
+export function missingUpload(err: unknown): boolean {
+  return err instanceof Error &&
+    /no\s*such\s*upload|upload (?:does not exist|not found|(?:was )?aborted)/i.test(err.name + ' ' + err.message);
+}

@@ -1,5 +1,5 @@
 import type { Env, RequestAuth } from '../../../../src/types';
-import { readUploadState, saveUploadState } from '../../../../src/storage/upload-state';
+import { missingUpload, readUploadState, saveUploadState, withUploadClaim } from '../../../../src/storage/upload-state';
 import {
   resumeMultipartUpload,
   abortMultipartUpload,
@@ -51,23 +51,23 @@ export const onRequestDelete = async (context: Context): Promise<Response> => {
     if (state.status === 'aborted' || state.status === 'rejected') {
       return jsonResponse({ success: true }, 200, undefined, origin, context.env);
     }
-    if (state.status === 'completed' || state.status === 'completing' ||
-        await context.env.FILE_BUCKET.head(state.fileId)) {
-      return errorResponse('Upload is completing or completed', 409, origin, context.env);
-    }
+    const conflict = () => errorResponse('Upload is completing or completed', 409, origin, context.env);
+    if (state.status === 'completed' || state.status === 'completing') return conflict();
 
-    // Only abort the multipart session. Never delete an object or a result.
-    const upload = await resumeMultipartUpload(
-      context.env.FILE_BUCKET,
-      state.fileId,
-      uploadId,
-    );
-
-    await abortMultipartUpload(upload);
-
-    await saveUploadState(context.env, { ...state, status: 'aborted' });
-
-    return jsonResponse({ success: true }, 200, undefined, origin, context.env);
+    const bucket = context.env.FILE_BUCKET;
+    const response = await withUploadClaim(bucket, state, async () => {
+      if (await bucket.head(state.fileId)) return conflict();
+      try {
+        const upload = await resumeMultipartUpload(bucket, state.fileId, uploadId);
+        await abortMultipartUpload(upload);
+      } catch (err) {
+        if (missingUpload(err) || await bucket.head(state.fileId)) return conflict();
+        throw err;
+      }
+      await saveUploadState(context.env, { ...state, status: 'aborted' });
+      return jsonResponse({ success: true }, 200, undefined, origin, context.env);
+    });
+    return response ?? conflict();
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Failed to abort upload';

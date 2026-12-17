@@ -126,3 +126,24 @@ test('CDN denies DO failures and never retries a failed native check via DO', as
   env.RATE_LIMITER_DO.get = () => ({ async fetch() { throw new Error('DO unavailable'); } });
   assert.equal(await request(env, path, 'GET'), 503);
 });
+
+test('audit 6: part replay returns the R2 etag even when the KV record write is throttled', async () => {
+  const { kv, put, writes } = await started(8);
+  assert.equal((await put(1, 8)).status, 200);
+  const read = kv.get.bind(kv);
+  kv.get = (key, type) => key.startsWith('part:') ? null : read(key, type);
+  kv.put = async () => { throw Error('KV write rate exceeded'); };
+  const retry = await put(1, 8);
+  assert.equal(writes.length, 2);
+  assert.equal(retry.status, 200);
+  assert.deepEqual(await retry.json(), { partNumber: 1, etag: 'etag-1' });
+});
+
+test('audit 7: decreasing PART_SIZE keeps the layout returned by start', async () => {
+  const { env, put, upload, writes } = await started(13);
+  env.PART_SIZE = '4';
+  assert.equal((await put(1, 8)).status, 200);
+  assert.equal((await put(2, 5)).status, 200);
+  assert.equal(upload.aborts, 0);
+  assert.deepEqual(writes, [[1, 8], [2, 5]]);
+});

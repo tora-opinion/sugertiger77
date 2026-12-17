@@ -112,7 +112,7 @@ export const onRequestPut = async (context: Context): Promise<Response> => {
     const start = (partNum - 1) * partSize;
     const endOffset = start + contentLength;
     const expected = Math.min(partSize, state.size - start);
-    if (contentLength > cfg.partSize || contentLength > expected || endOffset > cfg.maxFileSize) {
+    if (contentLength > expected || endOffset > cfg.maxFileSize) {
       return rejectSize(context.env, state, origin);
     }
     if (contentLength !== expected) {
@@ -136,8 +136,13 @@ export const onRequestPut = async (context: Context): Promise<Response> => {
     // same number cannot add bytes or overwrite a different part's record.
     const key = `part:${uploadId}:${partNum}`;
     const kv = context.env.UPLOAD_STATE_KV;
-    if (!(await kv.get(key))) {
-      await kv.put(key, JSON.stringify({ size: contentLength, endOffset }), { expirationTtl: 86400 });
+    // This record is advisory. Slot lengths were enforced before the R2 write.
+    try {
+      if (!(await kv.get(key))) {
+        await kv.put(key, JSON.stringify({ size: contentLength, endOffset }), { expirationTtl: 86400 });
+      }
+    } catch (err) {
+      console.error('Failed to record uploaded part', partNum, err);
     }
 
     return jsonResponse(

@@ -36,6 +36,7 @@ export interface UploadState {
     deleteToken: string;
   };
   sizeError?: string;
+  sizeStatus?: 409 | 413;
   fileId: string;
   uploadId: string;
   filename: string;
