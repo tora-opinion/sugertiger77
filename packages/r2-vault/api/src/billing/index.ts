@@ -1217,7 +1217,7 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
         nonHistoryMetadataKeyCount + Object.keys(priceHistoryMetadata).length > STRIPE_METADATA_KEY_LIMIT) {
         return apiError(409, 'invalid_request', 'Too many historical AI Prices to update the subscription');
       }
-      const subscriptionMetadata = {
+      const subscriptionMetadata: Record<string, string> = {
         ...(priceHistoryMetadata ?? {}),
         ...(enabled ? { aiPriceId: price! } : { aiPriceId: priceIdFromItem(current.aiItems[0]!) }),
       };

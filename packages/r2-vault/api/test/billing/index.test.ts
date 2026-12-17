@@ -2363,7 +2363,9 @@ describe('billing AI add-on', () => {
     expect((await toggle(true)).status).toBe(200);
     const metadata = update.mock.calls[0][1].metadata;
     expect(metadata).toMatchObject({ aiPriceId: 'price_ai_v2' });
-    const retainedAiPriceIds = metadata && typeof metadata === 'object' ? metadata.aiPriceIds : '';
+    const retainedAiPriceIds = metadata && typeof metadata === 'object' && typeof metadata.aiPriceIds === 'string'
+      ? metadata.aiPriceIds
+      : '';
     expect(retainedAiPriceIds?.split(',').sort()).toEqual([
       'price_ai_v0', 'price_ai_v1', 'price_ai_v2',
     ]);
@@ -2371,7 +2373,8 @@ describe('billing AI add-on', () => {
     delete env.STRIPE_LEGACY_PRICE_AI;
     expect((await toggle(false)).status).toBe(200);
     const disabledMetadata = update.mock.calls[1][1].metadata;
-    const disabledAiPriceIds = disabledMetadata && typeof disabledMetadata === 'object'
+    const disabledAiPriceIds = disabledMetadata && typeof disabledMetadata === 'object' &&
+      typeof disabledMetadata.aiPriceIds === 'string'
       ? disabledMetadata.aiPriceIds
       : '';
     expect(disabledAiPriceIds?.split(',').sort()).toEqual([
