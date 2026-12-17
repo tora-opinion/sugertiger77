@@ -1,6 +1,7 @@
 import type { Env, RequestAuth, UploadState } from '../../../../../src/types';
 import { abortMultipartUpload, resumeMultipartUpload, uploadPart } from '../../../../../src/storage/r2';
 import { getConfig } from '../../../../../src/config';
+import { readUploadState, saveUploadState } from '../../../../../src/storage/upload-state';
 import {
   jsonResponse,
   errorResponse,
@@ -40,15 +41,7 @@ async function readPart(body: ReadableStream<Uint8Array>, expected: number) {
 
 async function rejectSize(env: Env, state: UploadState, origin: string | null) {
   const sizeError = 'Part exceeds the allowed part or file size';
-  try {
-    await env.UPLOAD_STATE_KV.put(
-      `upload:${state.uploadId}`,
-      JSON.stringify({ ...state, status: 'aborted', sizeError }),
-      { expirationTtl: 86400 },
-    );
-  } catch (err) {
-    console.error('Failed to record part size violation', err);
-  }
+  await saveUploadState(env, { ...state, status: 'aborted', sizeError });
   try {
     const upload = await resumeMultipartUpload(env.FILE_BUCKET, state.fileId, state.uploadId);
     await abortMultipartUpload(upload);
@@ -79,14 +72,10 @@ export const onRequestPut = async (context: Context): Promise<Response> => {
     }
 
     // Get upload state
-    const stateJson = await context.env.UPLOAD_STATE_KV.get(
-      `upload:${uploadId}`,
-    );
-    if (!stateJson) {
+    const state = await readUploadState(context.env, uploadId);
+    if (!state) {
       return errorResponse('Upload not found', 404, origin, context.env);
     }
-
-    const state = JSON.parse(stateJson) as UploadState;
 
     // Verify API key matches
     if (state.apiKeyId !== auth.apiKeyId) {

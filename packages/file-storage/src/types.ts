@@ -32,7 +32,14 @@ export interface RateLimitEntry {
 
 export interface UploadState {
   partSize?: number;
-  status?: 'uploading' | 'aborted';
+  status?: 'uploading' | 'completing' | 'completed' | 'aborted' | 'rejected';
+  completingUntil?: number;
+  result?: {
+    success: true;
+    id: string;
+    cdnUrl: string;
+    deleteToken: string;
+  };
   sizeError?: string;
   fileId: string;
   uploadId: string;

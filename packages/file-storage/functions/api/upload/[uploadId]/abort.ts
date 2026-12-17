@@ -1,4 +1,5 @@
-import type { Env, RequestAuth, UploadState } from '../../../../src/types';
+import type { Env, RequestAuth } from '../../../../src/types';
+import { readUploadState, saveUploadState } from '../../../../src/storage/upload-state';
 import {
   resumeMultipartUpload,
   abortMultipartUpload,
@@ -37,21 +38,25 @@ export const onRequestDelete = async (context: Context): Promise<Response> => {
     }
 
     // Get upload state
-    const stateJson = await context.env.UPLOAD_STATE_KV.get(
-      `upload:${uploadId}`,
-    );
-    if (!stateJson) {
+    const state = await readUploadState(context.env, uploadId);
+    if (!state) {
       return errorResponse('Upload not found', 404, origin, context.env);
     }
-
-    const state = JSON.parse(stateJson) as UploadState;
 
     // Verify API key matches
     if (state.apiKeyId !== auth.apiKeyId) {
       return errorResponse('Unauthorized', 403, origin, context.env);
     }
 
-    // Resume and abort
+    if (state.status === 'aborted' || state.status === 'rejected') {
+      return jsonResponse({ success: true }, 200, undefined, origin, context.env);
+    }
+    if (state.status === 'completed' || state.status === 'completing' ||
+        await context.env.FILE_BUCKET.head(state.fileId)) {
+      return errorResponse('Upload is completing or completed', 409, origin, context.env);
+    }
+
+    // Only abort the multipart session. Never delete an object or a result.
     const upload = await resumeMultipartUpload(
       context.env.FILE_BUCKET,
       state.fileId,
@@ -60,16 +65,7 @@ export const onRequestDelete = async (context: Context): Promise<Response> => {
 
     await abortMultipartUpload(upload);
 
-    // Delete upload state (best-effort; multipart upload is already aborted)
-    try {
-      await context.env.UPLOAD_STATE_KV.delete(`upload:${uploadId}`);
-    } catch (kvErr) {
-      console.error('Failed to delete upload state after abort:', {
-        uploadId,
-        fileId: state.fileId,
-        error: kvErr instanceof Error ? kvErr.message : String(kvErr),
-      });
-    }
+    await saveUploadState(context.env, { ...state, status: 'aborted' });
 
     return jsonResponse({ success: true }, 200, undefined, origin, context.env);
   } catch (err) {
