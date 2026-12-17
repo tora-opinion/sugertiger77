@@ -288,8 +288,7 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
       model,
     );
 
-    const actualCostMicroUsd = upstream.actualCostMicroUsd;
-    if (actualCostMicroUsd !== null && actualCostMicroUsd !== reservationCostMicroUsd) {
+    const settleReservation = async (actualCostMicroUsd: number) => {
       try {
         await deps.usageStore.settle({
           userId: user.userId,
@@ -301,6 +300,16 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
       } catch {
         console.warn('llm_usage_settlement_failed');
       }
+    };
+
+    if (upstream === null) {
+      await settleReservation(0);
+      return errorResponse('internal', 'Classification unavailable', 503);
+    }
+
+    const { actualCostMicroUsd } = upstream;
+    if (actualCostMicroUsd !== null && actualCostMicroUsd !== reservationCostMicroUsd) {
+      await settleReservation(actualCostMicroUsd);
     }
 
     if (upstream.results.length > 0) {
@@ -517,7 +526,7 @@ export class D1LlmUsageStore implements LlmUsageStore {
   }): Promise<void> {
     if (
       !Number.isSafeInteger(input.reservedCostMicroUsd) || input.reservedCostMicroUsd < 0 ||
-      !Number.isSafeInteger(input.actualCostMicroUsd) || input.actualCostMicroUsd <= 0 ||
+      !Number.isSafeInteger(input.actualCostMicroUsd) || input.actualCostMicroUsd < 0 ||
       input.actualCostMicroUsd > input.reservedCostMicroUsd
     ) {
       throw new RangeError('invalid LLM cost settlement');
@@ -692,7 +701,7 @@ async function classifyWithOpenAI(
   requestedIndexes: number[],
   reservationCostMicroUsd: number,
   model: string,
-): Promise<UpstreamClassification> {
+): Promise<UpstreamClassification | null> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
   try {
@@ -707,7 +716,7 @@ async function classifyWithOpenAI(
     });
     if (!response.ok) {
       console.warn('llm_upstream_http_error');
-      return { results: [], actualCostMicroUsd: null };
+      return null;
     }
 
     let upstreamBody: unknown;
@@ -715,7 +724,7 @@ async function classifyWithOpenAI(
       upstreamBody = await response.json() as unknown;
     } catch {
       console.warn('llm_upstream_invalid_response');
-      return { results: [], actualCostMicroUsd: null };
+      return null;
     }
 
     const actualCostMicroUsd = parseOpenAIUsageCost(upstreamBody, reservationCostMicroUsd, model);
@@ -728,12 +737,12 @@ async function classifyWithOpenAI(
     );
     if (parsed === null) {
       console.warn('llm_upstream_invalid_response');
-      return { results: [], actualCostMicroUsd };
+      return null;
     }
     return { results: parsed, actualCostMicroUsd };
   } catch {
     console.warn('llm_upstream_request_failed');
-    return { results: [], actualCostMicroUsd: null };
+    return null;
   } finally {
     clearTimeout(timeoutId);
   }

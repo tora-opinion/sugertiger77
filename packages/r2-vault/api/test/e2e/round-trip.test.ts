@@ -412,7 +412,7 @@ describe('real router + core end-to-end round trips', () => {
       const actualEntries = await scanEntries(source);
       const classifications = await classifyScannedEntries(classifier, source, actualEntries);
       expect(classifications[0]).toMatchObject({ verdict: 'review', reason: 'low-confidence' });
-      expect(openAiRequests).toHaveLength(2);
+      expect(openAiRequests).toHaveLength(8);
       for (const call of openAiRequests) {
         expect(call.url).toBe('https://api.openai.com/v1/responses');
         expect(call.body).not.toContain('Alice');
@@ -426,7 +426,7 @@ describe('real router + core end-to-end round trips', () => {
       const items = recordArray(projectedRecord, 'items');
       expect(items[0]).toMatchObject({ ext: '.zxq', size: 23, parentDir: '~/Projects' });
 
-      const secondRecord = recordObject(JSON.parse(openAiRequests[1]!.body) as unknown, 'second OpenAI request');
+      const secondRecord = recordObject(JSON.parse(openAiRequests[4]!.body) as unknown, 'second OpenAI request');
       const secondProjected = recordObject(JSON.parse(recordString(secondRecord, 'input')) as unknown, 'second projected LLM input');
       const secondItems = recordArray(secondProjected, 'items');
       const actualParentDir = recordString(recordObject(secondItems[0], 'actual LLM item'), 'parentDir');
@@ -435,7 +435,7 @@ describe('real router + core end-to-end round trips', () => {
       expect(actualParentDir).not.toContain('\\');
       expect(actualParentDir.endsWith('Project')).toBe(true);
       expect(actualParentDir).not.toContain(classifierFixtureUser);
-      expect(openAiRequests[1]!.body).not.toContain(classifierFixtureUser);
+      expect(openAiRequests[4]!.body).not.toContain(classifierFixtureUser);
 
       const engine = createSyncEngine({
         api,

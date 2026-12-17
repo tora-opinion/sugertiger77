@@ -112,7 +112,7 @@ class MemoryUsageStore implements LlmUsageStore {
     this.settlementCalls += 1;
     if (
       !Number.isSafeInteger(input.reservedCostMicroUsd) || input.reservedCostMicroUsd < 0 ||
-      !Number.isSafeInteger(input.actualCostMicroUsd) || input.actualCostMicroUsd <= 0 ||
+      !Number.isSafeInteger(input.actualCostMicroUsd) || input.actualCostMicroUsd < 0 ||
       input.actualCostMicroUsd > input.reservedCostMicroUsd
     ) {
       throw new RangeError('invalid LLM cost settlement');
@@ -1030,6 +1030,7 @@ describe('LLM caching', () => {
     const separateUser = await invoke(userTwo.handler, { items: [VALID_ITEM] });
 
     expect(await responseJson(first)).toEqual({ results: [CLASSIFICATION] });
+    expect(cached.status).toBe(200);
     expect(await responseJson(cached)).toEqual({ results: [CLASSIFICATION] });
     expect(await responseJson(separateUser)).toEqual({ results: [CLASSIFICATION] });
     expect(upstream.calls).toHaveLength(2);
@@ -1335,9 +1336,31 @@ describe('OpenAI Responses API projection and parsing', () => {
 });
 
 describe('LLM upstream failure handling', () => {
+  const unavailable = { error: { code: 'internal', message: 'Classification unavailable' } };
+
+  async function expectUpstreamFailure(fetch: typeof globalThis.fetch) {
+    const cache = new MemoryCacheStore();
+    const { sqlite, classify, readUsage } = sqliteLlm({ fetch, cacheStore: cache });
+    try {
+      const response = await classify();
+      expect.soft(response.status).toBe(503);
+      expect.soft(await responseJson(response)).toEqual(unavailable);
+      expect.soft(readUsage()).toEqual([{
+        month_key: MONTH_KEY, monthly_cost_microusd: 0, minute_key: MINUTE_KEY, minute_count: 1,
+      }]);
+      expect(cache.putCalls).toBe(0);
+    } finally {
+      sqlite.close();
+    }
+  }
+
   it.each([
     ['incomplete status', { status: 'incomplete', output: [] }],
+    ['incomplete status with valid usage', {
+      status: 'incomplete', output: [], usage: { input_tokens: 123, output_tokens: 45, total_tokens: 168 },
+    }],
     ['refusal content', { status: 'completed', output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'no' }] }] }],
+    ['non-JSON output text', { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: '{not-json' }] }] }],
     ['invalid result schema', { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: '{"results":null}' }] }] }],
     ['extra root schema key', { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: '{"results":[],"extra":true}' }] }] }],
     ['missing status', { output: [{ type: 'message', content: [{ type: 'output_text', text: '{"results":[]}' }] }] }],
@@ -1348,10 +1371,7 @@ describe('LLM upstream failure handling', () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const upstream = makeFetch(() => responseWithBody(body));
-      const { handler } = makeHandler({ fetch: upstream.fetch });
-      const response = await invoke(handler, { items: [VALID_ITEM] });
-      expect(response.status).toBe(200);
-      expect(await responseJson(response)).toEqual({ results: [] });
+      await expectUpstreamFailure(upstream.fetch);
       expect(warning.mock.calls).toEqual([['llm_upstream_invalid_response']]);
     } finally {
       warning.mockRestore();
@@ -1362,23 +1382,18 @@ describe('LLM upstream failure handling', () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const upstream = makeFetch(() => new Response('{not-json'));
-      const { handler } = makeHandler({ fetch: upstream.fetch });
-      const response = await invoke(handler, { items: [VALID_ITEM] });
-      expect(await responseJson(response)).toEqual({ results: [] });
+      await expectUpstreamFailure(upstream.fetch);
       expect(warning.mock.calls).toEqual([['llm_upstream_invalid_response']]);
     } finally {
       warning.mockRestore();
     }
   });
 
-  it.each([400, 503])('fails safe on upstream HTTP %i with the HTTP warning', async (status) => {
+  it.each([400, 500, 503])('fails safe on upstream HTTP %i with the HTTP warning', async (status) => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       const upstream = makeFetch(() => responseWithBody({ error: 'private upstream detail' }, status));
-      const { handler } = makeHandler({ fetch: upstream.fetch });
-      const response = await invoke(handler, { items: [VALID_ITEM] });
-      expect(response.status).toBe(200);
-      expect(await responseJson(response)).toEqual({ results: [] });
+      await expectUpstreamFailure(upstream.fetch);
       expect(warning.mock.calls).toEqual([['llm_upstream_http_error']]);
     } finally {
       warning.mockRestore();
@@ -1390,11 +1405,7 @@ describe('LLM upstream failure handling', () => {
     try {
       const secretDetail = 'OPENAI_API_KEY=do-not-log-this-value';
       const fetch: typeof globalThis.fetch = async () => { throw new Error(secretDetail); };
-      const { handler } = makeHandler({ fetch });
-      const response = await invoke(handler, { items: [VALID_ITEM] });
-      const clientBody = await response.text();
-      expect(response.status).toBe(200);
-      expect(clientBody).toBe('{"results":[]}');
+      await expectUpstreamFailure(fetch);
       expect(warning.mock.calls).toEqual([['llm_upstream_request_failed']]);
       expect(JSON.stringify(warning.mock.calls)).not.toContain(secretDetail);
     } finally {
@@ -1402,7 +1413,21 @@ describe('LLM upstream failure handling', () => {
     }
   });
 
-  it('aborts after 30 seconds and returns an empty result', async () => {
+  it('returns 503 and warns without sensitive details if releasing the reservation fails', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { handler, usage } = makeHandler({ fetch: makeFetch(() => new Response(null, { status: 500 })).fetch });
+      vi.spyOn(usage, 'settle').mockRejectedValue(new Error('private settlement detail'));
+      const response = await invoke(handler, { items: [VALID_ITEM] });
+      expect(response.status).toBe(503);
+      expect(await responseJson(response)).toEqual(unavailable);
+      expect(warning.mock.calls).toEqual([['llm_upstream_http_error'], ['llm_usage_settlement_failed']]);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it('aborts after 30 seconds, releases the reservation and returns 503', async () => {
     vi.useFakeTimers();
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
@@ -1421,15 +1446,13 @@ describe('LLM upstream failure handling', () => {
           signal.addEventListener('abort', () => reject(new Error('private timeout detail')), { once: true });
         });
       };
-      const { handler } = makeHandler({ fetch });
-      const pending = invoke(handler, { items: [VALID_ITEM] });
+      const pending = expectUpstreamFailure(fetch);
       const signal = await signalReady;
       expect(signal.aborted).toBe(false);
       await vi.advanceTimersByTimeAsync(30_000);
-      const response = await pending;
+      await pending;
       expect(signal.aborted).toBe(true);
       expect(calls).toHaveLength(1);
-      expect(await responseJson(response)).toEqual({ results: [] });
       expect(warning.mock.calls).toEqual([['llm_upstream_request_failed']]);
     } finally {
       warning.mockRestore();
