@@ -26,35 +26,37 @@ class PartBodyLengthError extends Error {
   }
 }
 
-// Pass the request body through with backpressure so concurrent 8 MiB parts
-// do not each allocate a full-size buffer in the Worker isolate.
+// Keep the Workers runtime's known length while passing the request body
+// through with backpressure, so concurrent 8 MiB parts do not allocate full
+// buffers in the Worker isolate.
 function streamExactLength(body: ReadableStream<Uint8Array>, expected: number): ReadableStream<Uint8Array> {
+  const fixedLength = new FixedLengthStream(expected);
   const reader = body.getReader();
+  const writer = fixedLength.writable.getWriter();
   let length = 0;
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
+  void (async () => {
+    try {
+      while (true) {
         const { done, value } = await reader.read();
         if (done) {
-          if (length !== expected) controller.error(new PartBodyLengthError('short'));
-          else controller.close();
+          if (length !== expected) throw new PartBodyLengthError('short');
+          await writer.close();
           return;
         }
         if (length + value.byteLength > expected) {
           await reader.cancel().catch(() => undefined);
-          controller.error(new PartBodyLengthError('oversized'));
-          return;
+          throw new PartBodyLengthError('oversized');
         }
         length += value.byteLength;
-        controller.enqueue(value);
-      } catch (err) {
-        controller.error(err);
+        await writer.write(value);
       }
-    },
-    async cancel(reason) {
-      await reader.cancel(reason).catch(() => undefined);
-    },
-  });
+    } catch (err) {
+      await writer.abort(err).catch(() => undefined);
+    } finally {
+      reader.releaseLock();
+    }
+  })();
+  return fixedLength.readable;
 }
 
 async function rejectSize(env: Env, state: UploadState, origin: string | null) {
@@ -148,7 +150,6 @@ export const onRequestPut = async (context: Context): Promise<Response> => {
         upload,
         partNum,
         streamExactLength(context.request.body, expected),
-        { contentLength: expected },
       );
     } catch (err) {
       if (err instanceof PartBodyLengthError && err.kind === 'oversized') {

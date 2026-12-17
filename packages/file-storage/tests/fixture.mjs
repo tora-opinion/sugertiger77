@@ -1,6 +1,34 @@
 import '../../rate-limiter/tests/pages-imports.mjs';
 import { createNamespace } from '../../rate-limiter/tests/fixture.mjs';
 
+const fixedLengthStreamSizes = new WeakMap();
+const NativeFixedLengthStream = globalThis.FixedLengthStream;
+globalThis.FixedLengthStream = NativeFixedLengthStream
+  ? class extends NativeFixedLengthStream {
+      constructor(length) {
+        super(length);
+        fixedLengthStreamSizes.set(this.readable, length);
+      }
+    }
+  : class {
+      constructor(length) {
+        let written = 0;
+        const stream = new TransformStream({
+          transform(chunk, controller) {
+            written += chunk.byteLength;
+            if (written > length) throw new RangeError('FixedLengthStream overflow');
+            controller.enqueue(chunk);
+          },
+          flush() {
+            if (written !== length) throw new RangeError('FixedLengthStream incomplete');
+          },
+        });
+        this.readable = stream.readable;
+        this.writable = stream.writable;
+        fixedLengthStreamSizes.set(this.readable, length);
+      }
+    };
+
 class MemoryKV {
   values = new Map();
   ttl = new Map();
@@ -26,7 +54,11 @@ export function fixture() {
     aborts: 0,
     async abort() { this.aborts++; },
     async uploadPart(partNumber, data, options) {
-      uploadCalls.push({ streaming: data instanceof ReadableStream, contentLength: options?.contentLength });
+      const knownLength = fixedLengthStreamSizes.get(data);
+      uploadCalls.push({ streaming: data instanceof ReadableStream, knownLength, contentLength: options?.contentLength });
+      if (knownLength === undefined || options?.contentLength !== undefined) {
+        throw new TypeError('R2 uploadPart requires a runtime-known length on the input stream');
+      }
       const size = (await new Response(data).arrayBuffer()).byteLength;
       writes.push([partNumber, size]);
       return { partNumber, etag: 'etag-' + partNumber };

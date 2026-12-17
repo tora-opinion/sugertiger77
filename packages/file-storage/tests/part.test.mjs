@@ -43,7 +43,7 @@ test('six parallel PUTs and a retry keep one byte record per part', async () => 
 test('part bodies are streamed to R2 with the server-defined content length', async () => {
   const { put, uploadCalls } = await started(8);
   assert.equal((await put(1, 8)).status, 200);
-  assert.deepEqual(uploadCalls, [{ streaming: true, contentLength: 8 }]);
+  assert.deepEqual(uploadCalls, [{ streaming: true, knownLength: 8, contentLength: undefined }]);
 });
 
 for (const [name, size, n, bytes, max, header] of [
