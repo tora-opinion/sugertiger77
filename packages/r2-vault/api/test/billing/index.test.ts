@@ -161,7 +161,7 @@ function makeStripeFixture(): {
   stripe: StripeLikeClient;
   calls: StripeCalls;
   setEvent: (event: Stripe.Event) => void;
-  setInvoice: (id: string, invoice: unknown, payments: unknown[]) => void;
+  setInvoice: (id: string, invoice: unknown, payments: ReturnType<typeof invoicePayment>[]) => void;
   setSubscription: (id: string, response: unknown) => void;
   setRetrieveError: (id: string, error: unknown) => void;
   setListedSubscriptions: (subscriptions: unknown[]) => void;
@@ -187,7 +187,7 @@ function makeStripeFixture(): {
   let listedSubscriptions: unknown[] = [];
   let cancelError: unknown = null;
   const subscriptions = new Map<string, { response?: unknown; error?: unknown }>();
-  const invoices = new Map<string, { invoice: unknown; payments: unknown[] }>();
+  const invoices = new Map<string, { invoice: unknown; payments: ReturnType<typeof invoicePayment>[] }>();
   const stripe: StripeLikeClient = {
     customers: {
       create: async (params, options) => {
@@ -269,11 +269,26 @@ function makeStripeFixture(): {
       listLineItems: async () => ({ data: [], has_more: false }),
     },
     invoicePayments: {
-      list: async ({ invoice }) => {
+      list: async ({ invoice, payment }) => {
+        if (payment?.type === 'payment_intent' && payment.payment_intent) {
+          const data = Array.from(invoices).flatMap(([id, stored]) => stored.payments
+            .filter((item) => item.payment.payment_intent === payment.payment_intent)
+            .map((item) => ({ ...item, invoice: id })));
+          return { data, has_more: false };
+        }
         const stored = invoice === undefined ? undefined : invoices.get(invoice);
         if (!stored) throw new Error('missing fixture invoice payments');
         return { data: structuredClone(stored.payments), has_more: false };
       },
+    },
+    charges: {
+      list: async ({ payment_intent }) => ({
+        data: [chargeObject(`ch_${payment_intent}`, 300)], has_more: false,
+      }),
+      retrieve: async (id) => chargeObject(id, 300),
+    },
+    disputes: {
+      list: async () => ({ data: [], has_more: false }),
     },
     webhooks: {
       constructEventAsync: async (payload, signature, secret, tolerance, cryptoProvider) => {
@@ -462,6 +477,38 @@ function invoiceObject(
     ...overrides,
     id: overrides.id ?? 'in_test',
     total: overrides.total ?? total,
+  };
+}
+
+function chargeObject(id: string, amount: number, refunded = 0) {
+  return {
+    id, object: 'charge', status: 'succeeded', currency: 'jpy',
+    amount, amount_captured: amount, amount_refunded: refunded,
+  };
+}
+
+function disputeBalanceTransaction(id: string, amount: number, category: string) {
+  return {
+    id, object: 'balance_transaction', amount, currency: 'jpy', reporting_category: category,
+  };
+}
+
+function disputeObject(
+  id: string,
+  paymentIntent: string,
+  charge: string,
+  amount: number,
+  status = 'needs_response',
+  movements: { withdrawn?: number; reinstated?: number; fees?: number[] } = {},
+) {
+  const balanceTransactions = [
+    ...(movements.withdrawn ? [disputeBalanceTransaction(`txn_${id}_out`, -movements.withdrawn, 'dispute')] : []),
+    ...(movements.reinstated ? [disputeBalanceTransaction(`txn_${id}_back`, movements.reinstated, 'dispute_reversal')] : []),
+    ...(movements.fees ?? []).map((fee, index) => disputeBalanceTransaction(`txn_${id}_fee_${index}`, -fee, 'fee')),
+  ];
+  return {
+    id, object: 'dispute', payment_intent: paymentIntent, charge,
+    currency: 'jpy', amount, status, balance_transactions: balanceTransactions,
   };
 }
 
@@ -1172,6 +1219,270 @@ describe('billing AI add-on', () => {
     expect((await deliverWebhook()).status).toBe(200);
     expect(ledgerRows()).toEqual([fullGrant]);
     expect(userBudget()).toEqual({ ai_budget_granted_microusd: 1_000_000 });
+  });
+
+  describe('AI budget after refunds and disputes', () => {
+    const payment = invoicePayment('inpay_ai', 300);
+    const intent = payment.payment.payment_intent;
+    const charge = { ...chargeObject('ch_ai', 300), payment_intent: intent };
+    const dispute = disputeObject('dp_ai', intent, charge.id, 300, 'needs_response', {
+      withdrawn: 300, fees: [15],
+    });
+
+    async function granted(payments = [payment], total = 300) {
+      const { fixture, sqlite, toggle, deliverWebhook } = setup();
+      expect((await toggle(true)).status).toBe(200);
+      const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
+        invoiceLine('li_ai', 'price_ai', 300, 1_800_000_000),
+        ...(total > 300 ? [invoiceLine('li_base', 'price_plus', total - 300, 1_800_000_000)] : []),
+      ], { id: 'in_ai' });
+      const liveCharge = { ...charge, amount: total, amount_captured: total };
+      const charges = vi.spyOn(fixture.stripe.charges, 'list').mockImplementation(async ({ payment_intent }) => {
+        if (payment_intent !== intent) throw new Error('unexpected payment intent');
+        return { data: [{ ...liveCharge }], has_more: false };
+      });
+      const disputes = vi.spyOn(fixture.stripe.disputes, 'list');
+      function expectBudget(paidJpy: number) {
+        const grant = Math.floor(paidJpy * 1_000_000 / 300);
+        expect(sqlite.prepare('SELECT paid_jpy, granted_microusd FROM ai_budget_ledger').all())
+          .toEqual([{ paid_jpy: paidJpy, granted_microusd: grant }]);
+        expect(sqlite.prepare('SELECT ai_budget_granted_microusd FROM users').get())
+          .toEqual({ ai_budget_granted_microusd: grant });
+      }
+      fixture.setEvent(invoicePaidEvent(fixture, invoice, 'evt_grant', 20, payments));
+      expect((await deliverWebhook()).status).toBe(200);
+      expectBudget(300);
+      async function signal(type = 'charge.refunded', object: Record<string, unknown> = charge, id = 'evt_refund') {
+        // An older trigger must still read current Stripe state.
+        fixture.setEvent(webhookEvent(type, object, id, 10, '2026-11-18.endive'));
+        return (await deliverWebhook()).status;
+      }
+      return { fixture, sqlite, invoice, liveCharge, charges, disputes, expectBudget, signal, deliverWebhook };
+    }
+
+    it('zeros the ledger and grant on a full refund, even for a reopened invoice, and deduplicates', async () => {
+      const { fixture, sqlite, invoice, liveCharge, expectBudget, signal } = await granted();
+      fixture.setInvoice(invoice.id, { ...invoice, status: 'open', amount_remaining: 300 }, [payment]);
+      liveCharge.amount_refunded = 300;
+      const list = vi.spyOn(fixture.stripe.invoicePayments, 'list');
+      expect(await signal()).toBe(200);
+      expectBudget(0);
+      expect(await signal()).toBe(200);
+      expectBudget(0);
+      expect(list.mock.calls).toEqual([
+        [{ payment: { type: 'payment_intent', payment_intent: intent }, limit: 100 }],
+        [{ invoice: invoice.id, status: 'paid', limit: 100 }],
+      ]);
+      expect(sqlite.prepare("SELECT customer_id FROM stripe_events WHERE id = 'evt_refund'").get())
+        .toEqual({ customer_id: null });
+    });
+
+    it('keeps the partial refund when a later invoice payment signal arrives', async () => {
+      const { fixture, invoice, liveCharge, expectBudget, signal, deliverWebhook } = await granted();
+      liveCharge.amount_refunded = 100;
+      const paid = Math.floor(300 * (300 - 100) / 300);
+      expect(await signal()).toBe(200);
+      expectBudget(paid);
+      fixture.setEvent(invoicePaymentPaidEvent(payment, invoice.id, 'evt_late_payment', 21));
+      expect((await deliverWebhook()).status).toBe(200);
+      expectBudget(paid);
+    });
+
+    it('retains the unaffected direct charge and prorates the remaining cash across AI and base lines', async () => {
+      const direct = invoicePayment('inpay_other', 203, 'charge');
+      const { fixture, liveCharge, expectBudget, signal } = await granted([payment, direct], 503);
+      const retrieve = vi.spyOn(fixture.stripe.charges, 'retrieve')
+        .mockResolvedValue(chargeObject(direct.payment.charge, 203));
+      liveCharge.amount_captured = 300;
+      liveCharge.amount_refunded = 300;
+      expect(await signal()).toBe(200);
+      expectBudget(Math.floor(300 * 203 / 503));
+      expect(retrieve).toHaveBeenCalledExactlyOnceWith(direct.payment.charge);
+    });
+
+    it.each([
+      [TEST_CUSTOMER_ID, 'price_plus'],
+      ['cus_unknown', 'price_ai'],
+    ])('ignores a refund for %s with %s when no grant applies', async (customer, price) => {
+      const { fixture, expectBudget, signal } = await granted();
+      const other = invoiceObject(customer, 'sub_other', [invoiceLine('li_other', price, 300, 1_800_000_000)]);
+      const otherPayment = invoicePayment('inpay_other', 300);
+      fixture.setInvoice(other.id, other, [otherPayment]);
+      const retrieve = vi.spyOn(fixture.stripe.invoices, 'retrieve');
+      expect(await signal('charge.refunded', { ...charge, payment_intent: otherPayment.payment.payment_intent })).toBe(200);
+      expect(retrieve).toHaveBeenCalledExactlyOnceWith(other.id);
+      expectBudget(300);
+    });
+
+    it.each(['won', 'lost'])('withdraws a disputed payment and reconciles the %s outcome', async (status) => {
+      const { disputes, expectBudget, signal } = await granted();
+      disputes.mockResolvedValue({ data: [dispute], has_more: false });
+      expect(await signal('charge.dispute.created', dispute, 'evt_created')).toBe(200);
+      expectBudget(0);
+      const closed = disputeObject('dp_ai', intent, charge.id, 300, status, {
+        withdrawn: 300,
+        ...(status === 'won' ? { reinstated: 300 } : {}),
+      });
+      disputes.mockResolvedValue({ data: [closed], has_more: false });
+      expect(await signal('charge.dispute.closed', closed, 'evt_closed')).toBe(200);
+      expectBudget(status === 'won' ? 300 : 0);
+    });
+
+    it('does not treat a won or lost status itself as proof of the current cash position', async () => {
+      const { disputes, expectBudget, signal } = await granted();
+      const wonBeforeReinstatement = disputeObject('dp_ai', intent, charge.id, 300, 'won', { withdrawn: 300 });
+      disputes.mockResolvedValue({ data: [wonBeforeReinstatement], has_more: false });
+      expect(await signal('charge.dispute.closed', wonBeforeReinstatement, 'evt_closed')).toBe(200);
+      expectBudget(0);
+      const lateWithdrawalStillLost = disputeObject('dp_ai', intent, charge.id, 300, 'lost', {
+        withdrawn: 300, reinstated: 300,
+      });
+      disputes.mockResolvedValue({ data: [lateWithdrawalStillLost], has_more: false });
+      expect(await signal('charge.dispute.funds_reinstated', lateWithdrawalStillLost, 'evt_late')).toBe(200);
+      expectBudget(300);
+    });
+
+    it('counts a partial dispute reversal toward the remaining cash', async () => {
+      const { liveCharge, disputes, expectBudget, signal } = await granted();
+      liveCharge.amount_refunded = 50;
+      const partialReversal = disputeObject('dp_ai', intent, charge.id, 200, 'lost', {
+        withdrawn: 200, reinstated: 50,
+      });
+      disputes.mockResolvedValue({ data: [partialReversal], has_more: false });
+      expect(await signal('charge.dispute.closed', partialReversal, 'evt_closed')).toBe(200);
+      expectBudget(100);
+    });
+
+    it.each([
+      ['under_review', 0], ['appeal_needs_response', 0], ['appeal_under_review', 0],
+      ['warning_needs_response', 300], ['warning_under_review', 300], ['warning_closed', 300], ['prevented', 300],
+    ] as const)('uses live %s dispute funds even if the event is stale', async (status, paid) => {
+      const { disputes, expectBudget, signal } = await granted();
+      const live = disputeObject('dp_ai', intent, charge.id, 300, status, {
+        ...(paid === 0 ? { withdrawn: 300 } : {}),
+      });
+      disputes.mockClear().mockResolvedValue({ data: [live], has_more: false });
+      expect(await signal('charge.dispute.funds_withdrawn', dispute)).toBe(200);
+      expectBudget(paid);
+      expect(disputes).toHaveBeenCalledExactlyOnceWith({ charge: charge.id, limit: 100 });
+      disputes.mockResolvedValue({ data: [], has_more: false });
+      expect(await signal('charge.dispute.funds_reinstated', dispute, 'evt_back')).toBe(200);
+      expectBudget(300);
+    });
+
+    it('paginates charges and disputes, skipping failed attempts and summing withdrawals per capture', async () => {
+      const { charges, disputes, expectBudget, signal } = await granted();
+      charges.mockClear()
+        .mockResolvedValueOnce({ data: [{ ...charge, id: 'ch_failed', status: 'failed' }], has_more: true })
+        .mockResolvedValueOnce({ data: [
+          { ...charge, amount: 500, amount_captured: 200, amount_refunded: 50 },
+          { ...charge, id: 'ch_other', amount: 100, amount_captured: undefined },
+        ], has_more: false });
+      disputes.mockClear()
+        .mockResolvedValueOnce({ data: [disputeObject('dp_ai', intent, charge.id, 40, 'needs_response', { withdrawn: 40 })], has_more: true })
+        .mockResolvedValueOnce({ data: [disputeObject('dp_two', intent, charge.id, 120, 'lost', { withdrawn: 120 })], has_more: false });
+      expect(await signal()).toBe(200);
+      expectBudget(100);
+      expect(charges).toHaveBeenLastCalledWith({ payment_intent: intent, starting_after: 'ch_failed', limit: 100 });
+      expect(disputes.mock.calls).toEqual([
+        [{ charge: charge.id, limit: 100 }],
+        [{ charge: charge.id, starting_after: dispute.id, limit: 100 }],
+        [{ charge: 'ch_other', limit: 100 }],
+      ]);
+    });
+
+    it('paginates the intent lookup, processing each invoice only once and prorating a shared payment', async () => {
+      const { fixture, invoice, liveCharge, sqlite, signal } = await granted();
+      const other = { ...invoice, id: 'in_second' };
+      const second = { ...payment, id: 'inpay_two', amount_paid: 100 };
+      fixture.setInvoice(other.id, other, [second]);
+      vi.spyOn(fixture.stripe.invoicePayments, 'list')
+        .mockResolvedValueOnce({ data: [{ ...payment, invoice: invoice.id }], has_more: true })
+        .mockResolvedValueOnce({ data: [
+          { ...payment, id: 'inpay_duplicate', invoice: invoice.id },
+          { ...second, invoice: { id: other.id } },
+        ], has_more: false });
+      const retrieve = vi.spyOn(fixture.stripe.invoices, 'retrieve');
+      liveCharge.amount_captured = 400;
+      liveCharge.amount_refunded = 101;
+      expect(await signal()).toBe(200);
+      expect(retrieve.mock.calls).toEqual([[invoice.id], [other.id]]);
+      expect(sqlite.prepare('SELECT paid_jpy FROM ai_budget_ledger ORDER BY invoice_id').all()).toEqual([
+        { paid_jpy: Math.floor(300 * 299 / 400) }, { paid_jpy: Math.floor(100 * 299 / 400) },
+      ]);
+    });
+
+    it('retries lock contention and releases the customer lock after invalid live data', async () => {
+      const { sqlite, liveCharge, disputes, expectBudget, signal } = await granted();
+      sqlite.prepare('INSERT INTO stripe_customer_locks (customer_id, event_id, locked_at) VALUES (?, ?, ?)')
+        .run(TEST_CUSTOMER_ID, 'evt_other', makeClock().now());
+      liveCharge.amount_refunded = 100;
+      expect(await signal()).toBe(500);
+      expectBudget(300);
+      sqlite.exec("DELETE FROM stripe_customer_locks WHERE event_id = 'evt_other'");
+      disputes.mockResolvedValueOnce({ data: [{ ...dispute, currency: 'usd' }], has_more: false });
+      expect(await signal()).toBe(500);
+      expect(sqlite.prepare('SELECT event_id FROM stripe_customer_locks').all()).toEqual([]);
+      expectBudget(300);
+      expect(await signal()).toBe(200);
+      expectBudget(200);
+    });
+
+    it.each([
+      ['charge.refunded', { ...charge, payment_intent: 42 }],
+      ['charge.refunded', { ...charge, currency: 'usd' }],
+      ['charge.refunded', { ...charge, amount_refunded: -1 }],
+      ['charge.refunded', { ...charge, amount_captured: '300' }],
+      ['charge.dispute.created', { ...dispute, charge: {} }],
+      ['charge.dispute.closed', { ...dispute, amount: 0.5 }],
+      ['charge.dispute.funds_reinstated', { ...dispute, status: null }],
+      ['charge.dispute.funds_withdrawn', { ...dispute, currency: 'usd' }],
+    ] as const)('rejects malformed or non-JPY %s payloads before claiming', async (type, object) => {
+      const { sqlite, expectBudget, signal } = await granted();
+      expect(await signal(type, object)).toBe(400);
+      expect(sqlite.prepare("SELECT id FROM stripe_events WHERE id = 'evt_refund'").all()).toEqual([]);
+      expectBudget(300);
+    });
+
+    it('retries a malformed subscription reference from the live invoice', async () => {
+      const { fixture, invoice, liveCharge, signal, expectBudget } = await granted();
+      liveCharge.amount_refunded = 300;
+      vi.spyOn(fixture.stripe.invoices, 'retrieve').mockResolvedValueOnce({ ...invoice, subscription: {} });
+      expect(await signal()).toBe(500);
+      expectBudget(300);
+      expect(await signal()).toBe(200);
+      expectBudget(0);
+    });
+
+    it('can retry a later invoice failure after the first invoice was already reconciled', async () => {
+      const { fixture, invoice, liveCharge, sqlite, signal, expectBudget } = await granted();
+      const other = { ...invoice, id: 'in_later', customer: 'cus_another' };
+      fixture.setInvoice(other.id, other, [{ ...payment, id: 'inpay_later' }]);
+      sqlite.prepare('INSERT INTO stripe_customer_locks (customer_id, event_id, locked_at) VALUES (?, ?, ?)')
+        .run(other.customer, 'evt_busy', makeClock().now());
+      liveCharge.amount_refunded = 300;
+      expect(await signal()).toBe(500);
+      expectBudget(0);
+      expect(sqlite.prepare('SELECT customer_id FROM stripe_customer_locks').all())
+        .toEqual([{ customer_id: other.customer }]);
+      sqlite.exec("DELETE FROM stripe_customer_locks WHERE event_id = 'evt_busy'");
+      expect(await signal()).toBe(200);
+      expectBudget(0);
+      expect(sqlite.prepare('SELECT event_id FROM stripe_customer_locks').all()).toEqual([]);
+    });
+
+    it('acknowledges a missing payment intent once and logs only a constant tag', async () => {
+      const { fixture, signal, expectBudget } = await granted();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      onTestFinished(() => { warn.mockRestore(); });
+      const list = vi.spyOn(fixture.stripe.invoicePayments, 'list');
+      for (let i = 0; i < 2; i++) {
+        expect(await signal('charge.refunded', { ...charge, payment_intent: null })).toBe(200);
+      }
+      expect(warn).toHaveBeenCalledExactlyOnceWith('stripe_missing_payment_intent');
+      expect(list).not.toHaveBeenCalled();
+      expectBudget(300);
+    });
   });
 
   it('keeps the period budget capped when a prior grant increases', async () => {

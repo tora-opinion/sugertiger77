@@ -100,6 +100,13 @@ export interface StripeLikeClient {
   invoicePayments: {
     list(params: Stripe.InvoicePaymentListParams): Promise<unknown>;
   };
+  charges: {
+    retrieve(chargeId: string): Promise<unknown>;
+    list(params: Stripe.ChargeListParams): Promise<unknown>;
+  };
+  disputes: {
+    list(params: Stripe.DisputeListParams): Promise<unknown>;
+  };
   webhooks: {
     constructEventAsync(
       payload: string,
@@ -278,7 +285,7 @@ function readMetadata(value: unknown): Record<string, string> {
   return metadata;
 }
 
-function readCustomerId(value: unknown, required: boolean): string | null {
+function readStripeId(value: unknown, required: boolean): string | null {
   if (value === undefined || value === null) {
     if (required) throw new BillingInputError('invalid webhook payload');
     return null;
@@ -358,6 +365,11 @@ interface ParsedInvoicePaymentEvent {
   invoicePaymentId: string;
 }
 
+interface ParsedChargeEvent {
+  kind: 'charge';
+  paymentIntentId: string | null;
+}
+
 interface ParsedUnknownEvent {
   kind: 'unknown';
   customerId: null;
@@ -368,6 +380,7 @@ type ParsedWebhookEvent =
   | ParsedSubscriptionEvent
   | ParsedInvoiceEvent
   | ParsedInvoicePaymentEvent
+  | ParsedChargeEvent
   | ParsedUnknownEvent;
 
 interface ValidatedWebhookEvent {
@@ -400,10 +413,57 @@ function validateEvent(event: Stripe.Event): ValidatedWebhookEvent {
   return { id, created, type, object: data.object };
 }
 
+function validateDisputeStatus(status: unknown): void {
+  switch (status) {
+    case 'needs_response':
+    case 'under_review':
+    case 'appeal_needs_response':
+    case 'appeal_under_review':
+    case 'lost':
+    case 'won':
+    case 'warning_closed':
+    case 'warning_needs_response':
+    case 'warning_under_review':
+    case 'prevented':
+      return;
+    default:
+      throw new Error('invalid Stripe dispute status');
+  }
+}
+
+function parseChargeEvent({ type, object }: ValidatedWebhookEvent): ParsedChargeEvent {
+  const dispute = type !== 'charge.refunded';
+  if (!isNonEmptyString(object.id) ||
+    (object.object !== undefined && object.object !== (dispute ? 'dispute' : 'charge')) ||
+    (object.currency !== undefined && object.currency !== 'jpy')) {
+    throw new BillingInputError('invalid webhook payload');
+  }
+  if (dispute) {
+    readStripeId(object.charge, true);
+    if (!isNonEmptyString(object.status)) throw new BillingInputError('invalid webhook payload');
+  }
+  // Validate supplied amounts, but never use the event snapshot for accounting.
+  const amounts = dispute
+    ? [object.amount]
+    : [object.amount, object.amount_captured, object.amount_refunded].filter((amount) => amount !== undefined);
+  for (const amount of amounts) {
+    if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount < 0) {
+      throw new BillingInputError('invalid webhook payload');
+    }
+  }
+  return { kind: 'charge', paymentIntentId: readStripeId(object.payment_intent, false) };
+}
+
 function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
   switch (event.type) {
+    case 'charge.refunded':
+    case 'charge.dispute.created':
+    case 'charge.dispute.closed':
+    case 'charge.dispute.funds_withdrawn':
+    case 'charge.dispute.funds_reinstated':
+      return parseChargeEvent(event);
     case 'checkout.session.completed': {
-      const customerId = readCustomerId(event.object.customer, false);
+      const customerId = readStripeId(event.object.customer, false);
       const clientReferenceId = readOptionalString(event.object, 'client_reference_id');
       const metadata = readMetadata(event.object.metadata);
       return { kind: 'checkout', customerId, clientReferenceId, metadata };
@@ -413,7 +473,7 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
     case 'customer.subscription.deleted': {
       const subscriptionId = readOptionalString(event.object, 'id');
       if (subscriptionId === null) throw new BillingInputError('invalid webhook payload');
-      const customerId = readCustomerId(event.object.customer, false);
+      const customerId = readStripeId(event.object.customer, false);
       const metadata = readMetadata(event.object.metadata);
       return {
         kind: 'subscription',
@@ -425,7 +485,7 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
     }
     case 'invoice.paid':
     case 'invoice.payment_failed': {
-      const customerId = readCustomerId(event.object.customer, false);
+      const customerId = readStripeId(event.object.customer, false);
       const paidInvoiceId = event.type === 'invoice.paid' ? readOptionalString(event.object, 'id') : null;
       if (event.type === 'invoice.paid' && paidInvoiceId === null) {
         throw new BillingInputError('invalid webhook payload');
@@ -439,7 +499,7 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
       };
     }
     case 'invoice_payment.paid': {
-      const invoiceId = readCustomerId(event.object.invoice, false);
+      const invoiceId = readStripeId(event.object.invoice, false);
       const invoicePaymentId = readOptionalString(event.object, 'id');
       if (invoiceId === null || invoicePaymentId === null) throw new BillingInputError('invalid webhook payload');
       return { kind: 'invoice-payment', invoiceId, invoicePaymentId };
@@ -451,14 +511,14 @@ function parseEvent(event: ValidatedWebhookEvent): ParsedWebhookEvent {
 
 function invoiceSubscriptionId(invoice: Record<string, unknown>): string | null {
   const direct = invoice.subscription;
-  if (direct !== undefined && direct !== null) return readCustomerId(direct, false);
+  if (direct !== undefined && direct !== null) return readStripeId(direct, false);
   const parent = invoice.parent;
   if (!isRecord(parent)) return null;
   const details = parent.subscription_details;
   if (!isRecord(details)) return null;
   const nested = details.subscription;
   if (nested === undefined || nested === null) return null;
-  return readCustomerId(nested, false);
+  return readStripeId(nested, false);
 }
 
 function invoiceLinePriceId(line: Record<string, unknown>): string | null {
@@ -570,6 +630,81 @@ async function listInvoiceItems(
   throw new Error('Stripe invoice list exceeded the page limit');
 }
 
+function stripeResponseId(value: unknown): string {
+  const id = isRecord(value) ? value.id : value;
+  if (!isNonEmptyString(id)) throw new Error('invalid Stripe resource id');
+  return id;
+}
+
+function nonnegativeJpy(value: unknown): bigint {
+  const amount = stripeInvoiceInteger(value);
+  if (amount < 0) throw new Error('negative Stripe payment amount');
+  return BigInt(amount);
+}
+
+function disputeWithdrawnJpy(dispute: Record<string, unknown>): bigint {
+  if (dispute.currency !== 'jpy') throw new Error('invalid Stripe dispute currency');
+  validateDisputeStatus(dispute.status);
+  const transactions = dispute.balance_transactions;
+  if (!Array.isArray(transactions)) throw new Error('invalid Stripe dispute balance transactions');
+
+  let netMovement = 0n;
+  for (const transaction of transactions) {
+    if (!isRecord(transaction) || transaction.currency !== 'jpy') {
+      throw new Error('invalid Stripe dispute balance transaction');
+    }
+    const category = transaction.reporting_category;
+    if (category === 'fee') continue;
+    if (category !== 'dispute' && category !== 'dispute_reversal') {
+      throw new Error('unknown Stripe dispute balance transaction category');
+    }
+    const amount = stripeInvoiceInteger(transaction.amount);
+    if ((category === 'dispute' && amount >= 0) || (category === 'dispute_reversal' && amount <= 0)) {
+      throw new Error('invalid Stripe dispute balance transaction amount');
+    }
+    netMovement += BigInt(amount);
+  }
+  return netMovement < 0n ? -netMovement : 0n;
+}
+
+async function paymentCharges(
+  payment: Record<string, unknown>,
+  stripe: StripeLikeClient,
+): Promise<StripeInvoiceListItem[]> {
+  if (payment.type === 'charge') {
+    const id = stripeResponseId(payment.charge);
+    const charge = await stripe.charges.retrieve(id);
+    if (!isRecord(charge) || charge.id !== id) throw new Error('invalid Stripe charge response');
+    return [{ ...charge, id }];
+  }
+  const paymentIntent = stripeResponseId(payment.payment_intent);
+  return listInvoiceItems((params) => stripe.charges.list({ ...params, payment_intent: paymentIntent }));
+}
+
+async function paymentCashJpy(
+  payment: Record<string, unknown>,
+  amountPaid: bigint,
+  stripe: StripeLikeClient,
+): Promise<bigint> {
+  let captured = 0n;
+  let kept = 0n;
+  for (const charge of await paymentCharges(payment, stripe)) {
+    if (!isNonEmptyString(charge.status)) throw new Error('invalid Stripe charge status');
+    if (charge.status !== 'succeeded') continue;
+    if (charge.currency !== 'jpy') throw new Error('invalid Stripe charge currency');
+    const amount = nonnegativeJpy(charge.amount_captured === undefined ? charge.amount : charge.amount_captured);
+    let remaining = amount - nonnegativeJpy(charge.amount_refunded);
+    const disputes = await listInvoiceItems((params) => stripe.disputes.list({ ...params, charge: charge.id }));
+    for (const dispute of disputes) {
+      remaining -= disputeWithdrawnJpy(dispute);
+    }
+    captured += amount;
+    if (remaining > 0n) kept += remaining;
+  }
+  // One payment can cover several invoices. Attribute only this invoice's share.
+  return captured === 0n ? 0n : amountPaid * kept / captured;
+}
+
 async function invoiceCashJpy(
   invoiceId: string,
   stripe: StripeLikeClient,
@@ -590,9 +725,7 @@ async function invoiceCashJpy(
     }
     if (item.status !== 'paid' || item.currency !== 'jpy') continue;
     if (item.payment.type !== 'payment_intent' && item.payment.type !== 'charge') continue;
-    const amountPaid = stripeInvoiceInteger(item.amount_paid);
-    if (amountPaid < 0) throw new Error('invalid Stripe invoice payment amount');
-    cashJpy += BigInt(amountPaid);
+    cashJpy += await paymentCashJpy(item.payment, nonnegativeJpy(item.amount_paid), stripe);
   }
   return cashJpy;
 }
@@ -636,14 +769,15 @@ async function retrieveBudgetInvoice(
 
 type BudgetInvoice = Awaited<ReturnType<typeof retrieveBudgetInvoice>> & { requiredPaymentId?: string };
 
-async function recordPaidInvoiceAiBudget(
+async function recordInvoiceAiBudget(
   env: Env,
   userId: string,
   { invoiceId, invoice, settled, requiredPaymentId }: BudgetInvoice,
   aiPriceIds: ReadonlySet<string>,
   deps: BillingDependencies,
+  mode: 'increase-only' | 'authoritative',
 ): Promise<void> {
-  if (!settled) throw new Error('Stripe invoice state conflicts with invoice.paid');
+  if (mode === 'increase-only' && !settled) throw new Error('Stripe invoice state conflicts with invoice.paid');
   const totalJpy = stripeInvoiceInteger(invoice.total);
   if (invoice.currency !== 'jpy' || totalJpy <= 0) return;
 
@@ -654,7 +788,7 @@ async function recordPaidInvoiceAiBudget(
   const netByPeriod = positiveInvoiceAiNetByPeriod(aiPriceIds, lineRecords);
   if (netByPeriod.length === 0) return;
   const cashJpy = await invoiceCashJpy(invoiceId, deps.stripe, requiredPaymentId);
-  if (cashJpy === 0n) return;
+  if (mode === 'increase-only' && cashJpy === 0n) return;
   const total = BigInt(totalJpy);
   const cashAppliedJpy = cashJpy < total ? cashJpy : total;
   const createdAt = new Date().toISOString();
@@ -668,7 +802,7 @@ async function recordPaidInvoiceAiBudget(
          paid_jpy = excluded.paid_jpy,
          granted_microusd = excluded.granted_microusd
        WHERE ai_budget_ledger.user_id = excluded.user_id
-         AND excluded.paid_jpy > ai_budget_ledger.paid_jpy`,
+         AND (?8 = 1 OR excluded.paid_jpy > ai_budget_ledger.paid_jpy)`,
     ).bind(
       `net:${invoiceId}:${periodEnd}`,
       userId,
@@ -677,6 +811,7 @@ async function recordPaidInvoiceAiBudget(
       paidJpy,
       aiAddonBudgetMicroUsdForPaidJpy(paidJpy),
       createdAt,
+      mode === 'authoritative' ? 1 : 0,
     ).run();
   }
   await env.DB.prepare(
@@ -844,7 +979,7 @@ async function checkout(
         let ownedByCheckoutUser = false;
         try {
           ownedByCheckoutUser = candidate.status === 'open' && candidate.mode === 'subscription' &&
-            readCustomerId(candidate.customer, true) === customerId &&
+            readStripeId(candidate.customer, true) === customerId &&
             candidate.client_reference_id === user.userId;
         } catch {
           ownedByCheckoutUser = false;
@@ -1154,7 +1289,7 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
   }
   let customerId: string;
   try {
-    const parsedCustomerId = readCustomerId(value.customer, true);
+    const parsedCustomerId = readStripeId(value.customer, true);
     if (parsedCustomerId === null) throw new Error('missing Stripe customer id');
     customerId = parsedCustomerId;
   } catch {
@@ -1327,7 +1462,35 @@ async function applyInvoiceSignal(
   const invoice = typeof paidInvoice === 'string'
     ? await retrieveBudgetInvoice(paidInvoice, deps.stripe)
     : paidInvoice;
-  await recordPaidInvoiceAiBudget(env, user.userId, invoice, aiPriceIds, deps);
+  await recordInvoiceAiBudget(env, user.userId, invoice, aiPriceIds, deps, 'increase-only');
+}
+
+async function withInvoiceCustomerLock(
+  customerId: string,
+  deps: BillingDependencies,
+  env: Env,
+  apply: () => Promise<void>,
+): Promise<void> {
+  const lockId = `invoice-payment-${crypto.randomUUID()}`;
+  if (!await acquireStripeCustomerLock(env.DB, customerId, lockId, (deps.clock ?? systemClock).now())) {
+    throw new Error('Stripe customer is busy');
+  }
+  try {
+    await apply();
+  } finally {
+    await env.DB.prepare('DELETE FROM stripe_customer_locks WHERE event_id = ?1').bind(lockId).run();
+  }
+}
+
+function liveInvoiceReferences(invoice: Record<string, unknown>) {
+  try {
+    const customerId = readStripeId(invoice.customer, false);
+    if (customerId === null) return null;
+    return { customerId, subscriptionId: invoiceSubscriptionId(invoice) };
+  } catch {
+    // Invalid live Stripe data should retry even when the webhook itself is valid.
+    throw new Error('invalid Stripe invoice response');
+  }
 }
 
 async function applyInvoicePaymentSignal(
@@ -1340,32 +1503,53 @@ async function applyInvoicePaymentSignal(
   // A void invoice is final. An uncollectible one can still be paid, so it retries like an open invoice.
   if (invoice.status === 'void') return;
 
-  let customerId: string | null;
-  let subscriptionId: string | null;
-  try {
-    customerId = readCustomerId(invoice.customer, false);
-    if (customerId === null) return;
-    subscriptionId = invoiceSubscriptionId(invoice);
-  } catch {
-    throw new Error('invalid Stripe invoice response');
-  }
+  const references = liveInvoiceReferences(invoice);
+  if (!references) return;
   if (!settled) throw new Error('Stripe invoice is not settled yet');
 
   // InvoicePayment identifies the invoice. The customer lock can be acquired
   // once the invoice supplies the customer, before reading subscription state.
-  const lockId = `invoice-payment-${crypto.randomUUID()}`;
-  if (!await acquireStripeCustomerLock(env.DB, customerId, lockId, (deps.clock ?? systemClock).now())) {
-    throw new Error('Stripe customer is busy');
-  }
-  try {
-    await applyInvoiceSignal(
-      { customerId, subscriptionId },
+  await withInvoiceCustomerLock(references.customerId, deps, env, () =>
+    applyInvoiceSignal(
+      references,
       { ...paidInvoice, requiredPaymentId: invoicePaymentId },
       deps,
       env,
-    );
-  } finally {
-    await env.DB.prepare('DELETE FROM stripe_customer_locks WHERE event_id = ?1').bind(lockId).run();
+    ),
+  );
+}
+
+async function applyChargeSignal(
+  { paymentIntentId }: ParsedChargeEvent,
+  deps: BillingDependencies,
+  env: Env,
+): Promise<void> {
+  if (paymentIntentId === null) {
+    console.warn('stripe_missing_payment_intent');
+    return;
+  }
+  const payments = await listInvoiceItems((params) => deps.stripe.invoicePayments.list({
+    ...params,
+    payment: { type: 'payment_intent', payment_intent: paymentIntentId },
+  }));
+  const invoiceIds = new Set(payments.map((payment) => stripeResponseId(payment.invoice)));
+  for (const invoiceId of invoiceIds) {
+    const budgetInvoice = await retrieveBudgetInvoice(invoiceId, deps.stripe);
+    const references = liveInvoiceReferences(budgetInvoice.invoice);
+    if (!references) continue;
+    const { customerId, subscriptionId } = references;
+    await withInvoiceCustomerLock(customerId, deps, env, async () => {
+      const user = await deps.store.findByStripeCustomerId(customerId);
+      if (!user) return;
+      // Include a subscription's saved AI price without applying subscription state.
+      const prices = priceConfiguration(env);
+      const subscription = subscriptionId === null
+        ? null
+        : await retrieveSubscriptionState(subscriptionId, deps, prices);
+      await recordInvoiceAiBudget(
+        env, user.userId, budgetInvoice, subscription?.aiPriceIds ?? prices.aiPriceIds, deps, 'authoritative',
+      );
+    });
   }
 }
 
@@ -1403,6 +1587,9 @@ async function applyWebhookEvent(
     }
     case 'invoice-payment':
       await applyInvoicePaymentSignal(parsed, deps, env);
+      return;
+    case 'charge':
+      await applyChargeSignal(parsed, deps, env);
       return;
   }
 }
@@ -1451,8 +1638,8 @@ async function webhook(
     id: validated.id,
     eventCreated: validated.created,
     eventType: validated.type,
-    // checkout.session.completed and unknown events do not participate in
-    // state-event serialization or the newer-event ordering fence.
+    // Payment and charge signals lock the live invoice customer separately
+    // and must bypass the newer-event ordering fence.
     customerId: orderingCustomerId,
   });
   if (claim === 'processed') return ok();
@@ -1769,7 +1956,7 @@ async function* customerStripeItems(
     let lastId: string | undefined;
     for (const item of page.data) {
       if (!isRecord(item) || !isNonEmptyString(item.id) || !isNonEmptyString(item.status)
-        || readCustomerId(item.customer, true) !== customerId) {
+        || readStripeId(item.customer, true) !== customerId) {
         throw new Error('invalid Stripe customer list item');
       }
       lastId = item.id;
@@ -1826,7 +2013,7 @@ export async function cancelStripeSubscriptionsForAccount(
       if (!isRecord(subscription) || subscription.id !== storedSubscriptionId) {
         throw new Error('invalid Stripe subscription response');
       }
-      const actualCustomer = readCustomerId(subscription.customer, true);
+      const actualCustomer = readStripeId(subscription.customer, true);
       if (actualCustomer !== customerId || !isNonEmptyString(subscription.status)) {
         throw new Error('Stripe subscription does not belong to account customer');
       }
