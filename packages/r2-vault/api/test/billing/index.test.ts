@@ -2379,6 +2379,35 @@ describe('billing AI add-on', () => {
     ]);
   });
 
+  it('stores AI Price history across Stripe metadata fields beyond the single-value limit', async () => {
+    const { fixture, env, toggle, update } = setup();
+    const priceIds = Array.from({ length: 15 }, (_, index) =>
+      `price_ai_${String(index).padStart(28, '0')}`);
+    env.STRIPE_PRICE_AI = priceIds.at(-1)!;
+    env.STRIPE_LEGACY_PRICE_AI = priceIds.slice(0, -1).join(',');
+    expect(priceIds.join(',').length).toBeGreaterThan(500);
+
+    expect((await toggle(true)).status).toBe(200);
+    const savedMetadata = update.mock.calls[0][1].metadata as Record<string, string>;
+    expect(savedMetadata.aiPriceIds.length).toBeLessThanOrEqual(500);
+    expect(savedMetadata.aiPriceIds_1.length).toBeGreaterThan(0);
+    expect([
+      ...savedMetadata.aiPriceIds.split(','),
+      ...savedMetadata.aiPriceIds_1.split(','),
+    ].sort()).toEqual([...priceIds].sort());
+
+    delete env.STRIPE_LEGACY_PRICE_AI;
+    expect((await toggle(false)).status).toBe(200);
+    expect(update.mock.calls[1][1].items).toEqual([{ id: `si_${priceIds.at(-1)}`, deleted: true }]);
+    const disabledMetadata = await fixture.stripe.subscriptions.retrieve('sub_123');
+    expect(disabledMetadata).toMatchObject({
+      metadata: {
+        aiPriceIds: savedMetadata.aiPriceIds,
+        aiPriceIds_1: savedMetadata.aiPriceIds_1,
+      },
+    });
+  });
+
   it.each(['price_ai_v2', undefined])('reconciles an existing AI item without adding a second one with sale Price %j', async (salePrice) => {
     const { env, fixture, toggle, update, stored } = setup();
     env.STRIPE_PRICE_AI = salePrice;

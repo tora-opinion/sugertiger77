@@ -754,6 +754,41 @@ function positiveInvoiceAiNetByPeriod(
   return Array.from(netByPeriodEnd).filter(([, netJpy]) => netJpy > 0);
 }
 
+const AI_PRICE_IDS_METADATA_KEY = 'aiPriceIds';
+const AI_PRICE_IDS_METADATA_KEY_PREFIX = `${AI_PRICE_IDS_METADATA_KEY}_`;
+const STRIPE_METADATA_VALUE_LIMIT = 500;
+const STRIPE_METADATA_KEY_LIMIT = 50;
+
+function isAiPriceIdsMetadataKey(key: string): boolean {
+  return key === AI_PRICE_IDS_METADATA_KEY || /^aiPriceIds_\d+$/.test(key);
+}
+
+function aiPriceIdsMetadataIndex(key: string): number {
+  if (key === AI_PRICE_IDS_METADATA_KEY) return 0;
+  return Number(key.slice(AI_PRICE_IDS_METADATA_KEY_PREFIX.length));
+}
+
+function splitAiPriceIdsMetadata(priceIds: readonly string[]): Record<string, string> | null {
+  const values: string[] = [];
+  let current = '';
+  for (const priceId of priceIds) {
+    if (!isNonEmptyString(priceId) || priceId.length > STRIPE_METADATA_VALUE_LIMIT) return null;
+    const next = current.length === 0 ? priceId : `${current},${priceId}`;
+    if (next.length > STRIPE_METADATA_VALUE_LIMIT) {
+      values.push(current);
+      current = priceId;
+    } else {
+      current = next;
+    }
+  }
+  if (current.length > 0) values.push(current);
+  if (values.length > STRIPE_METADATA_KEY_LIMIT) return null;
+  return Object.fromEntries(values.map((value, index) => [
+    index === 0 ? AI_PRICE_IDS_METADATA_KEY : `${AI_PRICE_IDS_METADATA_KEY_PREFIX}${index}`,
+    value,
+  ]));
+}
+
 async function retrieveBudgetInvoice(
   invoiceId: string,
   stripe: StripeLikeClient,
@@ -1170,12 +1205,24 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
             return { id, deleted: true };
           });
       const rememberedAiPriceIds = new Set(current.savedAiPriceIds);
-      for (const configuredPrice of prices.aiPriceIds) rememberedAiPriceIds.add(configuredPrice);
+      if (enabled) {
+        for (const configuredPrice of prices.aiPriceIds) rememberedAiPriceIds.add(configuredPrice);
+      }
       for (const item of current.aiItems) rememberedAiPriceIds.add(priceIdFromItem(item));
       if (price) rememberedAiPriceIds.add(price);
-      const retainedAiPriceIds = [...rememberedAiPriceIds].join(',');
-      if (retainedAiPriceIds.length > 500) {
+      const priceHistoryMetadata = splitAiPriceIdsMetadata([...rememberedAiPriceIds]);
+      const nonHistoryMetadataKeyCount = [...current.metadataKeys]
+        .filter((key) => !isAiPriceIdsMetadataKey(key)).length;
+      if (!priceHistoryMetadata ||
+        nonHistoryMetadataKeyCount + Object.keys(priceHistoryMetadata).length > STRIPE_METADATA_KEY_LIMIT) {
         return apiError(409, 'invalid_request', 'Too many historical AI Prices to update the subscription');
+      }
+      const subscriptionMetadata = {
+        ...(priceHistoryMetadata ?? {}),
+        ...(enabled ? { aiPriceId: price! } : { aiPriceId: priceIdFromItem(current.aiItems[0]!) }),
+      };
+      for (const oldKey of current.savedAiPriceMetadataKeys) {
+        if (!Object.hasOwn(priceHistoryMetadata ?? {}, oldKey)) subscriptionMetadata[oldKey] = '';
       }
       // Leave room for the 60s request and its retry even if the lookup was slow.
       const ready = await env.DB.prepare(`SELECT 1 AS ready FROM users WHERE ${ADDON_WRITE_CONDITION}`)
@@ -1190,10 +1237,7 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
           // refunds or credits the unused remainder.
           proration_behavior: enabled ? 'always_invoice' : 'none',
           ...(enabled ? { payment_behavior: 'error_if_incomplete' as const } : {}),
-          metadata: {
-            aiPriceId: enabled ? price! : priceIdFromItem(current.aiItems[0]!),
-            aiPriceIds: retainedAiPriceIds,
-          },
+          metadata: subscriptionMetadata,
         }, {
           idempotencyKey: `r2-vault-${lockId}`,
           timeout: 60_000,
@@ -1276,6 +1320,8 @@ interface RetrievedSubscriptionState {
   plan?: PaidPlanId;
   aiPriceIds: Set<string>;
   savedAiPriceIds: Set<string>;
+  savedAiPriceMetadataKeys: Set<string>;
+  metadataKeys: Set<string>;
   aiItems: Record<string, unknown>[];
   unknownPrice: boolean;
   invalidItems: boolean;
@@ -1316,12 +1362,20 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
   const metadata = isRecord(value.metadata) ? value.metadata : {};
   const aiPriceIds = new Set(prices.aiPriceIds);
   const savedAiPriceIds = new Set<string>();
+  const savedAiPriceMetadataKeys = new Set<string>();
   const rememberAiPrice = (price: unknown) => {
     if (isNonEmptyString(price) && !prices.plansByPrice.has(price)) savedAiPriceIds.add(price);
   };
   rememberAiPrice(metadata.aiPriceId);
-  if (isNonEmptyString(metadata.aiPriceIds)) {
-    for (const price of metadata.aiPriceIds.split(',')) rememberAiPrice(price);
+  const metadataEntries = Object.entries(metadata);
+  const priceHistoryEntries = metadataEntries
+    .filter(([key]) => isAiPriceIdsMetadataKey(key))
+    .sort(([left], [right]) => aiPriceIdsMetadataIndex(left) - aiPriceIdsMetadataIndex(right));
+  for (const [key, value] of priceHistoryEntries) {
+    savedAiPriceMetadataKeys.add(key);
+    if (isNonEmptyString(value)) {
+      for (const price of value.split(',')) rememberAiPrice(price);
+    }
   }
   for (const price of savedAiPriceIds) aiPriceIds.add(price);
   const aiItems: Record<string, unknown>[] = [];
@@ -1379,6 +1433,8 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
     ...(plan === undefined || invalidItems ? {} : { plan }),
     aiPriceIds,
     savedAiPriceIds,
+    savedAiPriceMetadataKeys,
+    metadataKeys: new Set(metadataEntries.map(([key]) => key)),
     aiItems,
     unknownPrice,
     invalidItems,
