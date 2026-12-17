@@ -15,6 +15,7 @@ const loader = registerHooks({
 });
 const { onRequestGet: cdn } = await import('../functions/cdn/[id].ts');
 const { onRequestGet: signed } = await import('../functions/api/image/[id].ts');
+const { onRequest: pagesMiddleware } = await import('../functions/_middleware.ts');
 loader.deregister();
 
 const origin = 'https://images.example.test';
@@ -22,11 +23,16 @@ const id = '0123456789abcdef';
 const url = `${origin}/cdn/${id}`;
 const body = Uint8Array.of(1, 2, 3);
 const metadata = { filename: 'sample.png', contentType: 'image/png', size: '3' };
+let imageExists = true;
 const env = {
   SIGNING_SECRET: 'test-only',
+  RATE_LIMIT_KV: {
+    get: async () => null,
+    put: async () => {},
+  },
   IMAGE_BUCKET: {
-    get: async () => ({ body, customMetadata: metadata }),
-    head: async () => ({ customMetadata: metadata }),
+    get: async () => imageExists ? { body, customMetadata: metadata } : null,
+    head: async () => imageExists ? { customMetadata: metadata } : null,
   },
 };
 
@@ -39,6 +45,21 @@ async function request(handler, address, accept, agent = 'Mozilla/5.0') {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   return response;
+}
+
+async function requestThroughPagesMiddleware(handler, address, accept, agent = 'Mozilla/5.0') {
+  const context = {
+    request: new Request(address, { headers: { accept, 'user-agent': agent } }),
+    params: { id },
+    env,
+  };
+  async function dispatch(index) {
+    if (index === pagesMiddleware.length) {
+      return handler({ ...context, next: async () => new Response(null, { status: 404 }) });
+    }
+    return pagesMiddleware[index]({ ...context, next: () => dispatch(index + 1) });
+  }
+  return dispatch(0);
 }
 
 test('embedded images and forced raw links return uncached bytes', async () => {
@@ -61,4 +82,17 @@ test('a valid signed link also returns uncached bytes', async () => {
   const address = await generateSignedUrl(origin, id, env.SIGNING_SECRET, 60);
   const response = await request(signed, address, 'image/png');
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), body);
+});
+
+test('deleted images return uncached 404 responses for raw images and viewer pages', async () => {
+  imageExists = false;
+  try {
+    for (const [address, accept] of [[url + '?raw=1', 'image/png'], [url, 'text/html']]) {
+      const response = await requestThroughPagesMiddleware(cdn, address, accept);
+      assert.equal(response.status, 404);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+    }
+  } finally {
+    imageExists = true;
+  }
 });
