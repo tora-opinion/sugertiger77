@@ -1,6 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
-import path from "node:path";
 import type { Tool } from "../types.js";
+import { resolveWorkspacePath } from "./paths.js";
 
 export const readTool: Tool = {
   name: "Read",
@@ -10,7 +10,7 @@ export const readTool: Tool = {
   async run(args, ctx) {
     const filePath = args.file_path;
     if (typeof filePath !== "string" || !filePath) throw new Error("Read: file_path is required.");
-    const target = path.resolve(ctx.cwd, filePath);
+    const target = await resolveWorkspacePath(ctx.cwd, filePath, "Read");
     let info;
     try { info = await stat(target); } catch { throw new Error(`Read: file not found: ${filePath}`); }
     if (!info.isFile()) throw new Error(`Read: not a file: ${filePath}`);

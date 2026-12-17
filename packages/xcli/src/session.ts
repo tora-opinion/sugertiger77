@@ -7,10 +7,16 @@ import type { ChatMessage } from "./types.js";
 export interface SessionMeta { type: "meta"; model: string; cwd: string; createdAt: string }
 export interface SessionSummary { id: string; mtime: Date; firstUserMessage: string }
 
+const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
 export class Session {
   readonly id: string;
   readonly file: string;
-  private constructor(id: string) { this.id = id; this.file = path.join(getConfigHome(), "sessions", `${id}.jsonl`); }
+  private constructor(id: string) {
+    if (!SESSION_ID.test(id)) throw new Error("invalid session id");
+    this.id = id;
+    this.file = path.join(getConfigHome(), "sessions", `${id}.jsonl`);
+  }
 
   static async create(model: string, cwd: string): Promise<Session> {
     const session = new Session(`${Date.now()}-${randomBytes(4).toString("hex")}`);
@@ -37,7 +43,7 @@ export class Session {
   }
 
   static async load(id: string): Promise<{ meta: SessionMeta; messages: ChatMessage[] }> {
-    const file = path.join(getConfigHome(), "sessions", `${id}.jsonl`);
+    const file = new Session(id).file;
     const lines = (await fs.readFile(file, "utf8")).split(/\r?\n/).filter(Boolean);
     const meta = JSON.parse(lines.shift() || "null") as SessionMeta;
     let messages: ChatMessage[] = [];

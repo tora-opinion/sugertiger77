@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
-import path from "node:path";
 import type { Tool } from "../types.js";
 import { coloredDiff } from "../util/diff.js";
+import { resolveWorkspacePath } from "./paths.js";
 
 export function applyEdit(content: string, oldStr: string, newStr: string, replaceAll = false): string {
   if (!oldStr) throw new Error("Edit: old_string must not be empty.");
@@ -21,7 +21,7 @@ export const editTool: Tool = {
   async run(args, ctx) {
     for (const key of ["file_path", "old_string", "new_string"] as const) if (typeof args[key] !== "string") throw new Error(`Edit: ${key} must be a string.`);
     const filePath = args.file_path as string;
-    const target = path.resolve(ctx.cwd, filePath);
+    const target = await resolveWorkspacePath(ctx.cwd, filePath, "Edit");
     let before: string;
     try { before = await readFile(target, "utf8"); } catch { throw new Error(`Edit: file not found: ${filePath}`); }
     const after = applyEdit(before, args.old_string as string, args.new_string as string, args.replace_all === true);
