@@ -379,6 +379,39 @@ describe('r2vault commands', () => {
     expect(harness.stdout).toContain('失敗: save/a.dat');
   });
 
+  it('signals an incomplete restore when an existing file was protected from overwrite', async () => {
+    const restore = vi.fn(async () => ({
+      restored: 1,
+      errors: [],
+      skipped: [{ path: 'save/existing.dat', reason: 'conflict' }],
+    }));
+    const service = makeService({ restore }).service;
+    const harness = makeHarness(service);
+    await expect(runCli(['restore', 'dest'], harness)).resolves.toBe(1);
+    expect(harness.stdout).toContain('復元: 1 件');
+    expect(harness.stdout).toContain('未復元: save/existing.dat');
+    expect(harness.stdout).toContain('上書きしていません');
+
+    const jsonHarness = makeHarness(service);
+    await expect(runCli(['restore', 'dest', '--json'], jsonHarness)).resolves.toBe(1);
+    expect(JSON.parse(jsonHarness.stdout)).toEqual({
+      restored: 1,
+      errors: [],
+      skipped: [{ path: 'save/existing.dat', reason: 'conflict' }],
+    });
+  });
+
+  it('keeps a historical restore successful when a file did not exist at that time', async () => {
+    const restore = vi.fn(async () => ({
+      restored: 1,
+      errors: [],
+      skipped: [{ path: 'save/later.dat', reason: 'before-history' }],
+    }));
+    const harness = makeHarness(makeService({ restore }).service);
+    await expect(runCli(['restore', 'dest', '--as-of', '3d'], harness)).resolves.toBe(0);
+    expect(harness.stdout).toContain('スキップ: save/later.dat');
+  });
+
   it('reports a partially completed restore cancellation and returns exit code 130', async () => {
     const service = makeService({ restore: vi.fn(async () => ({ restored: 2, errors: [], skipped: [], cancelled: true })) }).service;
     const harness = makeHarness(service);
