@@ -1290,6 +1290,35 @@ describe('billing AI add-on', () => {
       expectBudget(0);
     });
 
+    it('retains a configured legacy AI Price on disable for later refund reconciliation', async () => {
+      const { fixture, env, toggle, liveCharge, expectBudget, signal } = await granted();
+      env.STRIPE_PRICE_AI = 'price_ai_v2';
+      env.STRIPE_LEGACY_PRICE_AI = 'price_ai';
+      fixture.setSubscription('sub_123', {
+        ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+        metadata: { aiPriceId: 'price_ai_v2', aiPriceIds: 'price_ai_v2' },
+        items: { data: [
+          { id: 'si_base', price: 'price_plus', quantity: 1 },
+          { id: 'si_price_ai_v2', price: 'price_ai_v2', quantity: 1 },
+        ] },
+      });
+
+      expect((await toggle(false)).status).toBe(200);
+      const disabled = await fixture.stripe.subscriptions.retrieve('sub_123');
+      const saved = disabled && typeof disabled === 'object' && 'metadata' in disabled
+        ? disabled.metadata
+        : null;
+      const history = saved && typeof saved === 'object' && typeof saved.aiPriceIds === 'string'
+        ? saved.aiPriceIds.split(',').sort()
+        : [];
+      expect(history).toEqual(['price_ai', 'price_ai_v2']);
+
+      delete env.STRIPE_LEGACY_PRICE_AI;
+      liveCharge.amount_refunded = 300;
+      expect(await signal()).toBe(200);
+      expectBudget(0);
+    });
+
     it('keeps the partial refund when a later invoice payment signal arrives', async () => {
       const { fixture, invoice, liveCharge, expectBudget, signal, deliverWebhook } = await granted();
       liveCharge.amount_refunded = 100;

@@ -1205,9 +1205,7 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
             return { id, deleted: true };
           });
       const rememberedAiPriceIds = new Set(current.savedAiPriceIds);
-      if (enabled) {
-        for (const configuredPrice of prices.aiPriceIds) rememberedAiPriceIds.add(configuredPrice);
-      }
+      for (const configuredPrice of prices.aiPriceIds) rememberedAiPriceIds.add(configuredPrice);
       for (const item of current.aiItems) rememberedAiPriceIds.add(priceIdFromItem(item));
       if (price) rememberedAiPriceIds.add(price);
       const priceHistoryMetadata = splitAiPriceIdsMetadata([...rememberedAiPriceIds]);
