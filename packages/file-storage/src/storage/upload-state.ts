@@ -29,6 +29,52 @@ export async function saveUploadState(env: Env, state: UploadState): Promise<boo
   }
 }
 
+export function completionLimitKey(fileId: string): string {
+  return `_multipart/completion-limits/${fileId}`;
+}
+
+export async function readCompletionMaxFileSize(
+  bucket: R2Bucket,
+  state: UploadState,
+): Promise<number | null> {
+  const object = await bucket.head(completionLimitKey(state.fileId));
+  if (!object) return null;
+  if (object.customMetadata?.fileId !== state.fileId ||
+      object.customMetadata.uploadId !== state.uploadId) {
+    throw new Error('Invalid upload completion policy metadata');
+  }
+  const raw = object.customMetadata.maxFileSize;
+  if (raw === undefined) throw new Error('Missing upload completion policy limit');
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error('Invalid upload completion policy limit');
+  return value;
+}
+
+export async function saveCompletionMaxFileSize(
+  bucket: R2Bucket,
+  state: UploadState,
+  maxFileSize: number,
+): Promise<number | null> {
+  const key = completionLimitKey(state.fileId);
+  try {
+    const written = await bucket.put(key, '', {
+      onlyIf: new Headers({ 'If-None-Match': '*' }),
+      customMetadata: {
+        fileId: state.fileId,
+        uploadId: state.uploadId,
+        maxFileSize: String(maxFileSize),
+      },
+    });
+    if (written) return maxFileSize;
+    // A competing edge may have created the policy first. R2 HEAD is globally
+    // consistent, so reuse that exact decision rather than the KV snapshot.
+    return await readCompletionMaxFileSize(bucket, state);
+  } catch (err) {
+    console.error('Failed to persist upload completion limit in R2', state.uploadId, err);
+    return null;
+  }
+}
+
 // R2 conditional creation serializes ordinary complete/abort races across
 // isolates. Never treat the eventually consistent KV snapshot as a lock.
 const CLAIM_MS = 60_000;

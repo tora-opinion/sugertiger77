@@ -1,4 +1,5 @@
 import type { FileMetadata } from '../types';
+import { completionLimitKey } from './upload-state';
 
 function buildCustomMetadata(metadata: FileMetadata): Record<string, string> {
   return {
@@ -75,6 +76,11 @@ export async function getFile(
 
 export async function deleteFile(bucket: R2Bucket, id: string): Promise<void> {
   await bucket.delete(id);
+  try {
+    await bucket.delete(completionLimitKey(id));
+  } catch (err) {
+    console.error('Failed to delete multipart completion policy', id, err);
+  }
 }
 
 export async function startMultipartUpload(

@@ -1,5 +1,5 @@
 import type { Env, RequestAuth } from '../../../../src/types';
-import { missingUpload, readUploadState, saveUploadState, withUploadClaim } from '../../../../src/storage/upload-state';
+import { completionLimitKey, missingUpload, readUploadState, saveUploadState, withUploadClaim } from '../../../../src/storage/upload-state';
 import {
   resumeMultipartUpload,
   abortMultipartUpload,
@@ -65,6 +65,11 @@ export const onRequestDelete = async (context: Context): Promise<Response> => {
         throw err;
       }
       await saveUploadState(context.env, { ...state, status: 'aborted' });
+      try {
+        await bucket.delete(completionLimitKey(state.fileId));
+      } catch (err) {
+        console.error('Failed to delete aborted upload completion policy', state.uploadId, err);
+      }
       return jsonResponse({ success: true }, 200, undefined, origin, context.env);
     });
     return response ?? conflict();

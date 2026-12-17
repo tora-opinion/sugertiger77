@@ -20,11 +20,13 @@ class MemoryKV {
 export function fixture() {
   const kv = new MemoryKV();
   const writes = [];
+  const uploadCalls = [];
   const upload = {
     uploadId: 'test-upload',
     aborts: 0,
     async abort() { this.aborts++; },
-    async uploadPart(partNumber, data) {
+    async uploadPart(partNumber, data, options) {
+      uploadCalls.push({ streaming: data instanceof ReadableStream, contentLength: options?.contentLength });
       const size = (await new Response(data).arrayBuffer()).byteLength;
       writes.push([partNumber, size]);
       return { partNumber, etag: 'etag-' + partNumber };
@@ -50,5 +52,5 @@ export function fixture() {
       request: new Request('http://localhost/', { method, body, headers }),
     };
   }
-  return { env, kv, upload, bucket, writes, context };
+  return { env, kv, upload, bucket, writes, uploadCalls, context };
 }

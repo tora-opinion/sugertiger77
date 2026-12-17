@@ -50,10 +50,14 @@ async function setup() {
 }
 
 test('retry returns the same id, URL and token without a second R2 complete', async () => {
-  const { finish, state, env, kv, upload } = await setup();
+  const { finish, state, env, kv, upload, bucket } = await setup();
   const first = await finish();
   assert.equal(first.status, 200);
   const result = await first.json();
+  const policy = await bucket.head('_multipart/completion-limits/' + state.fileId);
+  assert.deepEqual(policy.customMetadata, {
+    fileId: state.fileId, uploadId: state.uploadId, maxFileSize: '100',
+  });
   assert.deepEqual(result, {
     success: true, id: state.fileId, deleteToken: state.deleteToken,
     cdnUrl: 'https://cdn.test/' + state.fileId,
@@ -312,6 +316,48 @@ test('a new completion still enforces the current max if its R2 response is lost
   assert.equal((await finish()).status, 413);
   assert.equal(bucket.deletes, 1);
   assert.equal((await finish()).status, 413);
+  assert.equal(upload.completes, 1);
+});
+
+test('a recovered but not yet validated object still enforces the current max', async () => {
+  const { env, finish, bucket, upload, state } = await setup();
+  env.MAX_FILE_SIZE = '7';
+  const commit = upload.complete;
+  upload.complete = async () => { await commit(); throw Error('response lost'); };
+  const head = bucket.head.bind(bucket);
+  let fileHeads = 0;
+  bucket.head = async key => {
+    if (key === state.fileId && ++fileHeads === 2) throw Error('transient post-commit HEAD failure');
+    return head(key);
+  };
+
+  const first = await finish();
+  assert.equal(first.status, 500);
+  const retry = await finish();
+  assert.equal(retry.status, 413);
+  assert.equal(bucket.object, null);
+  assert.equal(upload.completes, 1);
+  assert.equal(await bucket.head('_multipart/completion-limits/' + state.fileId), null);
+});
+
+test('a stale edge KV miss cannot bypass the completion size limit', async () => {
+  const { env, finish, bucket, upload, state, kv } = await setup();
+  env.MAX_FILE_SIZE = '7';
+  const commit = upload.complete;
+  upload.complete = async () => { await commit(); throw Error('response lost'); };
+  const head = bucket.head.bind(bucket);
+  let fileHeads = 0;
+  bucket.head = async key => {
+    if (key === state.fileId && ++fileHeads === 2) throw Error('transient post-commit HEAD failure');
+    return head(key);
+  };
+
+  assert.equal((await finish()).status, 500);
+  const read = kv.get.bind(kv);
+  kv.get = (key, type) => key.startsWith('completion-limit:') ? null : read(key, type);
+  const retry = await finish();
+  assert.equal(retry.status, 413);
+  assert.equal(bucket.object, null);
   assert.equal(upload.completes, 1);
 });
 

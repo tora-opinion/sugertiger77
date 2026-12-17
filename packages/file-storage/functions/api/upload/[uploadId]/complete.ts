@@ -4,7 +4,15 @@ import {
   completeMultipartUpload,
 } from '../../../../src/storage/r2';
 import { getConfig } from '../../../../src/config';
-import { missingUpload, readUploadState, saveUploadState, withUploadClaim } from '../../../../src/storage/upload-state';
+import {
+  missingUpload,
+  completionLimitKey,
+  readCompletionMaxFileSize,
+  readUploadState,
+  saveCompletionMaxFileSize,
+  saveUploadState,
+  withUploadClaim,
+} from '../../../../src/storage/upload-state';
 import {
   jsonResponse,
   errorResponse,
@@ -44,6 +52,7 @@ async function deleteObjectWithRetry(
   for (let attempt = 1; attempt <= MAX_DELETE_RETRIES; attempt += 1) {
     try {
       await env.FILE_BUCKET.delete(fileId);
+      await env.FILE_BUCKET.delete(completionLimitKey(fileId));
       return;
     } catch (delErr) {
       console.error('Failed to delete invalid-size object (retryable leak):', {
@@ -192,9 +201,11 @@ async function complete(context: Context, state: UploadState): Promise<Response>
     return errorResponse(message, status === '409' ? 409 : 413, origin, context.env);
   }
 
+  const completionMaxFileSize = await readCompletionMaxFileSize(bucket, state);
+
   // Check after acquiring the claim, even when KV still shows uploading.
   const existing = await bucket.head(state.fileId);
-  if (existing) return finalize(context, state, existing, 'recovered');
+  if (existing) return finalize(context, state, existing, 'recovered', completionMaxFileSize);
   if (state.status === 'completing') {
     return errorResponse('Upload completion in progress', 409, origin, context.env);
   }
@@ -227,6 +238,15 @@ async function complete(context: Context, state: UploadState): Promise<Response>
     return errorResponse('Parts do not match the upload layout', 400, origin, context.env);
   }
 
+  // Freeze the size limit before the R2 commit. If R2 commits but a later HEAD
+  // fails, a retry must apply the same limit instead of treating the object as
+  // an older, already-validated completion.
+  const effectiveCompletionMaxFileSize = completionMaxFileSize ??
+    await saveCompletionMaxFileSize(bucket, state, getConfig(context.env).maxFileSize);
+  if (effectiveCompletionMaxFileSize === null) {
+    return errorResponse('Upload completion unavailable', 503, origin, context.env);
+  }
+
   try {
     const upload = await resumeMultipartUpload(bucket, state.fileId, uploadId);
     await completeMultipartUpload(upload, parts);
@@ -237,7 +257,7 @@ async function complete(context: Context, state: UploadState): Promise<Response>
     // The initial HEAD was empty under our claim. A lost response to this
     // request's commit still needs the new-upload size check. If R2 says the
     // session was already consumed, recover the other caller's result.
-    if (object) return finalize(context, state, object, missingUpload(err) ? 'recovered' : 'new');
+    if (object) return finalize(context, state, object, missingUpload(err) ? 'recovered' : 'new', effectiveCompletionMaxFileSize);
     if (missingUpload(err)) {
       return errorResponse('Upload no longer active', 409, origin, context.env);
     }
@@ -252,7 +272,7 @@ async function complete(context: Context, state: UploadState): Promise<Response>
   }
   const object = await bucket.head(state.fileId);
   if (!object) return errorResponse('Upload no longer active', 409, origin, context.env);
-  return finalize(context, state, object, 'new');
+  return finalize(context, state, object, 'new', effectiveCompletionMaxFileSize);
 }
 
 async function finalize(
@@ -260,6 +280,7 @@ async function finalize(
   state: UploadState,
   completedObject: R2Object,
   source: 'new' | 'recovered',
+  completionMaxFileSize: number | null,
 ): Promise<Response> {
   const origin = context.request.headers.get('origin');
   const { uploadId } = state;
@@ -270,9 +291,10 @@ async function finalize(
     return errorResponse('Object does not match upload', 409, origin, context.env);
   }
 
-  // A matching committed file predates this retry's configuration. Only
-  // enforce today's MAX_FILE_SIZE on a new completion, never retroactively.
-  const overLimit = source === 'new' && completedObject.size > cfg.maxFileSize;
+  // R2 stores the first completion attempt's limit with strong consistency.
+  // Legacy recovered objects without a marker keep the old grandfathering behavior.
+  const maxFileSize = completionMaxFileSize ?? (source === 'new' ? cfg.maxFileSize : null);
+  const overLimit = maxFileSize !== null && completedObject.size > maxFileSize;
   if (overLimit || completedObject.size !== state.size) {
     const sizeStatus = !overLimit && completedObject.size < state.size ? 409 : 413;
     const sizeError = overLimit
@@ -293,6 +315,7 @@ async function finalize(
     }
     try {
       await context.env.FILE_BUCKET.delete(state.fileId);
+      await context.env.FILE_BUCKET.delete(completionLimitKey(state.fileId));
     } catch (delErr) {
       console.error('Initial delete of invalid-size object failed; scheduling retries:', {
         fileId: state.fileId,

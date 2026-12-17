@@ -40,6 +40,12 @@ test('six parallel PUTs and a retry keep one byte record per part', async () => 
   assert.deepEqual(await kv.get('part:test-upload:6', 'json'), { size: 3, endOffset: 43 });
 });
 
+test('part bodies are streamed to R2 with the server-defined content length', async () => {
+  const { put, uploadCalls } = await started(8);
+  assert.equal((await put(1, 8)).status, 200);
+  assert.deepEqual(uploadCalls, [{ streaming: true, contentLength: 8 }]);
+});
+
 for (const [name, size, n, bytes, max, header] of [
   ['one byte above partSize', 20, 1, 9],
   ['last part exceeds declared total', 11, 2, 4],

@@ -16,27 +16,45 @@ interface Context {
   data: Record<string, unknown> & { auth?: RequestAuth };
 }
 
-// Verify the actual length before sending anything to R2. Never buffer more
-// than the server-defined slot, even if Content-Length understates the body.
-async function readPart(body: ReadableStream<Uint8Array>, expected: number) {
-  const reader = body.getReader();
-  const buffer = new ArrayBuffer(expected);
-  const bytes = new Uint8Array(buffer);
-  let offset = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return offset === expected ? buffer : 'short';
-      if (offset + value.byteLength > expected) {
-        void reader.cancel().catch(() => {});
-        return 'oversized';
-      }
-      bytes.set(value, offset);
-      offset += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
+class PartBodyLengthError extends Error {
+  readonly kind: 'short' | 'oversized';
+
+  constructor(kind: 'short' | 'oversized') {
+    super(kind === 'short' ? 'Incomplete part body' : 'Part exceeds the allowed length');
+    this.name = 'PartBodyLengthError';
+    this.kind = kind;
   }
+}
+
+// Pass the request body through with backpressure so concurrent 8 MiB parts
+// do not each allocate a full-size buffer in the Worker isolate.
+function streamExactLength(body: ReadableStream<Uint8Array>, expected: number): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let length = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          if (length !== expected) controller.error(new PartBodyLengthError('short'));
+          else controller.close();
+          return;
+        }
+        if (length + value.byteLength > expected) {
+          await reader.cancel().catch(() => undefined);
+          controller.error(new PartBodyLengthError('oversized'));
+          return;
+        }
+        length += value.byteLength;
+        controller.enqueue(value);
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => undefined);
+    },
+  });
 }
 
 async function rejectSize(env: Env, state: UploadState, origin: string | null) {
@@ -118,19 +136,29 @@ export const onRequestPut = async (context: Context): Promise<Response> => {
     if (contentLength !== expected) {
       return errorResponse('Invalid part length', 400, origin, context.env);
     }
-    const data = await readPart(context.request.body, expected);
-    if (data === 'oversized') return rejectSize(context.env, state, origin);
-    if (data === 'short') {
-      return errorResponse('Incomplete part body', 400, origin, context.env);
-    }
-
     const upload = await resumeMultipartUpload(
       context.env.FILE_BUCKET,
       state.fileId,
       uploadId,
     );
 
-    const uploadedPart = await uploadPart(upload, partNum, data);
+    let uploadedPart: R2UploadedPart;
+    try {
+      uploadedPart = await uploadPart(
+        upload,
+        partNum,
+        streamExactLength(context.request.body, expected),
+        { contentLength: expected },
+      );
+    } catch (err) {
+      if (err instanceof PartBodyLengthError && err.kind === 'oversized') {
+        return rejectSize(context.env, state, origin);
+      }
+      if (err instanceof PartBodyLengthError && err.kind === 'short') {
+        return errorResponse('Incomplete part body', 400, origin, context.env);
+      }
+      throw err;
+    }
 
     // Summing these unique slots gives the uploaded bytes. Retrying the
     // same number cannot add bytes or overwrite a different part's record.
