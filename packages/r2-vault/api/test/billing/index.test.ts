@@ -2363,14 +2363,18 @@ describe('billing AI add-on', () => {
     expect((await toggle(true)).status).toBe(200);
     const metadata = update.mock.calls[0][1].metadata;
     expect(metadata).toMatchObject({ aiPriceId: 'price_ai_v2' });
-    expect(metadata?.aiPriceIds.split(',').sort()).toEqual([
+    const retainedAiPriceIds = metadata && typeof metadata === 'object' ? metadata.aiPriceIds : '';
+    expect(retainedAiPriceIds?.split(',').sort()).toEqual([
       'price_ai_v0', 'price_ai_v1', 'price_ai_v2',
     ]);
 
     delete env.STRIPE_LEGACY_PRICE_AI;
     expect((await toggle(false)).status).toBe(200);
     const disabledMetadata = update.mock.calls[1][1].metadata;
-    expect(disabledMetadata?.aiPriceIds.split(',').sort()).toEqual([
+    const disabledAiPriceIds = disabledMetadata && typeof disabledMetadata === 'object'
+      ? disabledMetadata.aiPriceIds
+      : '';
+    expect(disabledAiPriceIds?.split(',').sort()).toEqual([
       'price_ai_v0', 'price_ai_v1', 'price_ai_v2',
     ]);
   });
