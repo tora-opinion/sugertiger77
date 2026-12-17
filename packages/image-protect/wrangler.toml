@@ -7,9 +7,11 @@ pages_build_output_dir = "public"
 binding = "IMAGE_BUCKET"
 bucket_name = "image-protect-bucket"
 
-[[kv_namespaces]]
-binding = "RATE_LIMIT_KV"
-id = "b745636fb9604ab3b9d08ac130b3d93b"
+# Pages Functions から外部 Worker の Durable Object を参照する。
+[[durable_objects.bindings]]
+name = "RATE_LIMITER_DO"
+class_name = "RateLimiter"
+script_name = "sugertiger77-rate-limiter"
 
 [vars]
 MAX_FILE_SIZE = "10485760"

@@ -1,6 +1,6 @@
 export interface Env {
   FILE_BUCKET: R2Bucket;
-  RATE_LIMIT_KV: KVNamespace;
+  RATE_LIMITER_DO?: DurableObjectNamespace;
   RATE_LIMITER_UPLOAD?: RateLimit;
   RATE_LIMITER_PART?: RateLimit;
   RATE_LIMITER_CDN?: RateLimit;
@@ -23,11 +23,6 @@ export interface FileMetadata {
   uploadedAt: string;
   deleteToken: string;
   apiKeyId?: string;
-}
-
-export interface RateLimitEntry {
-  count: number;
-  resetAt: number;
 }
 
 export interface UploadState {

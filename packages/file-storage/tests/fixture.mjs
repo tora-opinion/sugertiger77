@@ -1,14 +1,5 @@
-import { registerHooks } from 'node:module';
-
-// Pages bundles extensionless relative imports. Resolve them for Node's TS loader.
-registerHooks({
-  resolve(specifier, context, next) {
-    if (specifier.startsWith('.') && !specifier.endsWith('.ts') && context.parentURL?.endsWith('.ts')) {
-      return next(specifier + '.ts', context);
-    }
-    return next(specifier, context);
-  },
-});
+import '../../rate-limiter/tests/pages-imports.mjs';
+import { createNamespace } from '../../rate-limiter/tests/fixture.mjs';
 
 class MemoryKV {
   values = new Map();
@@ -49,7 +40,7 @@ export function fixture() {
   };
   const env = {
     FILE_BUCKET: bucket, UPLOAD_STATE_KV: kv,
-    RATE_LIMIT_KV: new MemoryKV(), API_KEYS_KV: new MemoryKV(),
+    RATE_LIMITER_DO: createNamespace(), API_KEYS_KV: new MemoryKV(),
     PART_SIZE: '8', MAX_FILE_SIZE: '100', CDN_HOST: 'cdn.test',
   };
   function context(method, body, headers) {

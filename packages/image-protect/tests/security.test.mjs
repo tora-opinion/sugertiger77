@@ -6,9 +6,20 @@ import {
   isAllowedImageUpload,
 } from '../src/protection/image-validation.ts';
 import { generateSignedUrl, validateSignedUrl } from '../src/protection/signed-url.ts';
-import { checkRateLimit } from '../src/protection/rate-limiter.ts';
+import '../../rate-limiter/tests/pages-imports.mjs';
+import { createNamespace } from '../../rate-limiter/tests/fixture.mjs';
 import { getConfig, config } from '../src/config.ts';
 import { parseAdminAuthBody } from '../src/utils/auth-body.ts';
+
+const { checkRateLimit } = await import('../src/protection/rate-limiter.ts');
+const { onRequest } = await import('../functions/_middleware.ts');
+
+test('image-protect admits only one parallel request at max=1', async () => {
+  const env = { RATE_LIMITER_DO: createNamespace() };
+  const check = () => checkRateLimit(env, 'upload:127.0.0.1', 1, 60);
+  const results = await Promise.all([check(), check()]);
+  assert.deepEqual(results.map(r => r.allowed).sort(), [false, true]);
+});
 
 test('image type detection checks file signatures and declared type', () => {
   const cases = [
@@ -68,52 +79,40 @@ test('signed image URL is bound to the requested image ID', async () => {
   );
 });
 
-test('rate limiter denies requests when the KV read fails', async () => {
-  const kv = {
-    async get() {
-      throw new Error('KV unavailable');
-    },
-    async put() {
-      assert.fail('put should not run after a failed read');
-    },
+async function upload(env) {
+  let index = 0;
+  const context = {
+    env,
+    request: new Request('http://localhost/api/upload', {
+      method: 'POST',
+      headers: { 'user-agent': 'Mozilla/5.0', 'cf-connecting-ip': '127.0.0.1' },
+    }),
+    next: () => onRequest[index++]?.(context) ?? new Response('ok'),
   };
-  const result = await checkRateLimit(kv, 'upload:127.0.0.1', 10, 60);
-  assert.equal(result.allowed, false);
-  assert.equal(result.unavailable, true);
+  return context.next();
+}
+
+test('upload delegates to a per-IP DO and returns 429 only for quota exhaustion', async () => {
+  const namespace = createNamespace();
+  const env = { RATE_LIMITER_DO: namespace, RATE_LIMIT_UPLOAD: '1' };
+  const names = [];
+  namespace.idFromName = name => { names.push(name); return name; };
+  assert.equal((await upload(env)).status, 200);
+  assert.equal((await upload(env)).status, 429);
+  assert.deepEqual(names, ['image-protect:upload:127.0.0.1', 'image-protect:upload:127.0.0.1']);
 });
 
-test('rate limiter allows requests when a KV write fails', async () => {
-  const firstRequest = await checkRateLimit(
-    {
-      async get() {
-        return null;
-      },
-      async put() {
-        throw new Error('KV write conflict');
-      },
-    },
-    'upload:127.0.0.1',
-    10,
-    60,
-  );
-  assert.equal(firstRequest.allowed, true);
-  assert.equal(firstRequest.unavailable, undefined);
-
-  const laterRequest = await checkRateLimit(
-    {
-      async get() {
-        return { count: 1, resetAt: Math.floor(Date.now() / 1000) + 60 };
-      },
-      async put() {
-        throw new Error('KV write rate limit');
-      },
-    },
-    'upload:127.0.0.1',
-    10,
-    60,
-  );
-  assert.equal(laterRequest.allowed, true);
-  assert.equal(laterRequest.unavailable, undefined);
+test('missing or failed DO denies requests with 503', async () => {
+  const namespace = createNamespace();
+  namespace.get = () => ({ async fetch() { throw new Error('DO unavailable'); } });
+  for (const env of [{}, { RATE_LIMITER_DO: namespace }]) {
+    const result = await checkRateLimit(env, 'upload:127.0.0.1', 10, 60);
+    assert.equal(result.allowed, false);
+    assert.equal(result.unavailable, true);
+    const response = await upload(env);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error, 'Rate limiter unavailable');
+  }
 });
 
 test('auth body parser rejects JSON without an object string password', () => {

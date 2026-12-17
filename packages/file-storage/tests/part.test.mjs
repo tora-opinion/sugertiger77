@@ -6,6 +6,14 @@ const { onRequestPost: start } = await import('../functions/api/upload/start.ts'
 const { onRequestPut } = await import('../functions/api/upload/[uploadId]/part/[partNumber].ts');
 const { onRequest } = await import('../functions/_middleware.ts');
 const { getConfig } = await import('../src/config.ts');
+const { checkRateLimit } = await import('../src/protection/rate-limiter.ts');
+
+test('file-storage admits only one parallel request at max=1', async () => {
+  const { env } = fixture();
+  const check = () => checkRateLimit(env, 'part:a', 1, 60, 'part');
+  const results = await Promise.all([check(), check()]);
+  assert.deepEqual(results.map(r => r.allowed).sort(), [false, true]);
+});
 
 async function started(size) {
   const f = fixture();
@@ -58,21 +66,25 @@ test('short nonfinal part can be corrected', async () => {
   assert.equal((await put(1, 8)).status, 200);
 });
 
-async function request(env, path, method = 'PUT', id = 'a') {
+async function requestResponse(env, path, method = 'PUT', id = 'a') {
   const token = 'fsk_' + id.repeat(32);
   await env.API_KEYS_KV.put('apikey:' + token, JSON.stringify({ id }));
   const ctx = {
     env, data: {},
-    request: new Request('http://localhost/api/upload/' + path, {
+    request: new Request(new URL(path, 'http://localhost/api/upload/'), {
       method, headers: { authorization: 'Bearer ' + token },
     }),
     next: () => onRequest[index++]?.(ctx) ?? new Response('ok'),
   };
   let index = 0;
-  return (await ctx.next()).status;
+  return ctx.next();
 }
 
-test('part KV limit is per API key across uploads and applies only to PUT part', async () => {
+async function request(...args) {
+  return (await requestResponse(...args)).status;
+}
+
+test('part DO limit is per API key across uploads and applies only to PUT part', async () => {
   const { env } = fixture();
   assert.deepEqual(getConfig(env).rateLimits.part, { max: 600, windowSec: 60 });
   env.RATE_LIMIT_PART = '1';
@@ -90,4 +102,27 @@ test('part binding receives the authenticated API key id', async () => {
   env.RATE_LIMITER_PART = { async limit(arg) { calls.push(arg); return { success: false }; } };
   assert.equal(await request(env, 'x/part/1'), 429);
   assert.deepEqual(calls, [{ key: 'part:a' }]);
+});
+
+test('missing DO denies part, upload, and CDN with 503', async () => {
+  const { env } = fixture();
+  delete env.RATE_LIMITER_DO;
+  const result = await checkRateLimit(env, 'part:a', 1, 60, 'part');
+  assert.equal(result.allowed, false);
+  assert.equal(result.unavailable, true);
+  for (const [path, method] of [['x/part/1', 'PUT'], ['start', 'POST'], ['/0123456789abcdef/raw', 'GET']]) {
+    const response = await requestResponse(env, path, method);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error, 'Rate limiter unavailable');
+  }
+});
+
+test('CDN denies DO failures and never retries a failed native check via DO', async () => {
+  const { env } = fixture();
+  const path = '/0123456789abcdef';
+  env.RATE_LIMITER_CDN = { async limit() { throw new Error('native unavailable'); } };
+  assert.equal(await request(env, path, 'GET'), 503);
+  delete env.RATE_LIMITER_CDN;
+  env.RATE_LIMITER_DO.get = () => ({ async fetch() { throw new Error('DO unavailable'); } });
+  assert.equal(await request(env, path, 'GET'), 503);
 });
