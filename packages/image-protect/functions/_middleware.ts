@@ -66,7 +66,7 @@ async function rateLimitResponse(
   windowSec: number,
 ): Promise<Response | null> {
   const result = await checkRateLimit(
-    context.env.RATE_LIMIT_KV,
+    context.env,
     key,
     max,
     windowSec,

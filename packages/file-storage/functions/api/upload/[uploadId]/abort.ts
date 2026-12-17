@@ -1,4 +1,5 @@
-import type { Env, RequestAuth, UploadState } from '../../../../src/types';
+import type { Env, RequestAuth } from '../../../../src/types';
+import { completionLimitKey, missingUpload, readUploadState, saveUploadState, withUploadClaim } from '../../../../src/storage/upload-state';
 import {
   resumeMultipartUpload,
   abortMultipartUpload,
@@ -37,41 +38,41 @@ export const onRequestDelete = async (context: Context): Promise<Response> => {
     }
 
     // Get upload state
-    const stateJson = await context.env.UPLOAD_STATE_KV.get(
-      `upload:${uploadId}`,
-    );
-    if (!stateJson) {
+    const state = await readUploadState(context.env, uploadId);
+    if (!state) {
       return errorResponse('Upload not found', 404, origin, context.env);
     }
-
-    const state = JSON.parse(stateJson) as UploadState;
 
     // Verify API key matches
     if (state.apiKeyId !== auth.apiKeyId) {
       return errorResponse('Unauthorized', 403, origin, context.env);
     }
 
-    // Resume and abort
-    const upload = await resumeMultipartUpload(
-      context.env.FILE_BUCKET,
-      state.fileId,
-      uploadId,
-    );
-
-    await abortMultipartUpload(upload);
-
-    // Delete upload state (best-effort; multipart upload is already aborted)
-    try {
-      await context.env.UPLOAD_STATE_KV.delete(`upload:${uploadId}`);
-    } catch (kvErr) {
-      console.error('Failed to delete upload state after abort:', {
-        uploadId,
-        fileId: state.fileId,
-        error: kvErr instanceof Error ? kvErr.message : String(kvErr),
-      });
+    if (state.status === 'aborted' || state.status === 'rejected') {
+      return jsonResponse({ success: true }, 200, undefined, origin, context.env);
     }
+    const conflict = () => errorResponse('Upload is completing or completed', 409, origin, context.env);
+    if (state.status === 'completed' || state.status === 'completing') return conflict();
 
-    return jsonResponse({ success: true }, 200, undefined, origin, context.env);
+    const bucket = context.env.FILE_BUCKET;
+    const response = await withUploadClaim(bucket, state, async () => {
+      if (await bucket.head(state.fileId)) return conflict();
+      try {
+        const upload = await resumeMultipartUpload(bucket, state.fileId, uploadId);
+        await abortMultipartUpload(upload);
+      } catch (err) {
+        if (missingUpload(err) || await bucket.head(state.fileId)) return conflict();
+        throw err;
+      }
+      await saveUploadState(context.env, { ...state, status: 'aborted' });
+      try {
+        await bucket.delete(completionLimitKey(state.fileId));
+      } catch (err) {
+        console.error('Failed to delete aborted upload completion policy', state.uploadId, err);
+      }
+      return jsonResponse({ success: true }, 200, undefined, origin, context.env);
+    });
+    return response ?? conflict();
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Failed to abort upload';

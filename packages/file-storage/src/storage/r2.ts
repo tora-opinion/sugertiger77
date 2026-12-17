@@ -1,4 +1,5 @@
 import type { FileMetadata } from '../types';
+import { completionLimitKey } from './upload-state';
 
 function buildCustomMetadata(metadata: FileMetadata): Record<string, string> {
   return {
@@ -75,6 +76,11 @@ export async function getFile(
 
 export async function deleteFile(bucket: R2Bucket, id: string): Promise<void> {
   await bucket.delete(id);
+  try {
+    await bucket.delete(completionLimitKey(id));
+  } catch (err) {
+    console.error('Failed to delete multipart completion policy', id, err);
+  }
 }
 
 export async function startMultipartUpload(
@@ -99,33 +105,8 @@ export async function resumeMultipartUpload(
 export async function uploadPart(
   upload: R2MultipartUpload,
   partNumber: number,
-  data: ArrayBuffer,
-): Promise<R2UploadedPart>;
-export async function uploadPart(
-  upload: R2MultipartUpload,
-  partNumber: number,
-  data: ReadableStream<Uint8Array>,
-  options: { contentLength: number },
-): Promise<R2UploadedPart>;
-export async function uploadPart(
-  upload: R2MultipartUpload,
-  partNumber: number,
   data: ArrayBuffer | ReadableStream<Uint8Array>,
-  options?: { contentLength: number },
 ): Promise<R2UploadedPart> {
-  if (data instanceof ReadableStream) {
-    if (!options || typeof options.contentLength !== 'number') {
-      throw new TypeError(
-        'uploadPart requires options.contentLength when data is a ReadableStream',
-      );
-    }
-    // `contentLength` is required by the R2 runtime when uploading a stream,
-    // but is not declared on R2UploadPartOptions in @cloudflare/workers-types
-    // (verified up to 4.20260426.1). Cast is needed until the types catch up.
-    return upload.uploadPart(partNumber, data, {
-      contentLength: options.contentLength,
-    } as R2UploadPartOptions);
-  }
   return upload.uploadPart(partNumber, data);
 }
 

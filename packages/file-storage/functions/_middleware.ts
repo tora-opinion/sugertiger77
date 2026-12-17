@@ -102,52 +102,32 @@ async function rateLimitMiddleware(context: Context): Promise<Response> {
     const url = new URL(context.request.url);
     const cfg = getConfig(context.env);
 
-    // Upload start endpoints: rate limit by API key
-    if (url.pathname === '/api/upload' || url.pathname === '/api/upload/start') {
-      const auth = context.data.auth;
-      if (auth?.apiKeyId) {
-        const result = await checkRateLimit(
-          context.env,
-          `upload:${auth.apiKeyId}`,
-          cfg.rateLimits.upload.max,
-          cfg.rateLimits.upload.windowSec,
-          'upload',
-        );
-        if (!result.allowed) {
-          return errorResponse(
-            'Rate limit exceeded',
-            429,
-            context.request.headers.get('origin'),
-            context.env,
-          );
-        }
-      }
+    // Upload starts and part PUTs have independent per-key budgets.
+    const isPart = context.request.method === 'PUT' &&
+      /^\/api\/upload\/[^/]+\/part\/[^/]+\/?$/.test(url.pathname);
+    let limiter: 'part' | 'upload' | 'cdn';
+    let identity: string;
+    if (isPart || url.pathname === '/api/upload' || url.pathname === '/api/upload/start') {
+      const apiKeyId = context.data.auth?.apiKeyId;
+      if (!apiKeyId) return context.next();
+      limiter = isPart ? 'part' : 'upload';
+      identity = apiKeyId;
+    } else if (url.pathname.startsWith('/cdn/') || CDN_PATH_PATTERN.test(url.pathname)) {
+      limiter = 'cdn';
+      identity = context.request.headers.get('cf-connecting-ip') || 'unknown';
+    } else {
+      return context.next();
     }
 
-    // CDN endpoints: rate limit by IP (/{id} と /{id}/raw 両パターン)
-    if (url.pathname.startsWith('/cdn/') || CDN_PATH_PATTERN.test(url.pathname)) {
-      const ip = context.request.headers.get('cf-connecting-ip') || 'unknown';
-      const result = await checkRateLimit(
-        context.env,
-        `cdn:${ip}`,
-        cfg.rateLimits.cdn.max,
-        cfg.rateLimits.cdn.windowSec,
-        'cdn',
-      );
-      if (!result.allowed) {
-        return errorResponse(
-          'Rate limit exceeded',
-          429,
-          context.request.headers.get('origin'),
-          context.env,
-        );
-      }
-    }
-
+    const { max, windowSec } = cfg.rateLimits[limiter];
+    const result = await checkRateLimit(context.env, limiter + ':' + identity, max, windowSec, limiter);
+    const origin = context.request.headers.get('origin');
+    if (result.unavailable) return errorResponse('Rate limiter unavailable', 503, origin, context.env);
+    if (!result.allowed) return errorResponse('Rate limit exceeded', 429, origin, context.env);
     return context.next();
   } catch (err) {
     console.error('rateLimitMiddleware error:', err);
-    return context.next();
+    return errorResponse('Rate limiter unavailable', 503, context.request.headers.get('origin'), context.env);
   }
 }
 

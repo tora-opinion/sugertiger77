@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "wrangler pages dev public --r2 IMAGE_BUCKET --kv RATE_LIMIT_KV",
+    "dev": "wrangler pages dev public --r2 IMAGE_BUCKET",
     "deploy": "wrangler pages deploy public --project-name image-protect --commit-dirty=true",
     "typecheck": "tsc --noEmit"
   },

@@ -1,6 +1,6 @@
 export interface Env {
   IMAGE_BUCKET: R2Bucket;
-  RATE_LIMIT_KV: KVNamespace;
+  RATE_LIMITER_DO?: DurableObjectNamespace;
   ADMIN_PASSWORD_HASH: string;
   SIGNING_SECRET: string;
   MAX_FILE_SIZE: string;
@@ -22,11 +22,6 @@ export interface ImageMetadata {
 export interface AuthSession {
   authenticated: boolean;
   expiresAt: number;
-}
-
-export interface RateLimitEntry {
-  count: number;
-  resetAt: number;
 }
 
 export interface UploadResponse {

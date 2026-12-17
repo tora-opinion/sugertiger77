@@ -5,6 +5,15 @@ import {
 } from '../../../../src/storage/r2';
 import { getConfig } from '../../../../src/config';
 import {
+  missingUpload,
+  completionLimitKey,
+  readCompletionMaxFileSize,
+  readUploadState,
+  saveCompletionMaxFileSize,
+  saveUploadState,
+  withUploadClaim,
+} from '../../../../src/storage/upload-state';
+import {
   jsonResponse,
   errorResponse,
   optionsResponse,
@@ -43,9 +52,10 @@ async function deleteObjectWithRetry(
   for (let attempt = 1; attempt <= MAX_DELETE_RETRIES; attempt += 1) {
     try {
       await env.FILE_BUCKET.delete(fileId);
+      await env.FILE_BUCKET.delete(completionLimitKey(fileId));
       return;
     } catch (delErr) {
-      console.error('Failed to delete oversized object (retryable leak):', {
+      console.error('Failed to delete invalid-size object (retryable leak):', {
         fileId,
         uploadId,
         size,
@@ -148,115 +158,25 @@ export const onRequestPost = async (context: Context): Promise<Response> => {
     }
 
     // Get upload state
-    const stateJson = await context.env.UPLOAD_STATE_KV.get(
-      `upload:${uploadId}`,
-    );
-    if (!stateJson) {
+    const state = await readUploadState(context.env, uploadId);
+    if (!state) {
       return errorResponse('Upload not found', 404, origin, context.env);
     }
-
-    const state = JSON.parse(stateJson) as UploadState;
 
     // Verify API key matches
     if (state.apiKeyId !== auth.apiKeyId) {
       return errorResponse('Unauthorized', 403, origin, context.env);
     }
 
-    let rawBody: unknown;
-    try {
-      rawBody = await context.request.json();
-    } catch {
-      return errorResponse('Invalid request body', 400, origin, context.env);
+    if (state.status === 'completed' && state.result) {
+      return jsonResponse(state.result, 200, undefined, origin, context.env);
+    }
+    if (state.status === 'rejected' && state.sizeError) {
+      return errorResponse(state.sizeError, state.sizeStatus ?? 413, origin, context.env);
     }
 
-    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
-      return errorResponse('Invalid request body', 400, origin, context.env);
-    }
-
-    const body = rawBody as CompleteRequest;
-    const validatedParts = validateParts(body.parts);
-    if (!validatedParts.ok) {
-      return errorResponse(validatedParts.message, 400, origin, context.env);
-    }
-
-    const cfg = getConfig(context.env);
-
-    // Resume and complete
-    const upload = await resumeMultipartUpload(
-      context.env.FILE_BUCKET,
-      state.fileId,
-      uploadId,
-    );
-
-    await completeMultipartUpload(upload, validatedParts.parts);
-
-    const completedObject = await context.env.FILE_BUCKET.head(state.fileId);
-    if (!completedObject) {
-      return errorResponse('Failed to verify uploaded object', 500, origin, context.env);
-    }
-
-    if (completedObject.size > cfg.maxFileSize) {
-      let initialDeleteOk = false;
-      try {
-        await context.env.FILE_BUCKET.delete(state.fileId);
-        initialDeleteOk = true;
-      } catch (delErr) {
-        console.error('Initial delete of oversized object failed; scheduling retries:', {
-          fileId: state.fileId,
-          uploadId,
-          size: completedObject.size,
-          maxFileSize: cfg.maxFileSize,
-          error: delErr instanceof Error ? delErr.message : String(delErr),
-        });
-      }
-      if (!initialDeleteOk) {
-        context.waitUntil(
-          deleteObjectWithRetry(
-            context.env,
-            state.fileId,
-            uploadId,
-            completedObject.size,
-            cfg.maxFileSize,
-          ),
-        );
-      }
-      try {
-        await context.env.UPLOAD_STATE_KV.delete(`upload:${uploadId}`);
-      } catch (kvErr) {
-        console.error('Failed to delete upload state after size violation:', {
-          uploadId,
-          error: kvErr instanceof Error ? kvErr.message : String(kvErr),
-        });
-      }
-      return errorResponse('Uploaded size exceeds MAX_FILE_SIZE', 413, origin, context.env);
-    }
-
-    // Delete upload state (best-effort; object is already persisted)
-    try {
-      await context.env.UPLOAD_STATE_KV.delete(`upload:${uploadId}`);
-    } catch (kvErr) {
-      console.error('Failed to delete upload state after success:', {
-        uploadId,
-        fileId: state.fileId,
-        error: kvErr instanceof Error ? kvErr.message : String(kvErr),
-      });
-    }
-
-    const cdnHost = context.env.CDN_HOST || 'cdn.sugertiger77.com';
-    const cdnUrl = `https://${cdnHost}/${state.fileId}`;
-
-    return jsonResponse(
-      {
-        success: true,
-        id: state.fileId,
-        cdnUrl,
-        deleteToken: state.deleteToken,
-      },
-      200,
-      undefined,
-      origin,
-      context.env,
-    );
+    const response = await withUploadClaim(context.env.FILE_BUCKET, state, () => complete(context, state));
+    return response ?? errorResponse('Upload completion in progress', 409, origin, context.env);
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Failed to complete upload';
@@ -264,3 +184,166 @@ export const onRequestPost = async (context: Context): Promise<Response> => {
     return errorResponse(message, 500, origin, context.env);
   }
 };
+
+// A rejected object's bytes are removed. Keep the reason separately so an
+// edge with a cached KV miss can still replay the error after deletion.
+function rejectionKey(state: UploadState): string {
+  return `_multipart/rejections/${state.fileId}/${state.uploadId}`;
+}
+
+async function complete(context: Context, state: UploadState): Promise<Response> {
+  const origin = context.request.headers.get('origin');
+  const { uploadId } = state;
+  const bucket = context.env.FILE_BUCKET;
+  const rejection = await bucket.head(rejectionKey(state));
+  if (rejection?.customMetadata?.message) {
+    const { message, status } = rejection.customMetadata;
+    return errorResponse(message, status === '409' ? 409 : 413, origin, context.env);
+  }
+
+  const completionMaxFileSize = await readCompletionMaxFileSize(bucket, state);
+
+  // Check after acquiring the claim, even when KV still shows uploading.
+  const existing = await bucket.head(state.fileId);
+  if (existing) return finalize(context, state, existing, 'recovered', completionMaxFileSize);
+  if (state.status === 'completing') {
+    return errorResponse('Upload completion in progress', 409, origin, context.env);
+  }
+  if (state.status === 'aborted') {
+    return state.sizeError
+      ? errorResponse(state.sizeError, 413, origin, context.env)
+      : errorResponse('Upload aborted', 409, origin, context.env);
+  }
+
+  let rawBody: unknown;
+  try {
+    rawBody = await context.request.json();
+  } catch {
+    return errorResponse('Invalid request body', 400, origin, context.env);
+  }
+
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return errorResponse('Invalid request body', 400, origin, context.env);
+  }
+
+  const body = rawBody as CompleteRequest;
+  const validatedParts = validateParts(body.parts);
+  if (!validatedParts.ok) {
+    return errorResponse(validatedParts.message, 400, origin, context.env);
+  }
+
+  const parts = validatedParts.parts;
+  if (state.partSize && (parts.length !== Math.ceil(state.size / state.partSize) ||
+      parts.some((part, index) => part.partNumber !== index + 1))) {
+    return errorResponse('Parts do not match the upload layout', 400, origin, context.env);
+  }
+
+  // Freeze the size limit before the R2 commit. If R2 commits but a later HEAD
+  // fails, a retry must apply the same limit instead of treating the object as
+  // an older, already-validated completion.
+  const effectiveCompletionMaxFileSize = completionMaxFileSize ??
+    await saveCompletionMaxFileSize(bucket, state, getConfig(context.env).maxFileSize);
+  if (effectiveCompletionMaxFileSize === null) {
+    return errorResponse('Upload completion unavailable', 503, origin, context.env);
+  }
+
+  try {
+    const upload = await resumeMultipartUpload(bucket, state.fileId, uploadId);
+    await completeMultipartUpload(upload, parts);
+  } catch (err) {
+    // R2 may have committed despite a lost response. Never write uploading
+    // over a competing abort, even when no object is visible.
+    const object = await bucket.head(state.fileId);
+    // The initial HEAD was empty under our claim. A lost response to this
+    // request's commit still needs the new-upload size check. If R2 says the
+    // session was already consumed, recover the other caller's result.
+    if (object) return finalize(context, state, object, missingUpload(err) ? 'recovered' : 'new', effectiveCompletionMaxFileSize);
+    if (missingUpload(err)) {
+      return errorResponse('Upload no longer active', 409, origin, context.env);
+    }
+    const latest = await readUploadState(context.env, uploadId);
+    if (latest?.sizeError) {
+      return errorResponse(latest.sizeError, latest.sizeStatus ?? 413, origin, context.env);
+    }
+    if (latest?.status === 'aborted') {
+      return errorResponse('Upload no longer active', 409, origin, context.env);
+    }
+    throw err;
+  }
+  const object = await bucket.head(state.fileId);
+  if (!object) return errorResponse('Upload no longer active', 409, origin, context.env);
+  return finalize(context, state, object, 'new', effectiveCompletionMaxFileSize);
+}
+
+async function finalize(
+  context: Context,
+  state: UploadState,
+  completedObject: R2Object,
+  source: 'new' | 'recovered',
+  completionMaxFileSize: number | null,
+): Promise<Response> {
+  const origin = context.request.headers.get('origin');
+  const { uploadId } = state;
+  const cfg = getConfig(context.env);
+  const meta = completedObject.customMetadata;
+  if (meta?.id !== state.fileId || meta.apiKeyId !== state.apiKeyId ||
+      meta.deleteToken !== state.deleteToken || meta.size !== String(state.size)) {
+    return errorResponse('Object does not match upload', 409, origin, context.env);
+  }
+
+  // R2 stores the first completion attempt's limit with strong consistency.
+  // Legacy recovered objects without a marker keep the old grandfathering behavior.
+  const maxFileSize = completionMaxFileSize ?? (source === 'new' ? cfg.maxFileSize : null);
+  const overLimit = maxFileSize !== null && completedObject.size > maxFileSize;
+  if (overLimit || completedObject.size !== state.size) {
+    const sizeStatus = !overLimit && completedObject.size < state.size ? 409 : 413;
+    const sizeError = overLimit
+      ? 'Uploaded size exceeds MAX_FILE_SIZE'
+      : sizeStatus === 409 ? 'Object size does not match upload' : 'Uploaded size exceeds declared size';
+    const rejected: UploadState = { ...state, status: 'rejected', sizeError, sizeStatus };
+    const saved = await saveUploadState(context.env, rejected);
+    try {
+      await context.env.FILE_BUCKET.put(rejectionKey(state), '', {
+        customMetadata: { message: sizeError, status: String(sizeStatus) },
+      });
+    } catch (err) {
+      console.error('Failed to persist multipart rejection in R2', err);
+      if (!saved) {
+        await waitMs(1000);
+        await saveUploadState(context.env, rejected);
+      }
+    }
+    try {
+      await context.env.FILE_BUCKET.delete(state.fileId);
+      await context.env.FILE_BUCKET.delete(completionLimitKey(state.fileId));
+    } catch (delErr) {
+      console.error('Initial delete of invalid-size object failed; scheduling retries:', {
+        fileId: state.fileId,
+        uploadId,
+        size: completedObject.size,
+        maxFileSize: cfg.maxFileSize,
+        error: delErr instanceof Error ? delErr.message : String(delErr),
+      });
+      context.waitUntil(
+        deleteObjectWithRetry(
+          context.env,
+          state.fileId,
+          uploadId,
+          completedObject.size,
+          cfg.maxFileSize,
+        ),
+      );
+    }
+    return errorResponse(sizeError, sizeStatus, origin, context.env);
+  }
+
+  const cdnHost = context.env.CDN_HOST || 'cdn.sugertiger77.com';
+  const result = {
+    success: true as const,
+    id: state.fileId,
+    cdnUrl: `https://${cdnHost}/${state.fileId}`,
+    deleteToken: state.deleteToken,
+  };
+  await saveUploadState(context.env, { ...state, status: 'completed', result });
+  return jsonResponse(result, 200, undefined, origin, context.env);
+}

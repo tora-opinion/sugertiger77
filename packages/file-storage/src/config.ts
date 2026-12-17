@@ -4,6 +4,7 @@ export const config = {
   smallFileThreshold: 10 * 1024 * 1024, // 10MB
   rateLimits: {
     upload: { max: 100, windowSec: 60 },
+    part: { max: 600, windowSec: 60 },
     cdn: { max: 200, windowSec: 60 },
   },
   corsOrigins: [
@@ -17,6 +18,7 @@ export function getConfig(env: {
   MAX_FILE_SIZE?: string;
   PART_SIZE?: string;
   RATE_LIMIT_UPLOAD?: string;
+  RATE_LIMIT_PART?: string;
   RATE_LIMIT_CDN?: string;
   CDN_HOST?: string;
   UPLOAD_HOST?: string;
@@ -31,6 +33,10 @@ export function getConfig(env: {
       upload: {
         max: Number(env.RATE_LIMIT_UPLOAD) || config.rateLimits.upload.max,
         windowSec: 60,
+      },
+      part: {
+        max: Number(env.RATE_LIMIT_PART) || config.rateLimits.part.max,
+        windowSec: config.rateLimits.part.windowSec,
       },
       cdn: {
         max: Number(env.RATE_LIMIT_CDN) || config.rateLimits.cdn.max,
