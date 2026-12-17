@@ -2,12 +2,14 @@ export interface Env {
   FILE_BUCKET: R2Bucket;
   RATE_LIMIT_KV: KVNamespace;
   RATE_LIMITER_UPLOAD?: RateLimit;
+  RATE_LIMITER_PART?: RateLimit;
   RATE_LIMITER_CDN?: RateLimit;
   API_KEYS_KV: KVNamespace;
   UPLOAD_STATE_KV: KVNamespace;
   MAX_FILE_SIZE: string;
   PART_SIZE: string;
   RATE_LIMIT_UPLOAD: string;
+  RATE_LIMIT_PART?: string;
   RATE_LIMIT_CDN: string;
   CDN_HOST?: string;
   UPLOAD_HOST?: string;
@@ -29,6 +31,9 @@ export interface RateLimitEntry {
 }
 
 export interface UploadState {
+  partSize?: number;
+  status?: 'uploading' | 'aborted';
+  sizeError?: string;
   fileId: string;
   uploadId: string;
   filename: string;

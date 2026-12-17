@@ -28,18 +28,20 @@ binding = "UPLOAD_STATE_KV"
 id = "ea03db0e3c76489ca237cbaf8b0c6225"
 preview_id = "REPLACE_WITH_UPLOAD_STATE_KV_PREVIEW_ID"
 
-# Rate Limiter bindings (RATE_LIMITER_UPLOAD / RATE_LIMITER_CDN) は
+# Rate Limiter bindings (RATE_LIMITER_UPLOAD / RATE_LIMITER_CDN / RATE_LIMITER_PART) は
 # Pages の wrangler.toml では設定できないため、Cloudflare ダッシュボードの
 # Pages プロジェクト → Settings → Functions → Bindings → Rate Limiting で
 # 以下の binding を追加してください:
 #   - RATE_LIMITER_UPLOAD : namespace 1001, limit 20 / 60s
 #   - RATE_LIMITER_CDN    : namespace 1002, limit 200 / 60s
+#   - RATE_LIMITER_PART   : namespace 1003, limit 600 / 60s
 # binding が未設定でも src/protection/rate-limiter.ts が KV フォールバックで動作します。
 
 [vars]
 MAX_FILE_SIZE = "1073741824"   # 1GB
 PART_SIZE = "8388608"          # 8MB (マルチパート分割サイズ)
 RATE_LIMIT_UPLOAD = "100"      # アップロード: 100回/分
+RATE_LIMIT_PART = "600"        # パートPUT: APIキーごとに600回/分 (KV使用時)
 RATE_LIMIT_CDN = "200"         # CDN配信: 200回/分
 CDN_HOST = "cdn.sugertiger77.com"
 UPLOAD_HOST = "up.sugertiger77.com"

@@ -1,5 +1,5 @@
 import type { Env, RequestAuth, UploadState } from '../../../../../src/types';
-import { resumeMultipartUpload, uploadPart } from '../../../../../src/storage/r2';
+import { abortMultipartUpload, resumeMultipartUpload, uploadPart } from '../../../../../src/storage/r2';
 import { getConfig } from '../../../../../src/config';
 import {
   jsonResponse,
@@ -15,7 +15,48 @@ interface Context {
   data: Record<string, unknown> & { auth?: RequestAuth };
 }
 
-const PART_SIZE_MARGIN_BYTES = 1024 * 1024; // 1MB
+// Verify the actual length before sending anything to R2. Never buffer more
+// than the server-defined slot, even if Content-Length understates the body.
+async function readPart(body: ReadableStream<Uint8Array>, expected: number) {
+  const reader = body.getReader();
+  const buffer = new ArrayBuffer(expected);
+  const bytes = new Uint8Array(buffer);
+  let offset = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return offset === expected ? buffer : 'short';
+      if (offset + value.byteLength > expected) {
+        void reader.cancel().catch(() => {});
+        return 'oversized';
+      }
+      bytes.set(value, offset);
+      offset += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function rejectSize(env: Env, state: UploadState, origin: string | null) {
+  const sizeError = 'Part exceeds the allowed part or file size';
+  try {
+    await env.UPLOAD_STATE_KV.put(
+      `upload:${state.uploadId}`,
+      JSON.stringify({ ...state, status: 'aborted', sizeError }),
+      { expirationTtl: 86400 },
+    );
+  } catch (err) {
+    console.error('Failed to record part size violation', err);
+  }
+  try {
+    const upload = await resumeMultipartUpload(env.FILE_BUCKET, state.fileId, state.uploadId);
+    await abortMultipartUpload(upload);
+  } catch (err) {
+    console.error('Failed to abort oversized upload', err);
+  }
+  return errorResponse(sizeError, 413, origin, env);
+}
 
 export const onRequestOptions = (context: Context): Response => {
   return optionsResponse(context.request.headers.get('origin'), context.env);
@@ -52,8 +93,10 @@ export const onRequestPut = async (context: Context): Promise<Response> => {
       return errorResponse('Unauthorized', 403, origin, context.env);
     }
 
-    const cfg = getConfig(context.env);
-    const maxPartSize = cfg.partSize + PART_SIZE_MARGIN_BYTES;
+    if (state.sizeError) return errorResponse(state.sizeError, 413, origin, context.env);
+    if (state.status && state.status !== 'uploading') {
+      return errorResponse('Upload is no longer active', 409, origin, context.env);
+    }
 
     const contentLengthHeader = context.request.headers.get('content-length');
     if (contentLengthHeader === null) {
@@ -73,28 +116,40 @@ export const onRequestPut = async (context: Context): Promise<Response> => {
         context.env,
       );
     }
-    if (contentLength > maxPartSize) {
-      return errorResponse(
-        `Part size exceeds allowed limit (${maxPartSize} bytes).`,
-        413,
-        origin,
-        context.env,
-      );
+    // Fixed disjoint slots make the limit independent of KV visibility and
+    // arrival order. Older uploads did not persist the negotiated part size.
+    const cfg = getConfig(context.env);
+    const partSize = state.partSize ?? cfg.partSize;
+    const start = (partNum - 1) * partSize;
+    const endOffset = start + contentLength;
+    const expected = Math.min(partSize, state.size - start);
+    if (contentLength > cfg.partSize || contentLength > expected || endOffset > cfg.maxFileSize) {
+      return rejectSize(context.env, state, origin);
+    }
+    if (contentLength !== expected) {
+      return errorResponse('Invalid part length', 400, origin, context.env);
+    }
+    const data = await readPart(context.request.body, expected);
+    if (data === 'oversized') return rejectSize(context.env, state, origin);
+    if (data === 'short') {
+      return errorResponse('Incomplete part body', 400, origin, context.env);
     }
 
-    // Resume and upload part (stream body directly to R2 to avoid double-buffering)
     const upload = await resumeMultipartUpload(
       context.env.FILE_BUCKET,
       state.fileId,
       uploadId,
     );
 
-    const uploadedPart = await uploadPart(
-      upload,
-      partNum,
-      context.request.body,
-      { contentLength },
-    );
+    const uploadedPart = await uploadPart(upload, partNum, data);
+
+    // Summing these unique slots gives the uploaded bytes. Retrying the
+    // same number cannot add bytes or overwrite a different part's record.
+    const key = `part:${uploadId}:${partNum}`;
+    const kv = context.env.UPLOAD_STATE_KV;
+    if (!(await kv.get(key))) {
+      await kv.put(key, JSON.stringify({ size: contentLength, endOffset }), { expirationTtl: 86400 });
+    }
 
     return jsonResponse(
       {

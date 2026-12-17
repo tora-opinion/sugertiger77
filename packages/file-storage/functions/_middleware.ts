@@ -102,16 +102,19 @@ async function rateLimitMiddleware(context: Context): Promise<Response> {
     const url = new URL(context.request.url);
     const cfg = getConfig(context.env);
 
-    // Upload start endpoints: rate limit by API key
-    if (url.pathname === '/api/upload' || url.pathname === '/api/upload/start') {
+    // Upload starts and part PUTs have independent per-key budgets.
+    const isPart = context.request.method === 'PUT' &&
+      /^\/api\/upload\/[^/]+\/part\/[^/]+\/?$/.test(url.pathname);
+    if (isPart || url.pathname === '/api/upload' || url.pathname === '/api/upload/start') {
       const auth = context.data.auth;
       if (auth?.apiKeyId) {
+        const limiter = isPart ? 'part' : 'upload';
         const result = await checkRateLimit(
           context.env,
-          `upload:${auth.apiKeyId}`,
-          cfg.rateLimits.upload.max,
-          cfg.rateLimits.upload.windowSec,
-          'upload',
+          `${limiter}:${auth.apiKeyId}`,
+          cfg.rateLimits[limiter].max,
+          cfg.rateLimits[limiter].windowSec,
+          limiter,
         );
         if (!result.allowed) {
           return errorResponse(

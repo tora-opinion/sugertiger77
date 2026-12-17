@@ -1,6 +1,6 @@
 import type { Env, RateLimitEntry } from '../types';
 
-type LimiterName = 'upload' | 'cdn';
+type LimiterName = 'upload' | 'part' | 'cdn';
 
 export async function checkRateLimit(
   env: Env,
@@ -10,8 +10,11 @@ export async function checkRateLimit(
   limiterName: LimiterName,
 ): Promise<{ allowed: boolean; remaining: number; resetAt: number }> {
   try {
-    const rateLimiter =
-      limiterName === 'upload' ? env.RATE_LIMITER_UPLOAD : env.RATE_LIMITER_CDN;
+    const rateLimiter = {
+      upload: env.RATE_LIMITER_UPLOAD,
+      part: env.RATE_LIMITER_PART,
+      cdn: env.RATE_LIMITER_CDN,
+    }[limiterName];
     if (rateLimiter) {
       const result = await rateLimiter.limit({ key });
       return {

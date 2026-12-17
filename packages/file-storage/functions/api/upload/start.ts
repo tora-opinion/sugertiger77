@@ -106,6 +106,8 @@ export const onRequestPost = async (context: Context): Promise<Response> => {
 
     // Store upload state in KV
     const uploadState: UploadState = {
+      status: 'uploading',
+      partSize: cfg.partSize,
       fileId,
       uploadId: upload.uploadId,
       filename: body.filename,
