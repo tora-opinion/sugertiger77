@@ -1306,7 +1306,7 @@ describe('billing AI add-on', () => {
       expect((await toggle(false)).status).toBe(200);
       const disabled = await fixture.stripe.subscriptions.retrieve('sub_123');
       const saved = disabled && typeof disabled === 'object' && 'metadata' in disabled
-        ? disabled.metadata
+        ? disabled.metadata as Record<string, unknown>
         : null;
       const history = saved && typeof saved === 'object' && typeof saved.aiPriceIds === 'string'
         ? saved.aiPriceIds.split(',').sort()
