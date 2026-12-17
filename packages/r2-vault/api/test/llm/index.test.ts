@@ -1356,9 +1356,6 @@ describe('LLM upstream failure handling', () => {
 
   it.each([
     ['incomplete status', { status: 'incomplete', output: [] }],
-    ['incomplete status with valid usage', {
-      status: 'incomplete', output: [], usage: { input_tokens: 123, output_tokens: 45, total_tokens: 168 },
-    }],
     ['refusal content', { status: 'completed', output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'no' }] }] }],
     ['non-JSON output text', { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: '{not-json' }] }] }],
     ['invalid result schema', { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: '{"results":null}' }] }] }],
@@ -1375,6 +1372,24 @@ describe('LLM upstream failure handling', () => {
       expect(warning.mock.calls).toEqual([['llm_upstream_invalid_response']]);
     } finally {
       warning.mockRestore();
+    }
+  });
+
+  it('counts verified usage from an incomplete response before returning 503', async () => {
+    const cache = new MemoryCacheStore();
+    const upstream = makeFetch(() => responseWithBody({
+      status: 'incomplete', output: [],
+      usage: { input_tokens: 123, output_tokens: 45, total_tokens: 168 },
+    }));
+    const { sqlite, classify, readUsage } = sqliteLlm({ fetch: upstream.fetch, cacheStore: cache });
+    try {
+      expect((await classify()).status).toBe(503);
+      expect(readUsage()).toEqual([{
+        month_key: MONTH_KEY, monthly_cost_microusd: 35, minute_key: MINUTE_KEY, minute_count: 1,
+      }]);
+      expect(cache.putCalls).toBe(0);
+    } finally {
+      sqlite.close();
     }
   });
 

@@ -79,9 +79,10 @@ Billing credits、過払い、税込 Price とクーポンの組み合わせは�
 - `STRIPE_PRICE_AI` には本体 3 種と `STRIPE_LEGACY_PRICE_MAP` のどの Price とも異なる月額 Price ID を指定します。
 - Stripe の Price（本体 3 種と AI）は、円・月額・**税込（`tax_behavior: inclusive`）**で作ってください。AI の予算は支払われた円（税込）から計算し、採算ガードも税込価格を前提にしています。
 - 運用には r2-vault 専用の Stripe アカウントを使ってください。r2-vault は分割払いを使いません。
-- Stripe ダッシュボードで Webhook の購読イベントに `invoice.paid` と `invoice_payment.paid` を登録し、両イベントの配信失敗を監視してください。
+- Stripe ダッシュボードで Webhook の購読イベントに `invoice.paid`、`invoice_payment.paid`、`charge.refunded`、`charge.dispute.created`、`charge.dispute.closed`、`charge.dispute.funds_withdrawn`、`charge.dispute.funds_reinstated` を登録し、これらすべての配信失敗を監視してください。返金・異議申し立てイベントを購読しない場合、その後も AI 予算が残ることがあります。
   支払い一覧への反映待ちで自動再送が尽きた場合は、請求書が支払い済みで該当の支払いが一覧に反映されたことを確認し、ダッシュボードの失敗イベントから **Resend** を実行してください。
   同じイベントが請求書と支払いを取り直し、付与条件を満たす額を台帳に反映します。処理済みのイベント ID は再送時に処理を省略します。
+  返金・異議申し立てイベントの配信が失敗した場合も、原因を直してから Stripe ダッシュボードの失敗イベントを **Resend** してください。再計算に失敗したイベントは 500 を返し、処理済みとして記録しません。
   ダッシュボードから手動再送できるのはイベント作成から 15 日以内です。[Stripe の Webhook 再送手順](https://docs.stripe.com/webhooks#manual-retries)
 - AI の販売用 Price を切り替えたら、旧 Price ID を `STRIPE_LEGACY_PRICE_AI`（カンマ区切り）に残してください。既存契約者の AI アイテムを識別して、解約時に請求が残らないようにするためです。
   空欄でも本体の決済・契約同期は動作します。空欄の間、Webhook は AI の契約状態を維持し、契約終了時に解除します。

@@ -307,6 +307,13 @@ export function createLlmHandler(deps: LlmHandlerDeps) {
       return errorResponse('internal', 'Classification unavailable', 503);
     }
 
+    if (upstream.results === null) {
+      // Failed classifications still consume any usage the provider verified.
+      // When usage is absent or invalid, release the reservation as before.
+      await settleReservation(upstream.actualCostMicroUsd ?? 0);
+      return errorResponse('internal', 'Classification unavailable', 503);
+    }
+
     const { actualCostMicroUsd } = upstream;
     if (actualCostMicroUsd !== null && actualCostMicroUsd !== reservationCostMicroUsd) {
       await settleReservation(actualCostMicroUsd);
@@ -690,7 +697,7 @@ function calculateCostMicroUsd(inputTokens: number, outputTokens: number, model:
 }
 
 interface UpstreamClassification {
-  results: ValidatedModelResult[];
+  results: ValidatedModelResult[] | null;
   actualCostMicroUsd: number | null;
 }
 
@@ -737,7 +744,7 @@ async function classifyWithOpenAI(
     );
     if (parsed === null) {
       console.warn('llm_upstream_invalid_response');
-      return null;
+      return { results: null, actualCostMicroUsd };
     }
     return { results: parsed, actualCostMicroUsd };
   } catch {

@@ -1230,7 +1230,7 @@ describe('billing AI add-on', () => {
     });
 
     async function granted(payments = [payment], total = 300) {
-      const { fixture, sqlite, toggle, deliverWebhook } = setup();
+      const { fixture, sqlite, env, toggle, deliverWebhook } = setup();
       expect((await toggle(true)).status).toBe(200);
       const invoice = invoiceObject(TEST_CUSTOMER_ID, 'sub_123', [
         invoiceLine('li_ai', 'price_ai', 300, 1_800_000_000),
@@ -1257,7 +1257,7 @@ describe('billing AI add-on', () => {
         fixture.setEvent(webhookEvent(type, object, id, 10, '2026-11-18.endive'));
         return (await deliverWebhook()).status;
       }
-      return { fixture, sqlite, invoice, liveCharge, charges, disputes, expectBudget, signal, deliverWebhook };
+      return { fixture, sqlite, env, toggle, invoice, liveCharge, charges, disputes, expectBudget, signal, deliverWebhook };
     }
 
     it('zeros the ledger and grant on a full refund, even for a reopened invoice, and deduplicates', async () => {
@@ -1275,6 +1275,19 @@ describe('billing AI add-on', () => {
       ]);
       expect(sqlite.prepare("SELECT customer_id FROM stripe_events WHERE id = 'evt_refund'").get())
         .toEqual({ customer_id: null });
+    });
+
+    it('reconciles refunds after sales stop and the AI option is removed', async () => {
+      const { fixture, env, toggle, liveCharge, expectBudget, signal } = await granted();
+      delete env.STRIPE_PRICE_AI;
+      expect((await toggle(false)).status).toBe(200);
+      expect(await fixture.stripe.subscriptions.retrieve('sub_123')).toMatchObject({
+        metadata: { aiPriceId: 'price_ai', aiPriceIds: 'price_ai' },
+      });
+
+      liveCharge.amount_refunded = 300;
+      expect(await signal()).toBe(200);
+      expectBudget(0);
     });
 
     it('keeps the partial refund when a later invoice payment signal arrives', async () => {
@@ -2324,7 +2337,7 @@ describe('billing AI add-on', () => {
     ]);
     expect(stored()?.ai_addon).toBe(0);
     const removed = await fixture.stripe.subscriptions.retrieve('sub_123');
-    expect(removed).not.toHaveProperty('metadata.aiPriceId');
+    expect(removed).toMatchObject({ metadata: { aiPriceId: 'price_ai_v1', aiPriceIds: 'price_ai_v1' } });
     expect(removed).toMatchObject({ items: { data: [{ price: { id: 'price_plus' } }] } });
 
     // A delayed webhook must reconcile even a stale local grant against the latest items.
@@ -2333,9 +2346,33 @@ describe('billing AI add-on', () => {
     expect(stored()).toMatchObject({ plan: 'plus', ai_addon: 0 });
     expect((await toggle(true)).status).toBe(200);
     expect(await fixture.stripe.subscriptions.retrieve('sub_123')).toMatchObject({
-      metadata: { aiPriceId: 'price_ai_v2' },
+      metadata: { aiPriceId: 'price_ai_v2', aiPriceIds: 'price_ai_v1,price_ai_v2' },
       items: { data: [{ price: { id: 'price_plus' } }, { price: { id: 'price_ai_v2' } }] },
     });
+  });
+
+  it('retains configured legacy AI Prices when a subscription has no saved price history', async () => {
+    const { env, fixture, toggle, update } = setup();
+    env.STRIPE_PRICE_AI = 'price_ai_v2';
+    env.STRIPE_LEGACY_PRICE_AI = 'price_ai_v0,price_ai_v1';
+    fixture.setSubscription('sub_123', {
+      ...subscriptionObject(TEST_CUSTOMER_ID, 'active', 'price_plus'),
+      metadata: {},
+    });
+
+    expect((await toggle(true)).status).toBe(200);
+    const metadata = update.mock.calls[0][1].metadata;
+    expect(metadata).toMatchObject({ aiPriceId: 'price_ai_v2' });
+    expect(metadata?.aiPriceIds.split(',').sort()).toEqual([
+      'price_ai_v0', 'price_ai_v1', 'price_ai_v2',
+    ]);
+
+    delete env.STRIPE_LEGACY_PRICE_AI;
+    expect((await toggle(false)).status).toBe(200);
+    const disabledMetadata = update.mock.calls[1][1].metadata;
+    expect(disabledMetadata?.aiPriceIds.split(',').sort()).toEqual([
+      'price_ai_v0', 'price_ai_v1', 'price_ai_v2',
+    ]);
   });
 
   it.each(['price_ai_v2', undefined])('reconciles an existing AI item without adding a second one with sale Price %j', async (salePrice) => {

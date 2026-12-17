@@ -1169,6 +1169,14 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
             if (!isNonEmptyString(id)) throw new Error('missing AI subscription item id');
             return { id, deleted: true };
           });
+      const rememberedAiPriceIds = new Set(current.savedAiPriceIds);
+      for (const configuredPrice of prices.aiPriceIds) rememberedAiPriceIds.add(configuredPrice);
+      for (const item of current.aiItems) rememberedAiPriceIds.add(priceIdFromItem(item));
+      if (price) rememberedAiPriceIds.add(price);
+      const retainedAiPriceIds = [...rememberedAiPriceIds].join(',');
+      if (retainedAiPriceIds.length > 500) {
+        return apiError(409, 'invalid_request', 'Too many historical AI Prices to update the subscription');
+      }
       // Leave room for the 60s request and its retry even if the lookup was slow.
       const ready = await env.DB.prepare(`SELECT 1 AS ready FROM users WHERE ${ADDON_WRITE_CONDITION}`)
         .bind(...guard, Date.now() + BILLING_LEASE_MS / 2).first();
@@ -1182,7 +1190,10 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
           // refunds or credits the unused remainder.
           proration_behavior: enabled ? 'always_invoice' : 'none',
           ...(enabled ? { payment_behavior: 'error_if_incomplete' as const } : {}),
-          metadata: { aiPriceId: price ?? '' },
+          metadata: {
+            aiPriceId: enabled ? price! : priceIdFromItem(current.aiItems[0]!),
+            aiPriceIds: retainedAiPriceIds,
+          },
         }, {
           idempotencyKey: `r2-vault-${lockId}`,
           timeout: 60_000,
@@ -1196,7 +1207,7 @@ async function aiAddon(req: Request, env: Env, deps: BillingDependencies): Promi
         throw error;
       }
       updating = false;
-      // Removal clears metadata, so verify against all Prices known before the change.
+      // Keep the historical AI Prices on the subscription for later refund reconciliation.
       const confirmed = parseRetrievedSubscription(updated, { ...prices, aiPriceIds: current.aiPriceIds });
       if (confirmed.id !== subscriptionId || confirmed.customerId !== current.customerId ||
         subscriptionAiAddon(confirmed) !== enabled) return internalError();
@@ -1264,6 +1275,7 @@ interface RetrievedSubscriptionState {
   customerId: string;
   plan?: PaidPlanId;
   aiPriceIds: Set<string>;
+  savedAiPriceIds: Set<string>;
   aiItems: Record<string, unknown>[];
   unknownPrice: boolean;
   invalidItems: boolean;
@@ -1301,9 +1313,17 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
     throw new Error('invalid Stripe subscription response');
   }
   // A saved Price belongs to this subscription only, even after sales rotate or stop.
+  const metadata = isRecord(value.metadata) ? value.metadata : {};
   const aiPriceIds = new Set(prices.aiPriceIds);
-  const savedPrice = isRecord(value.metadata) ? value.metadata.aiPriceId : undefined;
-  if (isNonEmptyString(savedPrice) && !prices.plansByPrice.has(savedPrice)) aiPriceIds.add(savedPrice);
+  const savedAiPriceIds = new Set<string>();
+  const rememberAiPrice = (price: unknown) => {
+    if (isNonEmptyString(price) && !prices.plansByPrice.has(price)) savedAiPriceIds.add(price);
+  };
+  rememberAiPrice(metadata.aiPriceId);
+  if (isNonEmptyString(metadata.aiPriceIds)) {
+    for (const price of metadata.aiPriceIds.split(',')) rememberAiPrice(price);
+  }
+  for (const price of savedAiPriceIds) aiPriceIds.add(price);
   const aiItems: Record<string, unknown>[] = [];
   let plan: PaidPlanId | undefined;
   let baseItem: Record<string, unknown> | undefined;
@@ -1358,6 +1378,7 @@ function parseRetrievedSubscription(value: unknown, prices: PriceConfiguration):
     customerId,
     ...(plan === undefined || invalidItems ? {} : { plan }),
     aiPriceIds,
+    savedAiPriceIds,
     aiItems,
     unknownPrice,
     invalidItems,
