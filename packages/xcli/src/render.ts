@@ -1,5 +1,5 @@
 import { ANIMATION_ORDER, ANIMATIONS, animator, canAnimate, composeFrame, playFor, printFrame, SPRITE_LINES } from "./mascot.js";
-import { colorEnabled, padW, strWidth, t, termCols, truncW } from "./theme.js";
+import { colorEnabled, padW, stripTerminalControls, strWidth, t, termCols, truncW } from "./theme.js";
 import type { AgentEvent, ToolCall, Usage } from "./types.js";
 
 const out = (s: string) => process.stdout.write(s);
@@ -20,8 +20,8 @@ export function renderBanner(opts: { model: string; cwd: string; version: string
   const info: Record<number, string> = {
     0: t.bold(t.accent("✻ xcli")) + t.muted(`  v${opts.version}`),
     1: t.soft("どのモデルでも動く、ターミナルの相棒"),
-    3: t.muted("model ") + t.text(truncW(opts.model, inner - 26)),
-    4: t.muted("cwd   ") + t.text(truncW(opts.cwd, inner - 26)),
+    3: t.muted("model ") + t.text(truncW(stripTerminalControls(opts.model), inner - 26)),
+    4: t.muted("cwd   ") + t.text(truncW(stripTerminalControls(opts.cwd), inner - 26)),
     5: t.muted("web   ") + (opts.web ? t.ok("無制限") + t.muted("  WebSearch · WebFetch") : t.warn("無効")),
   };
   // Open-right frame: CJK / ambiguous-width glyphs make a closed right border drift between terminals.
@@ -86,7 +86,7 @@ export class EventRenderer {
           out("\n" + t.accent("● "));
           this.inText = true;
         }
-        out(t.text(ev.delta.replace(/\n/g, "\n  ")));
+        out(t.text(stripTerminalControls(ev.delta).replace(/\n/g, "\n  ")));
         break;
       case "tool_start": {
         this.endText();
@@ -110,7 +110,7 @@ export class EventRenderer {
       }
       case "warning":
         this.endText();
-        out(t.warn("⚠ ") + t.warn(ev.message) + "\n");
+        out(t.warn("⚠ ") + t.warn(stripTerminalControls(ev.message)) + "\n");
         break;
       case "usage":
         break;
@@ -137,13 +137,13 @@ export function renderDisplay(text: string): void {
 
 export function renderError(msg: string): void {
   animator.stop();
-  out(t.err("✗ ") + t.err(msg) + "\n");
+  out(t.err("✗ ") + t.err(stripTerminalControls(msg)) + "\n");
 }
 
 /** API / run failure: a sad Mikan with the message. */
 export function renderFailure(msg: string): void {
   animator.stop();
-  const lines = wrap(msg, Math.max(20, cols() - 22));
+  const lines = wrap(stripTerminalControls(msg), Math.max(20, cols() - 22));
   const right: Record<number, string> = { 1: t.bold(t.err("うまくいかんかった…")) };
   lines.slice(0, 4).forEach((l, i) => { right[i + 2] = t.muted(l); });
   out("\n");
@@ -160,18 +160,19 @@ export function renderRaw(text: string): void {
 
 export function renderInfo(msg: string): void {
   animator.stop();
-  out(t.muted(msg) + "\n");
+  out(t.muted(stripTerminalControls(msg)) + "\n");
 }
 
 export async function renderSuccess(msg: string): Promise<void> {
+  const clean = stripTerminalControls(msg);
   animator.stop();
-  if (canAnimate()) await playFor("happy", 900, () => ({ 3: t.ok("✓ ") + t.text(msg) }));
-  out(t.ok("✓ ") + t.text(msg) + "\n");
+  if (canAnimate()) await playFor("happy", 900, () => ({ 3: t.ok("✓ ") + t.text(clean) }));
+  out(t.ok("✓ ") + t.text(clean) + "\n");
 }
 
 export function renderUsage(u: Usage, model: string): void {
   out(
-    t.muted("  model ") + t.accent(model) +
+    t.muted("  model ") + t.accent(stripTerminalControls(model)) +
     t.faint("  ·  ") + t.muted("in ") + t.text(fmtNum(u.promptTokens)) +
     t.faint("  ·  ") + t.muted("out ") + t.text(fmtNum(u.completionTokens)) + t.muted(" tok") + "\n",
   );
@@ -185,8 +186,9 @@ export function renderModelList(apiModels: string[], registered: { id: string; a
     const isCur = id === current;
     const cur = isCur ? t.accent("▸ ") : "  ";
     const star = r ? t.soft("★ ") : "  ";
-    const alias = r?.alias ? t.muted(` (${r.alias})`) : "";
-    out(cur + star + (isCur ? t.bold(t.accent(id)) : t.text(id)) + alias + "\n");
+    const cleanId = stripTerminalControls(id);
+    const alias = r?.alias ? t.muted(` (${stripTerminalControls(r.alias)})`) : "";
+    out(cur + star + (isCur ? t.bold(t.accent(cleanId)) : t.text(cleanId)) + alias + "\n");
   }
   out("\n" + t.muted("  ") + t.soft("★") + t.muted(" 登録済み  ·  一覧に無いコードも ") + t.accent("/model <code>") + t.muted(" でそのまま使えるで") + "\n");
 }
@@ -234,13 +236,13 @@ export const MASCOT_HEIGHT = SPRITE_LINES;
 function summarizeArgs(call: ToolCall, args: Record<string, unknown>): string {
   const pick = ["command", "file_path", "pattern", "url", "query", "path"];
   for (const k of pick) {
-    if (typeof args[k] === "string") return truncW(String(args[k]).replace(/\s+/g, " "), 80);
+    if (typeof args[k] === "string") return truncW(stripTerminalControls(String(args[k])).replace(/\s+/g, " "), 80);
   }
-  return truncW(call.function.arguments.replace(/\s+/g, " "), 80);
+  return truncW(stripTerminalControls(call.function.arguments).replace(/\s+/g, " "), 80);
 }
 
 function firstLines(s: string, n: number): string {
-  const lines = s.trimEnd().split("\n");
+  const lines = stripTerminalControls(s).trimEnd().split("\n");
   const head = lines.slice(0, n).map((l) => truncW(l, cols() - 10)).join("\n");
   return lines.length > n ? head + `\n… +${lines.length - n} 行` : head;
 }

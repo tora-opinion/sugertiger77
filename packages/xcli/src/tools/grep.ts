@@ -4,12 +4,14 @@ import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import picomatch from "picomatch";
 import type { Tool } from "../types.js";
+import { resolveWorkspacePath } from "./paths.js";
 
 const execFileAsync = promisify(execFile);
 type GrepArgs = { pattern: string; path?: string; glob?: string; case_insensitive?: boolean; output_mode?: "content" | "files_with_matches" | "count"; context?: number; head_limit?: number };
 
 export async function grepJsFallback(args: GrepArgs, cwd: string): Promise<string> {
-  const root = path.resolve(cwd, args.path ?? ".");
+  const displayRoot = await resolveWorkspacePath(cwd, ".", "Grep");
+  const root = await resolveWorkspacePath(cwd, args.path ?? ".", "Grep");
   const matcher = new RegExp(args.pattern, args.case_insensitive ? "gi" : "g");
   const mode = args.output_mode ?? "files_with_matches";
   const head = Math.max(0, args.head_limit ?? 250);
@@ -47,9 +49,9 @@ export async function grepJsFallback(args: GrepArgs, cwd: string): Promise<strin
   const rootInfo = await stat(root).catch(() => undefined);
   if (rootInfo?.isFile()) await scanFile(root, path.dirname(root));
   else await visit(root);
-  if (mode === "count") return records.slice(0, head).map((r) => `${path.relative(cwd, r.file)}:${r.count}`).join("\n");
-  if (mode === "content") return records.flatMap((r) => [`${path.relative(cwd, r.file)}:`, ...r.lines]).slice(0, head).join("\n");
-  return records.slice(0, head).map((r) => path.relative(cwd, r.file)).join("\n");
+  if (mode === "count") return records.slice(0, head).map((r) => `${path.relative(displayRoot, r.file)}:${r.count}`).join("\n");
+  if (mode === "content") return records.flatMap((r) => [`${path.relative(displayRoot, r.file)}:`, ...r.lines]).slice(0, head).join("\n");
+  return records.slice(0, head).map((r) => path.relative(displayRoot, r.file)).join("\n");
 }
 
 export const grepTool: Tool = {
@@ -60,20 +62,23 @@ export const grepTool: Tool = {
   async run(args, ctx) {
     if (typeof args.pattern !== "string") throw new Error("Grep: pattern is required.");
     const normalized: GrepArgs = { pattern: args.pattern, path: typeof args.path === "string" ? args.path : undefined, glob: typeof args.glob === "string" ? args.glob : undefined, case_insensitive: args.case_insensitive === true, output_mode: args.output_mode as GrepArgs["output_mode"], context: typeof args.context === "number" ? args.context : undefined, head_limit: typeof args.head_limit === "number" ? args.head_limit : 250 };
+    const workspaceRoot = await resolveWorkspacePath(ctx.cwd, ".", "Grep");
+    const searchRoot = await resolveWorkspacePath(ctx.cwd, normalized.path ?? ".", "Grep");
+    const relativeSearchRoot = path.relative(workspaceRoot, searchRoot) || ".";
     try {
-      await execFileAsync("rg", ["--version"], { cwd: ctx.cwd, windowsHide: true });
+      await execFileAsync("rg", ["--version"], { cwd: workspaceRoot, windowsHide: true });
       const flags = ["--no-heading", "--color", "never", "--glob", "!**/node_modules/**", "--glob", "!**/.git/**"];
       if (normalized.case_insensitive) flags.push("--ignore-case");
       if (normalized.glob) flags.push("--glob", normalized.glob);
       if (normalized.output_mode === "content") flags.push("--line-number", "--context", String(normalized.context ?? 0));
       else if (normalized.output_mode === "count") flags.push("--count");
       else flags.push("--files-with-matches");
-      flags.push("-e", normalized.pattern, "--", normalized.path ?? ".");
-      const result = await execFileAsync("rg", flags, { cwd: ctx.cwd, maxBuffer: 10 * 1024 * 1024, windowsHide: true });
+      flags.push("-e", normalized.pattern, "--", relativeSearchRoot);
+      const result = await execFileAsync("rg", flags, { cwd: workspaceRoot, maxBuffer: 10 * 1024 * 1024, windowsHide: true });
       return limitLines(result.stdout, normalized.head_limit);
     } catch (error) {
       const e = error as NodeJS.ErrnoException & { code?: number | string; stdout?: string; stderr?: string };
-      if (e.code === "ENOENT") return grepJsFallback(normalized, ctx.cwd);
+      if (e.code === "ENOENT") return grepJsFallback({ ...normalized, path: relativeSearchRoot }, workspaceRoot);
       // rg exits 1 for "no matches"; anything else (2 = bad regex / missing path) is a real error
       if ((e.code as unknown) === 1 && typeof e.stdout === "string") return limitLines(e.stdout, normalized.head_limit);
       if (typeof e.stderr === "string" && e.stderr.trim()) throw new Error(`Grep: ${e.stderr.trim()}`);

@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Tool } from "../types.js";
 import { coloredDiff } from "../util/diff.js";
+import { resolveWorkspacePath } from "./paths.js";
 
 export const writeTool: Tool = {
   name: "Write",
@@ -11,7 +12,7 @@ export const writeTool: Tool = {
   async run(args, ctx) {
     if (typeof args.file_path !== "string" || !args.file_path) throw new Error("Write: file_path is required.");
     if (typeof args.content !== "string") throw new Error("Write: content must be a string.");
-    const target = path.resolve(ctx.cwd, args.file_path);
+    const target = await resolveWorkspacePath(ctx.cwd, args.file_path, "Write");
     let before = "";
     try { before = await readFile(target, "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     await mkdir(path.dirname(target), { recursive: true });

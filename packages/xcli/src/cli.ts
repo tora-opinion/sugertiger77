@@ -8,6 +8,7 @@ import { createPermissionPrompter } from "./permissions.js";
 import { runRepl, parseModelArgs } from "./repl.js";
 import { renderError, renderHelp, renderInfo, renderModelList } from "./render.js";
 import { Session } from "./session.js";
+import { stripTerminalControls } from "./theme.js";
 import { getTools } from "./tools/index.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -74,15 +75,16 @@ async function main(argv: string[]): Promise<number> {
   const session = await Session.create(actualModel.id, cwd);
   const agent = new Agent({ cfg, model: actualModel.id, cwd, tools: getTools({ web: cfg.web }), session, askPermission, stopOnDeny: !yes && nonInteractive, onEvent: (event) => {
     if (event.type === "text") output += event.delta;
-    else if (event.type === "warning") console.error(`⚠ ${event.message}`);
+    else if (event.type === "warning") console.error(`⚠ ${stripTerminalControls(event.message)}`);
     else if (event.type === "tool_start" && process.env.XCLI_VERBOSE) console.error(`● ${event.call.function.name}`);
   } });
   await agent.run(prompt, new AbortController().signal);
   if (agent.lastRunFailed) return 1;
   if (denied) { console.error("書き込みツールの実行を拒否しました。許可する場合は --yes を指定してください。"); return 1; }
-  process.stdout.write(output.endsWith("\n") ? output : output + "\n");
+  const printable = process.stdout.isTTY ? stripTerminalControls(output) : output;
+  process.stdout.write(printable.endsWith("\n") ? printable : printable + "\n");
   return 0;
 }
 
 try { process.exitCode = await main(process.argv.slice(2)); }
-catch (error) { const { formatApiError } = await import("./client.js"); console.error("✗ " + formatApiError(error)); process.exitCode = 1; }
+catch (error) { const { formatApiError } = await import("./client.js"); console.error("✗ " + stripTerminalControls(formatApiError(error))); process.exitCode = 1; }

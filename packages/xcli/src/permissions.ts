@@ -1,16 +1,18 @@
-import { strWidth, t, termCols } from "./theme.js";
+import { escapeTerminalControls, strWidth, t, termCols } from "./theme.js";
 import type { PermissionRequest } from "./types.js";
 
 export function formatPermissionRequest(req: PermissionRequest): string {
   const w = Math.min(termCols(), 100) - 2;
   const bar = t.accent("│");
+  const tool = escapeTerminalControls(req.tool);
+  const summary = escapeTerminalControls(req.summary.replace(/^[^:]+:\s*/, ""));
   const lines = [
     t.accent("╭─ ") + t.bold(t.accent("許可が要るで")) + " " + t.accent("─".repeat(Math.max(0, w - 16))),
-    `${bar} ${t.bold(req.tool)}`,
+    `${bar} ${t.bold(tool)}`,
   ];
   // never truncate: the user must see the complete command/path before approving
-  for (const l of wrapW(req.summary.replace(/^[^:]+:\s*/, ""), Math.max(20, w - 4))) lines.push(`${bar} ${t.soft(l)}`);
-  if (req.detail) for (const l of req.detail.split("\n")) lines.push(`${bar} ${l}`);
+  for (const l of wrapW(summary, Math.max(20, w - 4))) lines.push(`${bar} ${t.soft(l)}`);
+  if (req.detail) for (const l of escapeTerminalControls(req.detail).split("\n")) lines.push(`${bar} ${l}`);
   lines.push(t.accent("╰" + "─".repeat(Math.max(0, w - 1))));
   return lines.join("\n");
 }

@@ -53,6 +53,14 @@ export function stripAnsi(s: string): string {
   return s.replace(ANSI, "");
 }
 
+export function stripTerminalControls(s: string): string {
+  return s.replace(ANSI, "").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
+export function escapeTerminalControls(s: string): string {
+  return s.replace(/[\x00-\x1f\x7f-\x9f]/g, (control) => `\\x${(control.codePointAt(0) ?? 0).toString(16).padStart(2, "0")}`);
+}
+
 function isWide(cp: number): boolean {
   return (
     (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0x303e) || (cp >= 0x3041 && cp <= 0x33ff) ||
