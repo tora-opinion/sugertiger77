@@ -52,6 +52,7 @@ const HELP = `r2vault ${CLI_VERSION} — PC のファイルを暗号化してバ
   -v, --version      バージョン
 
 restore オプション: --as-of <ISO8601|7d> --prefix <path>
+  同名のファイルは上書きせず、未復元として終了コード 1 を返します。
 restore / versions オプション: --disk-path <path>（以前に設定したディスクを読む）
   --vault-id <id>   同じパスの保管庫を区別（--disk-path と併用）
 config set destination cloud | config set destination disk <path>
@@ -142,7 +143,8 @@ async function execute(parsed: ParsedCliArgs, deps: CliDependencies): Promise<nu
       }
       const result = await service.restore(request, { signal: deps.abortSignal });
       writeData(deps.output, options.json, result, formatRestore(result));
-      return result.cancelled ? 130 : result.errors.length > 0 ? 1 : 0;
+      if (result.cancelled) return 130;
+      return result.errors.length > 0 || result.skipped.some((file) => file.reason === 'conflict') ? 1 : 0;
     }
     case 'versions': {
       const files = options.vaultId === undefined ? await service.listVersions(options.diskPath)
@@ -638,7 +640,11 @@ function formatBackup(result: BackupResult): string {
 
 function formatRestore(result: RestoreResult): string {
   const lines = [result.cancelled ? `復元を中断しました（${result.restored} 件を復元済み）` : `復元: ${result.restored} 件`];
-  for (const skipped of result.skipped) lines.push(`スキップ: ${skipped.path} — ${skipped.reason}`);
+  for (const skipped of result.skipped) {
+    lines.push(skipped.reason === 'conflict'
+      ? `未復元: ${skipped.path} — 同名ファイルとの競合のため、上書きしていません。`
+      : `スキップ: ${skipped.path} — ${skipped.reason}`);
+  }
   for (const error of result.errors) lines.push(`失敗: ${error.path} — ${error.error}`);
   return lines.join('\n');
 }
