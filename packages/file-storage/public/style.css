@@ -263,6 +263,14 @@ header h1 {
   text-align: center;
 }
 
+
+.progress-detail {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin-top: 0.25rem;
+  text-align: center;
+  font-family: monospace;
+}
 .result-section {
   margin-top: 2rem;
   padding: 1.5rem;
@@ -270,6 +278,30 @@ header h1 {
   border-radius: 12px;
 }
 
+
+.result-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.upload-result-item {
+  padding: 1rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.upload-result-error {
+  border-color: var(--error);
+}
+
+.upload-result-title {
+  margin-bottom: 0.75rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
 .result-section h3 {
   font-size: 1rem;
   font-weight: 600;

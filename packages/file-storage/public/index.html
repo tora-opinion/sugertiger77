@@ -33,11 +33,11 @@
             <polyline points="17 8 12 3 7 8"></polyline>
             <line x1="12" y1="3" x2="12" y2="15"></line>
           </svg>
-          <p>Drag &amp; Drop</p>
+          <p>Drag &amp; Drop Files</p>
           <p class="hint">or</p>
-          <button type="button" id="selectBtn" class="btn btn-primary">Select File</button>
-          <input type="file" id="fileInput" hidden>
-          <p class="size-hint">Max 1GB</p>
+          <button type="button" id="selectBtn" class="btn btn-primary">Select Files</button>
+          <input type="file" id="fileInput" multiple hidden>
+          <p class="size-hint">Max 927GiB / 95MiB parts</p>
         </div>
       </div>
 
@@ -50,28 +50,15 @@
           <div class="progress-fill" id="progressFill"></div>
         </div>
         <p class="progress-status" id="progressStatus">Uploading...</p>
+        <p class="progress-detail" id="progressDetail">-</p>
       </div>
 
       <div class="result-section" id="resultSection" hidden>
-        <h3>Upload Complete</h3>
-        <div class="result-item">
-          <label>CDN URL</label>
-          <div class="copy-field">
-            <input type="text" id="cdnUrl" readonly>
-            <button type="button" class="btn btn-copy" data-copy="cdnUrl">Copy</button>
-          </div>
-        </div>
-        <div class="result-item">
-          <label>Delete Token</label>
-          <div class="copy-field">
-            <input type="text" id="deleteToken" readonly>
-            <button type="button" class="btn btn-copy" data-copy="deleteToken">Copy</button>
-          </div>
-        </div>
-        <p class="hint">Save the delete token to delete the file later.</p>
-        <button type="button" id="resetBtn" class="btn btn-secondary">Upload Another</button>
+        <h3 id="resultTitle">Upload Complete</h3>
+        <div class="result-list" id="resultList"></div>
+        <p class="hint">Save delete tokens to delete files later.</p>
+        <button type="button" id="resetBtn" class="btn btn-secondary">Upload More</button>
       </div>
-
       <div class="error-section" id="errorSection" hidden>
         <p class="error-message" id="errorMessage"></p>
         <button type="button" id="errorResetBtn" class="btn btn-secondary">Retry</button>
@@ -109,6 +96,6 @@
     </footer>
   </main>
 
-  <script src="/upload.js"></script>
+  <script src="/upload.js?v=20260614-2"></script>
 </body>
 </html>
