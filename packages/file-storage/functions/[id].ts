@@ -24,6 +24,32 @@ function buildBaseHeaders(contentType: string, contentDisposition: string): Reco
   };
 }
 
+export const onRequestHead = async (context: Context): Promise<Response> => {
+  const origin = context.request.headers.get('origin');
+  try {
+    const id = context.params.id;
+    if (!id || !FILE_ID_PATTERN.test(id)) return context.next();
+
+    const metadata = await getFileMetadata(context.env.FILE_BUCKET, id);
+    if (!metadata) return errorResponse('File not found', 404, origin, context.env);
+
+    let contentType = metadata.contentType;
+    if (contentType.startsWith('text/') && !contentType.includes('charset')) {
+      contentType += '; charset=utf-8';
+    }
+    const headers = buildBaseHeaders(
+      contentType,
+      buildInlineContentDisposition(metadata.filename, id),
+    );
+    headers['Content-Length'] = String(metadata.size);
+    return new Response(null, { status: 200, headers });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to serve file metadata';
+    console.error('CDN HEAD error:', err);
+    return errorResponse(message, 500, origin, context.env);
+  }
+};
+
 export const onRequestGet = async (context: Context): Promise<Response> => {
   const origin = context.request.headers.get('origin');
   try {

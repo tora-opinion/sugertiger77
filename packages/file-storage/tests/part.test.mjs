@@ -92,7 +92,7 @@ async function request(...args) {
 
 test('part DO limit is per API key across uploads and applies only to PUT part', async () => {
   const { env } = fixture();
-  assert.deepEqual(getConfig(env).rateLimits.part, { max: 600, windowSec: 60 });
+  assert.deepEqual(getConfig(env).rateLimits.part, { max: 12_000, windowSec: 60 });
   env.RATE_LIMIT_PART = '1';
   assert.equal(await request(env, 'x/part/1'), 200);
   assert.equal(await request(env, 'y/part/2'), 429);

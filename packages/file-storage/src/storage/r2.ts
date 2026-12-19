@@ -26,6 +26,19 @@ export async function uploadFile(
   });
 }
 
+export async function uploadFileStream(
+  bucket: R2Bucket,
+  id: string,
+  data: ReadableStream<Uint8Array>,
+  metadata: FileMetadata,
+  contentType: string,
+): Promise<void> {
+  await bucket.put(id, data, {
+    httpMetadata: { contentType },
+    customMetadata: buildCustomMetadata(metadata),
+  });
+}
+
 export async function getFileMetadata(
   bucket: R2Bucket,
   id: string,

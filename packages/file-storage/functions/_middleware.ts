@@ -1,5 +1,5 @@
 import type { Env, RequestAuth } from '../src/types';
-import { checkRateLimit } from '../src/protection/rate-limiter';
+import { checkApiKeyRateLimit, checkRateLimit } from '../src/protection/rate-limiter';
 import { errorResponse, corsHeaders } from '../src/utils/response';
 import { getConfig } from '../src/config';
 import { validateApiKey } from '../src/auth/api-key';
@@ -69,6 +69,10 @@ async function securityMiddleware(context: Context): Promise<Response> {
   const isApiPath = url.pathname.startsWith('/api/');
   try {
     const response = await context.next();
+    // Rebuilding a WebSocket upgrade response discards its attached socket.
+    if (response.status === 101 || (response as Response & { webSocket?: unknown }).webSocket) {
+      return response;
+    }
     const origin = context.request.headers.get('origin');
     const cors = corsHeaders(origin, context.env);
 
@@ -119,8 +123,15 @@ async function rateLimitMiddleware(context: Context): Promise<Response> {
       return context.next();
     }
 
-    const { max, windowSec } = cfg.rateLimits[limiter];
-    const result = await checkRateLimit(context.env, limiter + ':' + identity, max, windowSec, limiter);
+    const result = limiter === 'cdn'
+      ? await checkRateLimit(
+        context.env,
+        `cdn:${identity}`,
+        cfg.rateLimits.cdn.max,
+        cfg.rateLimits.cdn.windowSec,
+        'cdn',
+      )
+      : await checkApiKeyRateLimit(context.env, limiter, identity);
     const origin = context.request.headers.get('origin');
     if (result.unavailable) return errorResponse('Rate limiter unavailable', 503, origin, context.env);
     if (!result.allowed) return errorResponse('Rate limit exceeded', 429, origin, context.env);

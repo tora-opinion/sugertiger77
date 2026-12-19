@@ -1,7 +1,17 @@
 import type { Env } from '../types';
 import { checkDurableRateLimit, unavailable, type RateLimitResult } from '../../../rate-limiter/src/client';
+import { getConfig } from '../config';
 
-type LimiterName = 'upload' | 'part' | 'cdn';
+export type LimiterName = 'upload' | 'part' | 'cdn';
+
+export async function checkApiKeyRateLimit(
+  env: Env,
+  limiterName: 'upload' | 'part',
+  apiKeyId: string,
+): Promise<RateLimitResult> {
+  const { max, windowSec } = getConfig(env).rateLimits[limiterName];
+  return checkRateLimit(env, `${limiterName}:${apiKeyId}`, max, windowSec, limiterName);
+}
 
 export async function checkRateLimit(
   env: Env,

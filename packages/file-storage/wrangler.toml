@@ -30,10 +30,10 @@ id = "ea03db0e3c76489ca237cbaf8b0c6225"
 preview_id = "REPLACE_WITH_UPLOAD_STATE_KV_PREVIEW_ID"
 
 [vars]
-MAX_FILE_SIZE = "1073741824"   # 1GB
-PART_SIZE = "8388608"          # 8MB (マルチパート分割サイズ)
+MAX_FILE_SIZE = "996147200000" # ~927GiB (95MiB x 10,000 multipart parts)
+PART_SIZE = "99614720"         # 95MiB (Free/Pro の 100MB request body 制限未満)
 RATE_LIMIT_UPLOAD = "100"      # アップロード: 100回/分
-RATE_LIMIT_PART = "600"        # パートPUT: APIキーごとに600回/分
+RATE_LIMIT_PART = "12000"      # パートPUT: APIキーごとに12,000回/分
 RATE_LIMIT_CDN = "200"         # CDN配信: 200回/分
 CDN_HOST = "cdn.sugertiger77.com"
 UPLOAD_HOST = "up.sugertiger77.com"
