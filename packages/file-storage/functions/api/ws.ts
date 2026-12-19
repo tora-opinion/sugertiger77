@@ -37,6 +37,8 @@ interface ActiveTransfer {
 }
 
 const MAX_FRAME_BYTES = 2 * 1024 * 1024;
+// The browser client keeps at most 4 MiB plus one frame in flight.
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 const MAX_MULTIPART_PARTS = 10_000;
 const FILE_ID_PATTERN = /^[0-9a-f]{16}$/;
 const WS_PROTOCOL = 'file-storage-v1';
@@ -98,6 +100,7 @@ async function sendResponse(
   response: Response,
   type: string,
   rid: unknown,
+  beforeSend?: (payload: Record<string, unknown>) => void,
 ): Promise<Record<string, unknown>> {
   let payload: Record<string, unknown> = {};
   try {
@@ -117,6 +120,7 @@ async function sendResponse(
     }));
     return payload;
   }
+  beforeSend?.(payload);
   const result = { ...payload, t: type, rid };
   ws.send(JSON.stringify(result));
   return payload;
@@ -166,6 +170,7 @@ function handleSocket(
   let queue: Promise<void> = Promise.resolve();
   let socketClosed = false;
   let cleanupStarted = false;
+  let pendingBytes = 0;
   const startedUploads = new Set<string>();
 
   const send = (value: Record<string, unknown>) => {
@@ -224,6 +229,24 @@ function handleSocket(
     }
   };
 
+  const removeFile = async (id: string, deleteToken: string): Promise<Response> => {
+    const headers = new Headers({ 'x-delete-token': deleteToken, authorization: `Bearer ${apiKey}`, origin });
+    return deleteFile(context(new Request(
+      new URL(`/api/files/${id}`, origin),
+      { method: 'DELETE', headers },
+    ), { id }));
+  };
+
+  const deleteSaved = async (saved: Record<string, unknown>): Promise<void> => {
+    if (typeof saved.id !== 'string' || typeof saved.deleteToken !== 'string') return;
+    try {
+      const response = await removeFile(saved.id, saved.deleteToken);
+      if (!response.ok) console.error('Failed to delete unreported WebSocket upload', response.status);
+    } catch (err) {
+      console.error('Failed to delete unreported WebSocket upload', err);
+    }
+  };
+
   const makeStartRequest = (msg: Message) => requestFor(
     'POST',
     '/api/upload/start',
@@ -245,11 +268,10 @@ function handleSocket(
     if (op === 'start') {
       if (!(await sendRateLimitError(ws, env, 'upload', auth.apiKeyId!, rid))) return;
       const response = await startUpload(context(makeStartRequest(msg)));
-      const result = await sendResponse(ws, response, 'started', rid);
-      if (response.ok && typeof result.uploadId === 'string') {
-        if (socketClosed) await abortSession(result.uploadId);
-        else startedUploads.add(result.uploadId);
-      }
+      // Record the upload before replying: a failed reply must still leave it for cleanup.
+      await sendResponse(ws, response, 'started', rid, payload => {
+        if (typeof payload.uploadId === 'string') startedUploads.add(payload.uploadId);
+      });
       return;
     }
 
@@ -341,13 +363,7 @@ function handleSocket(
     if (op === 'delete') {
       const id = typeof msg.id === 'string' ? msg.id : '';
       if (!FILE_ID_PATTERN.test(id)) throw new WsError('Invalid file ID');
-      const headers = new Headers({ 'x-delete-token': typeof msg.deleteToken === 'string' ? msg.deleteToken : '' });
-      headers.set('authorization', `Bearer ${apiKey}`);
-      headers.set('origin', origin);
-      const response = await deleteFile(context(new Request(
-        new URL(`/api/files/${id}`, origin),
-        { method: 'DELETE', headers },
-      ), { id }));
+      const response = await removeFile(id, typeof msg.deleteToken === 'string' ? msg.deleteToken : '');
       await sendResponse(ws, response, 'deleted', rid);
       return;
     }
@@ -403,7 +419,17 @@ function handleSocket(
     form.append('file', file);
     const request = requestFor('POST', '/api/upload', origin, apiKey, form);
     const response = await uploadSmall(context(request));
-    await sendResponse(ws, response, 'done', transfer.rid);
+    let saved: Record<string, unknown> | undefined;
+    try {
+      await sendResponse(ws, response, 'done', transfer.rid, payload => {
+        saved = payload;
+        if (socketClosed) throw new WsError('WebSocket closed before the upload was reported');
+      });
+    } catch (err) {
+      // The client never saw this file and will retry over HTTP, so do not leave a copy behind.
+      if (saved) await deleteSaved(saved);
+      throw err;
+    }
   };
 
   const cleanup = () => {
@@ -426,9 +452,18 @@ function handleSocket(
   };
 
   ws.addEventListener('message', (event: MessageEvent) => {
+    if (socketClosed) return;
     const data = event.data;
+    const bytes = typeof data === 'string' ? data.length : data instanceof ArrayBuffer ? data.byteLength : 0;
+    if (pendingBytes + bytes > MAX_PENDING_BYTES) {
+      ws.close(1009, 'too much unacknowledged data');
+      cleanup();
+      return;
+    }
+    pendingBytes += bytes;
     queue = queue
       .then(async () => {
+        if (socketClosed) return;
         if (typeof data === 'string') {
           let msg: Message;
           try {
@@ -449,7 +484,8 @@ function handleSocket(
           throw new WsError('Invalid frame data');
         }
       })
-      .catch(err => sendError(err, (err as { rid?: unknown }).rid));
+      .catch(err => sendError(err, (err as { rid?: unknown }).rid))
+      .finally(() => { pendingBytes -= bytes; });
   });
   ws.addEventListener('close', cleanup);
   ws.addEventListener('error', cleanup);

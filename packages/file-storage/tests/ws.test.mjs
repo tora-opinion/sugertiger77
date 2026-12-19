@@ -253,3 +253,55 @@ test('disconnect aborts an incomplete R2 part; a new connection can fall back to
   partContext.params.partNumber = '1';
   assert.equal((await putHttp(partContext)).status, 200);
 });
+
+test('a failed start reply still aborts the new R2 upload on disconnect', async () => {
+  pairs.length = 0;
+  const { env, upload } = fixture();
+  env.FILE_BUCKET.put = async () => ({ uploaded: new Date(), etag: 'claim-etag' });
+  env.FILE_BUCKET.delete = async () => undefined;
+  const { pair } = await connect(env, `file-storage-v1, bearer.${key}`);
+  pair.server.send = () => { throw new Error('peer is gone'); };
+  send(pair, { op: 'start', rid: 1, filename: 'lost.bin', size: 8 });
+  for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve));
+  pair.client.close(1006, 'network cut');
+  for (let i = 0; i < 100 && upload.aborts === 0; i += 1) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(upload.aborts, 1);
+});
+
+test('a small file saved after the socket closed is deleted again', async () => {
+  pairs.length = 0;
+  const { env } = fixture();
+  const objects = new Map();
+  let closeDuringPut;
+  env.FILE_BUCKET.put = async (id, _body, options = {}) => {
+    objects.set(id, { customMetadata: options.customMetadata, etag: 'e', uploaded: new Date() });
+    closeDuringPut?.();
+    return objects.get(id);
+  };
+  env.FILE_BUCKET.head = async id => objects.get(id) ?? null;
+  env.FILE_BUCKET.get = async id => objects.get(id) ?? null;
+  env.FILE_BUCKET.delete = async id => { objects.delete(id); };
+  const { pair } = await connect(env, `file-storage-v1, bearer.${key}`);
+  let saves = 0;
+  closeDuringPut = () => { saves += 1; pair.client.close(1006, 'network cut'); };
+  send(pair, { op: 'put', rid: 1, filename: 'small.txt', contentType: 'text/plain', size: 4 });
+  pair.client.send(new Uint8Array([1, 2, 3, 4]).buffer);
+  for (let i = 0; i < 200 && (saves === 0 || objects.size > 0); i += 1) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(saves, 1);
+  assert.equal(objects.size, 0);
+});
+
+test('unacknowledged frames beyond the pending limit close the socket', async () => {
+  pairs.length = 0;
+  const { env } = fixture();
+  const { pair } = await connect(env, `file-storage-v1, bearer.${key}`);
+  let closed;
+  pair.client.addEventListener('close', event => { closed = event.code; });
+  const frame = new Uint8Array(2 * 1024 * 1024).buffer;
+  for (let i = 0; i < 4; i += 1) pair.client.send(frame);
+  assert.equal(closed, undefined);
+  pair.client.send(frame);
+  assert.equal(closed, 1009);
+});

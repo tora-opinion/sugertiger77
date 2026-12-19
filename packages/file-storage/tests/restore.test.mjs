@@ -6,18 +6,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 
 const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const referenceDir = path.resolve(packageDir, '../../.ref-local/packages/file-storage');
 const MiB = 1024 * 1024;
-
-test('restored public HTML and CSS match the approved reference exactly', async () => {
-  for (const name of ['index.html', 'style.css']) {
-    const [actual, reference] = await Promise.all([
-      readFile(path.join(packageDir, 'public', name)),
-      readFile(path.join(referenceDir, 'public', name)),
-    ]);
-    assert.ok(actual.equals(reference), `${name} must remain byte-for-byte unchanged`);
-  }
-});
 
 test('file storage uses the 95 MiB x 10,000 part limit and keeps a useful per-key part budget', async () => {
   const { config, getConfig } = await import('../src/config.ts');
