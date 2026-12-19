@@ -44,7 +44,7 @@ export const onRequestGet = async (context: Context): Promise<Response> => {
       status: 200,
       headers: {
         'Content-Type': result.contentType,
-        'Cache-Control': 'private, max-age=300',
+        'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
       },
     });

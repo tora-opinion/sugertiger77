@@ -87,7 +87,7 @@ async function serveRawImage(env: Env, id: string): Promise<Response> {
     status: 200,
     headers: {
       'Content-Type': result.contentType,
-      'Cache-Control': 'public, max-age=3600',
+      'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
     },
   });
@@ -126,7 +126,7 @@ async function serveViewerPage(context: Context, id: string): Promise<Response> 
     status: 200,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'public, max-age=3600',
+      'Cache-Control': 'no-store',
       'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
       'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'same-origin',
