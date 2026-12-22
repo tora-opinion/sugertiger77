@@ -565,12 +565,13 @@ describe('createApiClient', () => {
   });
 
   it('does not retry an upload cap from multipart create even when the HTTP status is retryable', async () => {
+    const uploadOps = { used: 97, limit: 100, resetsAt: '2026-02-01T00:00:00.000Z' };
     const fetch = vi.fn<typeof globalThis.fetch>(async () =>
-      jsonResponse({ error: { code: 'upload_limit_exceeded', message: 'monthly limit' } }, 503));
+      jsonResponse({ error: { code: 'upload_limit_exceeded', message: 'monthly limit' }, limitScope: 'data', uploadOps }, 503));
     const sleep = vi.fn(async () => {});
     const client = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch, sleep });
     await expect(client.multipartCreate('data-file', MULTIPART_THRESHOLD_BYTES + 1))
-      .rejects.toMatchObject({ code: 'upload_limit_exceeded' });
+      .rejects.toMatchObject({ code: 'upload_limit_exceeded', limitScope: 'data', uploadOps });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(sleep).not.toHaveBeenCalled();
   });
@@ -1168,6 +1169,48 @@ describe('createSyncEngine', () => {
     expect(sleep).not.toHaveBeenCalled();
   });
 
+  it('continues with a smaller file when only a multipart file exceeds the remaining upload operations', async () => {
+    const dir = await makeTempDir();
+    const largePath = path.join(dir, 'large-file.txt');
+    const smallPath = path.join(dir, 'small-file.txt');
+    await writeFile(largePath, '12345678901234567890');
+    await writeFile(smallPath, 'x');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    const largeCipherSize = crypto.ciphertextSize(20);
+    let createAttempts = 0;
+    const api: VaultApiClient = {
+      ...storage.api,
+      async multipartCreate(objectKey, size) {
+        createAttempts += 1;
+        if (size === largeCipherSize) {
+          throw new VaultApiError('upload_limit_exceeded', 'monthly limit', 403, 'data', {
+            used: 97,
+            limit: 100,
+            resetsAt: '2026-02-01T00:00:00.000Z',
+          });
+        }
+        return storage.api.multipartCreate(objectKey, size);
+      },
+    };
+    const result = await engine(storage, crypto, {
+      api,
+      concurrency: 1,
+      multipartThresholdBytes: 10,
+      multipartSizing: storage.multipart.sizing,
+    }).run([await candidate(largePath), await candidate(smallPath)]);
+
+    expect(result.uploaded).toBe(1);
+    expect(result.failed).toEqual([]);
+    expect(result.warnings).toContainEqual({ code: 'upload_limit_exceeded', deferredFiles: 1, limitScope: 'data' });
+    expect(createAttempts).toBe(1);
+    expect(storage.uploadRequests.flat().some(({ size }) => size === crypto.ciphertextSize(1))).toBe(true);
+    const published = await crypto.decryptJson<Manifest>(new Uint8Array([1]), storage.objects.get(MANIFEST_OBJECT_KEY)!);
+    expect(published.entries[smallPath]).toBeDefined();
+    expect(published.entries[largePath]).toBeUndefined();
+  });
+
   it('ends with a manifest-scope warning when data uploads were deferred and maintenance publication hits the manifest cap', async () => {
     const dir = await makeTempDir();
     const filePath = path.join(dir, 'deferred-by-data-cap.txt');
@@ -1463,6 +1506,76 @@ describe('createSyncEngine', () => {
     expect(result.failed).toEqual([]);
     expect(storage.commits).toHaveLength(count);
     expect(storage.objects.has(objectKey)).toBe(true);
+  });
+
+  it('rechecks a history-only rescue after another device expires the old version', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'history-only.txt');
+    await writeFile(filePath, 'local');
+    const fixedTime = new Date('2026-01-01T00:00:00.000Z');
+    await utimes(filePath, fixedTime, fixedTime);
+    const info = await stat(filePath);
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const historicalKey = 'A'.repeat(43);
+    const currentKey = 'B'.repeat(43);
+    const localSha256 = createHash('sha256').update('local').digest('hex');
+    const currentSha256 = createHash('sha256').update('other').digest('hex');
+    const baseManifest: Manifest = {
+      version: 1,
+      generatedAt: fixedTime.toISOString(),
+      entries: {
+        [filePath]: {
+          path: filePath,
+          objectKey: currentKey,
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+          sha256: currentSha256,
+          uploadedAt: '2025-12-30T00:00:00.000Z',
+          versions: [{
+            objectKey: historicalKey,
+            size: info.size,
+            mtimeMs: info.mtimeMs,
+            sha256: localSha256,
+            uploadedAt: '2025-12-29T00:00:00.000Z',
+            supersededAt: fixedTime.toISOString(),
+          }],
+        },
+      },
+    };
+    const stateStore = createFileStateStore(dir, 'history-rescue');
+    await stateStore.save({
+      version: 1,
+      knownPaths: [],
+      updatedAt: fixedTime.toISOString(),
+      unpublishedUploads: [[historicalKey, {
+        path: filePath,
+        sha256: localSha256,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+        createdAt: '2025-12-29T00:00:00.000Z',
+      }]],
+    });
+    await seedManifest(storage, crypto, baseManifest);
+    const sync = engine(storage, crypto, { stateStore });
+
+    await sync.run([], undefined, { scope: { scannedRoots: [path.join(dir, 'elsewhere')], unreadable: [] } });
+    expect(await stateStore.load()).toMatchObject({ knownPaths: [filePath], verifyPaths: [filePath] });
+
+    const expiredManifest = {
+      ...baseManifest,
+      generatedAt: '2026-01-02T00:00:00.000Z',
+      entries: { [filePath]: { ...baseManifest.entries[filePath]!, versions: undefined } },
+    };
+    storage.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await crypto.encryptJson(new Uint8Array([1]), expiredManifest)));
+    storage.state.manifestVersion += 1;
+
+    const restartedStateStore = createFileStateStore(dir, 'history-rescue');
+    const result = await engine(storage, crypto, { stateStore: restartedStateStore }).run([await candidate(filePath)]);
+
+    expect(result.uploaded).toBe(1);
+    expect(result.manifest.entries[filePath]?.sha256).toBe(localSha256);
+    expect(await restartedStateStore.load()).not.toHaveProperty('verifyPaths');
   });
 
   it('leaves a PUT uncommitted when the source changes before post-upload verification', async () => {
