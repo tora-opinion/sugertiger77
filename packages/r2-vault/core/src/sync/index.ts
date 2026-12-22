@@ -45,6 +45,7 @@ import type {
   PendingDelete,
   RetentionDays,
   SyncPlanItem,
+  UploadOpsUsage,
   UploadUrlsRequest,
   UploadUrlsResponse,
 } from 'r2-vault-contracts';
@@ -92,7 +93,13 @@ export class VaultApiError extends Error {
   readonly code: ApiErrorCode;
   readonly status?: number;
 
-  constructor(code: ApiErrorCode, message: string, status?: number, readonly limitScope?: UploadLimitScope) {
+  constructor(
+    code: ApiErrorCode,
+    message: string,
+    status?: number,
+    readonly limitScope?: UploadLimitScope,
+    readonly uploadOps?: UploadOpsUsage,
+  ) {
     super(message);
     this.name = 'VaultApiError';
     this.code = code;
@@ -140,13 +147,21 @@ function isApiErrorCode(value: unknown): value is ApiErrorCode {
   return typeof value === 'string' && API_ERROR_CODES.includes(value as ApiErrorCode);
 }
 
+function validUploadOpsUsage(value: unknown): value is UploadOpsUsage {
+  return isRecord(value)
+    && Number.isSafeInteger(value.used) && (value.used as number) >= 0
+    && Number.isSafeInteger(value.limit) && (value.limit as number) >= 0
+    && typeof value.resetsAt === 'string' && Number.isFinite(Date.parse(value.resetsAt));
+}
+
 function apiErrorFrom(status: number, payload: unknown): VaultApiError {
   if (isRecord(payload) && isRecord(payload.error)) {
     const code = isApiErrorCode(payload.error.code) ? payload.error.code : 'internal';
     const message = typeof payload.error.message === 'string' ? payload.error.message : 'Vault API request failed';
     const scope = payload.limitScope;
     const limitScope = code === 'upload_limit_exceeded' && (scope === 'data' || scope === 'manifest') ? scope : undefined;
-    return new VaultApiError(code, message, status, limitScope);
+    const uploadOps = code === 'upload_limit_exceeded' && validUploadOpsUsage(payload.uploadOps) ? payload.uploadOps : undefined;
+    return new VaultApiError(code, message, status, limitScope, uploadOps);
   }
   return new VaultApiError('internal', `Vault API request failed with HTTP ${status}`, status);
 }
@@ -800,6 +815,11 @@ function entryHasContent(entry: ManifestEntry, sha256: string): boolean {
   return entry.sha256 === sha256 || (entry.versions?.some((version) => version.sha256 === sha256) ?? false);
 }
 
+function hasAmbiguousVersionMetadata(entry: ManifestEntry): boolean {
+  return entry.versions?.some((version) => version.sha256 !== entry.sha256
+    && version.size === entry.size && version.mtimeMs === entry.mtimeMs) ?? false;
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -1408,7 +1428,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     objectKey: string,
     hash: HashedFile,
     checkCanStart: () => void,
-    stopNewUploads: (error: VaultApiError) => void,
+    stopNewUploads: (error: VaultApiError, cipherSize?: number) => void,
   ): Promise<void> {
     const filePath = entry.path;
     let sourceHandle: FileHandle | undefined;
@@ -1530,7 +1550,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
             etags.set(partNumber, await putPart(partNumber, body));
           } catch (error) {
             if (isUploadLimitError(error)) {
-              stopNewUploads(error);
+              stopNewUploads(error, hash.cipherSize);
               partFailure = error;
             } else {
               partFailure ??= error;
@@ -1593,7 +1613,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       if (!isRecord(result) || result.size !== hash.cipherSize) throw new Error('Multipart complete response size does not match ciphertext');
       completed = true;
     } catch (error) {
-      if (isUploadLimitError(error)) stopNewUploads(error);
+      if (isUploadLimitError(error)) stopNewUploads(error, hash.cipherSize);
       await Promise.all([...inFlight]);
       const message = errorText(error);
       if (uploadId && !completed) {
@@ -1637,7 +1657,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       const existing = manifest.entries[filePath];
       const tracksReappearance = existing?.missingSince !== undefined;
       if (existing && !tracksReappearance && knownPaths.has(filePath) && !verifyKeys?.has(existing.objectKey)
-        && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
+        && !hasAmbiguousVersionMetadata(existing) && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
         items.push({ path: filePath, action: 'unchanged', size: entry.size });
         continue;
       }
@@ -1852,10 +1872,9 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     if (!trustedClock(loaded)) warnings.push('deletion-paused-untrusted-clock');
     if (resumedTrackedKeys.size) {
       for (const entry of Object.values(baseManifest.entries)) {
-        if (resumedTrackedKeys.has(entry.objectKey)) {
+        if (resumedTrackedKeys.has(entry.objectKey)
+          || entry.versions?.some(({ objectKey }) => resumedTrackedKeys.has(objectKey))) {
           recordKnownPath(entry.path);
-        } else if (entry.versions?.some(({ objectKey }) => resumedTrackedKeys.has(objectKey))) {
-          knownPaths.delete(entry.path);
         }
       }
       state.knownPaths = [...knownPaths];
@@ -2151,6 +2170,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     }
 
     let uploadLimit: VaultApiError | undefined;
+    let uploadLimitWarning: VaultApiError | undefined;
     const deferredUploads = new Set<string>();
     function checkCanStart(): void {
       if (uploadLimit) throw uploadLimit;
@@ -2160,13 +2180,24 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       deferredUploads.add(filePath);
       progress(filePath);
     }
-    function handleUploadFailure(error: unknown): string | undefined {
+    function uploadOperationCost(cipherSize: number): number {
+      if (cipherSize <= multipartThreshold) return 1;
+      const partCount = multipartSizing.partCount(cipherSize);
+      return Number.isSafeInteger(partCount) && partCount > 0 ? partCount + 2 : Number.POSITIVE_INFINITY;
+    }
+    function handleUploadFailure(error: unknown, cipherSize?: number): string | undefined {
       if (!isUploadLimitError(error)) return errorText(error);
-      stopNewUploads(error);
+      stopNewUploads(error, cipherSize);
       return undefined;
     }
-    function stopNewUploads(error: VaultApiError): void {
-      if (uploadLimit?.limitScope !== 'manifest') uploadLimit = error;
+    function stopNewUploads(error: VaultApiError, cipherSize?: number): void {
+      uploadLimitWarning ??= error;
+      const remaining = error.limitScope === 'data' && error.uploadOps
+        ? Math.max(0, error.uploadOps.limit - error.uploadOps.used)
+        : undefined;
+      const onlyThisFileIsTooLarge = cipherSize !== undefined && remaining !== undefined
+        && remaining >= 1 && uploadOperationCost(cipherSize) > remaining;
+      if (!onlyThisFileIsTooLarge && uploadLimit?.limitScope !== 'manifest') uploadLimit = error;
     }
 
     async function uploadPlannedItems(plan: InternalPlan, items: SyncPlanItem[], targetMap: ReadonlyMap<string, FileEntry>): Promise<void> {
@@ -2277,7 +2308,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           }
           return { file, objectKey, hash, error: undefined } as const;
         } catch (error) {
-          return { file, objectKey, error: handleUploadFailure(error) } as const;
+          return { file, objectKey, error: handleUploadFailure(error, file.hash.cipherSize) } as const;
         } finally {
           await closeReadOnlyHandle(sourceHandle);
         }
@@ -2289,7 +2320,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
             return { file, objectKey, hash: file.hash, error: undefined } as const;
           } catch (error) {
             uploadBlockedByQuota ||= error instanceof VaultApiError && error.code === 'quota_exceeded';
-            return { file, objectKey, error: handleUploadFailure(error) } as const;
+            return { file, objectKey, error: handleUploadFailure(error, file.hash.cipherSize) } as const;
           }
         }),
       ].map(async (upload) => {
@@ -2384,15 +2415,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       for (const [key, { path, protectionOnly }] of recoverableRescues) {
         if (!publishedKeys.has(key)) continue;
         resolveUpload(unpublished, resolvedUploads, key);
-        if (!protectionOnly) {
-          const current = manifest.entries[path];
-          // A history-only recovery needs a local hash that matches the current version.
-          if (current && (recoverableRescues.has(current.objectKey) || internal.hashes.get(path)?.sha256 === current.sha256)) {
-            recordKnownPath(path);
-          } else {
-            knownPaths.delete(path);
-          }
-        }
+        if (!protectionOnly) recordKnownPath(path);
         uploaded += 1;
       }
       if (outcome.update.deferred) warnings.push('pending-delete-limit');
@@ -2481,10 +2504,11 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       if (item.action !== 'upload') progress(item.path);
     }
     if (deferredUploads.size > 0) {
+      const warningLimit = uploadLimit ?? uploadLimitWarning;
       warnings.push({
         code: 'upload_limit_exceeded',
         deferredFiles: deferredUploads.size,
-        ...(uploadLimit?.limitScope ? { limitScope: uploadLimit.limitScope } : {}),
+        ...(warningLimit?.limitScope ? { limitScope: warningLimit.limitScope } : {}),
       });
     }
     return { manifest, uploaded, failed: failures, retainedVersionBytes: retainedVersionBytes(manifest), ...(warnings.length ? { warnings } : {}) };

@@ -565,12 +565,13 @@ describe('createApiClient', () => {
   });
 
   it('does not retry an upload cap from multipart create even when the HTTP status is retryable', async () => {
+    const uploadOps = { used: 97, limit: 100, resetsAt: '2026-02-01T00:00:00.000Z' };
     const fetch = vi.fn<typeof globalThis.fetch>(async () =>
-      jsonResponse({ error: { code: 'upload_limit_exceeded', message: 'monthly limit' } }, 503));
+      jsonResponse({ error: { code: 'upload_limit_exceeded', message: 'monthly limit' }, limitScope: 'data', uploadOps }, 503));
     const sleep = vi.fn(async () => {});
     const client = createApiClient({ baseUrl: 'https://vault.example', token: 'fake', homeDir: '/home/test', fetch, sleep });
     await expect(client.multipartCreate('data-file', MULTIPART_THRESHOLD_BYTES + 1))
-      .rejects.toMatchObject({ code: 'upload_limit_exceeded' });
+      .rejects.toMatchObject({ code: 'upload_limit_exceeded', limitScope: 'data', uploadOps });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(sleep).not.toHaveBeenCalled();
   });
@@ -1166,6 +1167,48 @@ describe('createSyncEngine', () => {
     expect(storage.multipart.aborts).toHaveLength(1);
     expect(rejected).toHaveBeenCalledTimes(1);
     expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('continues with a smaller file when only a multipart file exceeds the remaining upload operations', async () => {
+    const dir = await makeTempDir();
+    const largePath = path.join(dir, 'large-file.txt');
+    const smallPath = path.join(dir, 'small-file.txt');
+    await writeFile(largePath, '12345678901234567890');
+    await writeFile(smallPath, 'x');
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    storage.multipart.sizing = tinyMultipartSizing(4);
+    const largeCipherSize = crypto.ciphertextSize(20);
+    let createAttempts = 0;
+    const api: VaultApiClient = {
+      ...storage.api,
+      async multipartCreate(objectKey, size) {
+        createAttempts += 1;
+        if (size === largeCipherSize) {
+          throw new VaultApiError('upload_limit_exceeded', 'monthly limit', 403, 'data', {
+            used: 97,
+            limit: 100,
+            resetsAt: '2026-02-01T00:00:00.000Z',
+          });
+        }
+        return storage.api.multipartCreate(objectKey, size);
+      },
+    };
+    const result = await engine(storage, crypto, {
+      api,
+      concurrency: 1,
+      multipartThresholdBytes: 10,
+      multipartSizing: storage.multipart.sizing,
+    }).run([await candidate(largePath), await candidate(smallPath)]);
+
+    expect(result.uploaded).toBe(1);
+    expect(result.failed).toEqual([]);
+    expect(result.warnings).toContainEqual({ code: 'upload_limit_exceeded', deferredFiles: 1, limitScope: 'data' });
+    expect(createAttempts).toBe(1);
+    expect(storage.uploadRequests.flat().some(({ size }) => size === crypto.ciphertextSize(1))).toBe(true);
+    const published = await crypto.decryptJson<Manifest>(new Uint8Array([1]), storage.objects.get(MANIFEST_OBJECT_KEY)!);
+    expect(published.entries[smallPath]).toBeDefined();
+    expect(published.entries[largePath]).toBeUndefined();
   });
 
   it('ends with a manifest-scope warning when data uploads were deferred and maintenance publication hits the manifest cap', async () => {

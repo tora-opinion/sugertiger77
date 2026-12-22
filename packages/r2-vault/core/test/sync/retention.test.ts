@@ -2032,7 +2032,7 @@ describe('sync retention', () => {
       expect(recovered.failed).toEqual([]);
       expect(recovered.uploaded).toBe(loseReply ? 1 : 0);
       expect(f.objects.has(original.objectKey)).toBe(!existingHistory);
-      if (loseReply && retained) expect((await state.load()).knownPaths).not.toContain(filePath);
+      if (loseReply && retained) expect((await state.load()).knownPaths).toContain(filePath);
     }
     expect((await state.load()).unpublishedUploads).toBeUndefined();
     expect((await state.load()).pendingManifest).toBeUndefined();
