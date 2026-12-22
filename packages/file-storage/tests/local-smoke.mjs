@@ -275,7 +275,7 @@ try {
   await cp(path.join(packageDir, 'public'), path.join(projectRoot, 'public'), { recursive: true });
   await cp(path.resolve(packageDir, '../rate-limiter/src'), path.join(rateLimiterRoot, 'src'), { recursive: true });
   const localLimiterPath = path.join(projectRoot, 'src', 'protection', 'rate-limiter.ts');
-  const localLimiter = await readFile(localLimiterPath, 'utf8');
+  const localLimiter = (await readFile(localLimiterPath, 'utf8')).replace(/\r\n/g, '\n');
   const limiterAnchor = "export type LimiterName = 'upload' | 'part' | 'cdn';";
   assert.ok(localLimiter.includes(limiterAnchor));
   const localLimiterWithAdapter = localLimiter.replace(limiterAnchor, `${limiterAnchor}
@@ -353,8 +353,14 @@ UPLOAD_HOST = "up.local"
   server.stdout.on('data', chunk => logs.push(chunk.toString()));
   server.stderr.on('data', chunk => logs.push(chunk.toString()));
   await waitForServer(server, logs, `${baseUrl}/`, false);
-  const seeded = await fetch(`${baseUrl}/api/local-smoke-seed`, { method: 'POST', headers: { origin } });
-  assert.equal(seeded.status, 200);
+  let seeded;
+  let seededBody = '';
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    seeded = await fetch(`${baseUrl}/api/local-smoke-seed`, { method: 'POST', headers: { origin } });
+    seededBody = await seeded.text();
+    if (seeded.status !== 500 || !seededBody.includes('Network connection lost')) break;
+  }
+  assert.equal(seeded.status, 200, seededBody);
 
   const small = patternedBytes(32 * 1024, 17);
   const medium = patternedBytes(10 * 1024 * 1024 + 257, 91);
