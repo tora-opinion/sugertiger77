@@ -1643,6 +1643,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     knownPaths: Set<string>,
     verifyKeys?: ReadonlySet<string>,
     analyzed?: ReadonlyMap<string, HashedFile>,
+    verifyPaths?: ReadonlySet<string>,
   ): Promise<InternalPlan> {
     const items: SyncPlanItem[] = [];
     const hashes = new Map<string, HashedFile>();
@@ -1657,7 +1658,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       const existing = manifest.entries[filePath];
       const tracksReappearance = existing?.missingSince !== undefined;
       if (existing && !tracksReappearance && knownPaths.has(filePath) && !verifyKeys?.has(existing.objectKey)
-        && !hasAmbiguousVersionMetadata(existing) && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
+        && !verifyPaths?.has(filePath) && !hasAmbiguousVersionMetadata(existing)
+        && existing.size === entry.size && existing.mtimeMs === entry.mtimeMs) {
         items.push({ path: filePath, action: 'unchanged', size: entry.size });
         continue;
       }
@@ -1692,9 +1694,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     verifyKeys?: ReadonlySet<string>,
     expiryEnabled = true,
     analyzed?: ReadonlyMap<string, HashedFile>,
+    verifyPaths?: ReadonlySet<string>,
   ): Promise<InternalPlan> {
     const targets = targetCandidates(candidates, manifest);
-    const plan = await planTargets(targets, manifest, knownPaths, verifyKeys, analyzed);
+    const plan = await planTargets(targets, manifest, knownPaths, verifyKeys, analyzed, verifyPaths);
     const preservedSkips = preservedSkippedCandidates(candidates, targets);
     const retention = effectiveRetention(manifest);
     for (const [filePath, existing] of Object.entries(manifest.entries)) {
@@ -1712,7 +1715,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       const state = await stateStore.load();
       const loaded = await readManifest();
       const { clock } = loaded;
-      return (await calculatePlan(candidates, loaded.manifest, new Set(state.knownPaths), clock.now(), scope, undefined, clock.expiryEnabled)).items;
+      return (await calculatePlan(candidates, loaded.manifest, new Set(state.knownPaths), clock.now(), scope,
+        undefined, clock.expiryEnabled, undefined, new Set(state.verifyPaths))).items;
     });
   }
 
@@ -1751,6 +1755,7 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     const deleteFailures = new Set<string>();
     const state = await stateStore.load();
     const knownPaths = new Set(state.knownPaths);
+    const verifyPaths = new Set(state.verifyPaths);
     let unpublished = new Map(state.unpublishedUploads);
     const resolvedUploads = new Set<string>();
     let pendingManifest = state.pendingManifest;
@@ -1773,7 +1778,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       } else if (baseVersion === 0 && planFingerprint !== undefined && deletionEpoch === loaded.deletionEpoch) {
         // At version zero a replay can spend the first monthly sync. Reuse only
         // a complete stage that matches the current scan and retention policy.
-        initialPlan = await calculatePlan(candidates, loaded.manifest, knownPaths, timestamp, scope, undefined, clock.expiryEnabled);
+        initialPlan = await calculatePlan(candidates, loaded.manifest, knownPaths, timestamp, scope,
+          undefined, clock.expiryEnabled, undefined, verifyPaths);
         if (planFingerprint === initialPlanFingerprint(initialPlan, effectiveRetention(loaded.manifest), scope)) {
           applied = await replayManifest(pendingManifest);
         }
@@ -1874,17 +1880,22 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       for (const entry of Object.values(baseManifest.entries)) {
         if (resumedTrackedKeys.has(entry.objectKey)
           || entry.versions?.some(({ objectKey }) => resumedTrackedKeys.has(objectKey))) {
-          recordKnownPath(entry.path);
+          if (!protectsPeerBackup(entry.path)) {
+            recordKnownPath(entry.path);
+            verifyPaths.add(entry.path);
+          }
         }
       }
       state.knownPaths = [...knownPaths];
+      state.verifyPaths = [...verifyPaths];
     }
     // A concurrent adoption invalidates the empty-vault plan. A receipt alone
     // doesn't verify the current bytes, even when size and mtime still match.
     for (const key of resumedKeys) verifyKeys.add(key);
     let internal = loaded.version === 0 && initialPlan
       ? initialPlan
-      : await calculatePlan(candidates, baseManifest, knownPaths, timestamp, scope, verifyKeys, trustedClock(loaded), initialPlan?.hashes);
+      : await calculatePlan(candidates, baseManifest, knownPaths, timestamp, scope, verifyKeys,
+        trustedClock(loaded), initialPlan?.hashes, verifyPaths);
     const total = internal.items.length;
     let done = 0;
     const progress = (filePath: string): void => {
@@ -2399,7 +2410,8 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
           }
         }
         if (droppedTargets.size === 0) return;
-        const replanned = await planTargets(droppedTargets, latest.manifest, knownPaths, undefined, internal.hashes);
+        const replanned = await planTargets(droppedTargets, latest.manifest, knownPaths,
+          undefined, internal.hashes, verifyPaths);
         const replannedByPath = new Map(replanned.items.map((item) => [item.path, item] as const));
         internal = {
           items: internal.items.map((item) => replannedByPath.get(item.path) ?? item),
@@ -2492,8 +2504,13 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
     if (deleteFailures.size > 0) {
       warnings.push(`pending-delete-failed:${deleteFailures.size}`);
     }
+    for (const item of internal.items) {
+      const hash = internal.hashes.get(item.path);
+      if (hash && manifest.entries[item.path]?.sha256 === hash.sha256) verifyPaths.delete(item.path);
+    }
     try {
       await saveUnpublished({ version: 1, knownPaths: [...knownPaths], updatedAt: timestamp.toISOString(), pendingManifest,
+        verifyPaths: [...verifyPaths],
         acknowledgedDeletes: acknowledgedDeletes.size ? { keys: [...acknowledgedDeletes] } : undefined }, unpublished, resolvedUploads);
     } catch (error) {
       if (error instanceof SyncStateLockLostError) throw error;

@@ -33,6 +33,8 @@ export interface SyncState {
   version: 1;
   /** この端末が過去にアップロードまたは確認したパス（マニフェストのキーと同じ表記）。重複なし、辞書順。 */
   knownPaths: string[];
+  /** 現行版との内容比較が済むまで、サイズと更新時刻だけで未変更と判定しないパス。 */
+  verifyPaths?: string[];
   updatedAt: string; // ISO8601
   unpublishedUploads?: Array<[objectKey: string, state: UnpublishedUploadState]>;
   /** The prior journal used a CAS version for both ordinary uploads and deferred rescues. */
@@ -113,9 +115,10 @@ function normalizeSyncState(state: unknown): SyncState {
     throw new TypeError('Invalid sync state');
   }
 
-  const { version, knownPaths, updatedAt, unpublishedUploads, unpublishedJournalVersion, pendingManifest, acknowledgedDeletes: receipt } =
+  const { version, knownPaths, verifyPaths, updatedAt, unpublishedUploads, unpublishedJournalVersion, pendingManifest, acknowledgedDeletes: receipt } =
     state as Partial<Record<keyof SyncState, unknown>>;
   if (version !== 1 || !Array.isArray(knownPaths)
+    || (verifyPaths !== undefined && !Array.isArray(verifyPaths))
     || typeof updatedAt !== 'string' || !isValidIso8601DateTime(updatedAt)
     || (unpublishedJournalVersion !== undefined && unpublishedJournalVersion !== 2)) {
     throw new TypeError('Invalid sync state');
@@ -127,6 +130,13 @@ function normalizeSyncState(state: unknown): SyncState {
       throw new TypeError('Invalid path in sync state');
     }
     paths.add(path);
+  }
+  const pathsToVerify = new Set<string>();
+  for (const path of (verifyPaths ?? []) as unknown[]) {
+    if (typeof path !== 'string' || /\p{Cc}/u.test(path)) {
+      throw new TypeError('Invalid path in sync state');
+    }
+    pathsToVerify.add(path);
   }
   const uploads = new Map<string, UnpublishedUploadState>();
   if (unpublishedUploads !== undefined) {
@@ -177,6 +187,7 @@ function normalizeSyncState(state: unknown): SyncState {
     }
   }
   return { version, knownPaths: [...paths].sort(), updatedAt,
+    ...(pathsToVerify.size ? { verifyPaths: [...pathsToVerify].sort() } : {}),
     ...(uploads.size ? { unpublishedUploads: [...uploads] } : {}),
     ...(uploads.size && unpublishedJournalVersion === 2 ? { unpublishedJournalVersion: 2 } : {}),
     ...(publication ? { pendingManifest: publication } : {}),

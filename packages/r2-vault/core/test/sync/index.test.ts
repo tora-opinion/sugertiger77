@@ -1508,6 +1508,76 @@ describe('createSyncEngine', () => {
     expect(storage.objects.has(objectKey)).toBe(true);
   });
 
+  it('rechecks a history-only rescue after another device expires the old version', async () => {
+    const dir = await makeTempDir();
+    const filePath = path.join(dir, 'history-only.txt');
+    await writeFile(filePath, 'local');
+    const fixedTime = new Date('2026-01-01T00:00:00.000Z');
+    await utimes(filePath, fixedTime, fixedTime);
+    const info = await stat(filePath);
+    const crypto = fakeCipher();
+    const storage = makeFakeStorage(crypto);
+    const historicalKey = 'A'.repeat(43);
+    const currentKey = 'B'.repeat(43);
+    const localSha256 = createHash('sha256').update('local').digest('hex');
+    const currentSha256 = createHash('sha256').update('other').digest('hex');
+    const baseManifest: Manifest = {
+      version: 1,
+      generatedAt: fixedTime.toISOString(),
+      entries: {
+        [filePath]: {
+          path: filePath,
+          objectKey: currentKey,
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+          sha256: currentSha256,
+          uploadedAt: '2025-12-30T00:00:00.000Z',
+          versions: [{
+            objectKey: historicalKey,
+            size: info.size,
+            mtimeMs: info.mtimeMs,
+            sha256: localSha256,
+            uploadedAt: '2025-12-29T00:00:00.000Z',
+            supersededAt: fixedTime.toISOString(),
+          }],
+        },
+      },
+    };
+    const stateStore = createFileStateStore(dir, 'history-rescue');
+    await stateStore.save({
+      version: 1,
+      knownPaths: [],
+      updatedAt: fixedTime.toISOString(),
+      unpublishedUploads: [[historicalKey, {
+        path: filePath,
+        sha256: localSha256,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+        createdAt: '2025-12-29T00:00:00.000Z',
+      }]],
+    });
+    await seedManifest(storage, crypto, baseManifest);
+    const sync = engine(storage, crypto, { stateStore });
+
+    await sync.run([], undefined, { scope: { scannedRoots: [path.join(dir, 'elsewhere')], unreadable: [] } });
+    expect(await stateStore.load()).toMatchObject({ knownPaths: [filePath], verifyPaths: [filePath] });
+
+    const expiredManifest = {
+      ...baseManifest,
+      generatedAt: '2026-01-02T00:00:00.000Z',
+      entries: { [filePath]: { ...baseManifest.entries[filePath]!, versions: undefined } },
+    };
+    storage.objects.set(MANIFEST_OBJECT_KEY, Buffer.from(await crypto.encryptJson(new Uint8Array([1]), expiredManifest)));
+    storage.state.manifestVersion += 1;
+
+    const restartedStateStore = createFileStateStore(dir, 'history-rescue');
+    const result = await engine(storage, crypto, { stateStore: restartedStateStore }).run([await candidate(filePath)]);
+
+    expect(result.uploaded).toBe(1);
+    expect(result.manifest.entries[filePath]?.sha256).toBe(localSha256);
+    expect(await restartedStateStore.load()).not.toHaveProperty('verifyPaths');
+  });
+
   it('leaves a PUT uncommitted when the source changes before post-upload verification', async () => {
     const dir = await makeTempDir();
     const filePath = path.join(dir, 'source-changed-after-put.txt');
